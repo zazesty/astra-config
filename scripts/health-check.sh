@@ -8,8 +8,8 @@
 # happen). It tracks consecutive failures in a counter file and emails via
 # notify-email.sh only when the streak reaches FAILS_BEFORE_EMAIL (default 2),
 # then again every EMAIL_EVERY failures (default 24) so a long outage nudges
-# without spamming. A successful probe resets the streak and sends one
-# "recovered" email if it had previously alerted.
+# without spamming. A successful probe resets the streak and clears the
+# alert marker without emailing.
 #
 # Wired to health-check.timer (hourly). Manual: bash scripts/health-check.sh
 # =============================================================================
@@ -26,14 +26,9 @@ stamp() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 
 # Steady-state probe: a couple of quick tries, not the ~45s setup-time backoff.
 if out="$(RETRIES=2 SLEEP_SECS=4 bash "$REPO/scripts/smoke-test.sh" 2>&1)"; then
-  # --- healthy: reset streak, send a recovery note if we'd alerted before -----
-  prev="$(cat "$COUNT_FILE" 2>/dev/null || echo 0)"
-  : > "$COUNT_FILE"; echo 0 > "$COUNT_FILE"
-  if [ -f "$ALERTED" ]; then
-    printf 'grok-mcp funnel is healthy again as of %s\n\n%s\n' "$(stamp)" "$out" \
-      | "$NOTIFY" "✅ grok-mcp RECOVERED"
-    rm -f "$ALERTED"
-  fi
+  # --- healthy: reset streak and clear alert marker silently ------------------
+  echo 0 > "$COUNT_FILE"
+  rm -f "$ALERTED"
   echo "health-check: OK"
   exit 0
 fi
