@@ -268,5 +268,62 @@ class TestIntervalDetect(unittest.TestCase):
         self.assertEqual(detect_interval_candidates(txns, [], as_of=date(2026, 10, 3)), [])
 
 
+class TestIntervalDays(unittest.TestCase):
+    def _haircut_bill(self) -> dict:
+        return {
+            "name": "Haircut",
+            "match": r"(?i)haircut|barber|salon|great\s*clips|supercuts|sports?\s*clips",
+            "amount_cents": 5000,
+            "interval_days": 42,
+            "anchor_date": "2026-12-01",
+            "follow_amount": False,
+        }
+
+    def test_six_week_due_dates_from_anchor(self):
+        from budget_bot.rules import bill_due_dates_in_range, bill_interval_days
+
+        bill = self._haircut_bill()
+        self.assertEqual(bill_interval_days(bill), 42)
+        self.assertEqual(
+            bill_due_dates_in_range({"interval_weeks": 6, "anchor_date": "2026-12-01"}, date(2026, 12, 1), date(2027, 3, 1)),
+            [date(2026, 12, 1), date(2027, 1, 12), date(2027, 2, 23)],
+        )
+        self.assertEqual(bill_due_dates_in_range(bill, date(2026, 11, 1), date(2026, 11, 30)), [])
+        self.assertEqual(
+            bill_due_dates_in_range(bill, date(2026, 12, 1), date(2027, 3, 1)),
+            [date(2026, 12, 1), date(2027, 1, 12), date(2027, 2, 23)],
+        )
+
+    def test_rolling_pace_no_double_count_on_post(self):
+        from budget_bot.rules import evaluate_budget
+
+        bill = self._haircut_bill()
+        cfg = {**DEFAULT_CONFIG, "bills": [bill], "reserves": [], "goals": []}
+
+        # Before haircut posts on anchor date 2026-12-01: $50 reserved in committed pace
+        snap_unpaid = evaluate_budget(cfg=cfg, txns=[], as_of=date(2026, 12, 1), period_kind="rolling_30d")
+        self.assertEqual(snap_unpaid.bills_reserved_cents, 5000)
+        self.assertEqual(snap_unpaid.committed_cents, 5000)
+
+        # Once $50 haircut posts on 2026-12-01: spend=$50, reserve=$0 -> committed=$50 (no double-count)
+        posted = [_txn("h1", "2026-12-01", 5000, "The Breakroom Barber Shop")]
+        snap_paid = evaluate_budget(cfg=cfg, txns=posted, as_of=date(2026, 12, 1), period_kind="rolling_30d")
+        self.assertEqual(snap_paid.spend_to_date, 5000)
+        self.assertEqual(snap_paid.bills_reserved_cents, 0)
+        self.assertEqual(snap_paid.committed_cents, 5000)
+
+        # Next 6-week due (2027-01-12) enters rolling 7-day-ahead window on 2027-01-05
+        snap_next = evaluate_budget(cfg=cfg, txns=posted, as_of=date(2027, 1, 5), period_kind="rolling_30d")
+        self.assertEqual(snap_next.bills_reserved_cents, 5000)
+        self.assertEqual(snap_next.committed_cents, 5000)
+
+        # Posting the Jan 12 haircut clears the second due without double-counting
+        posted2 = posted + [_txn("h2", "2027-01-12", 5000, "The Breakroom Barber Shop")]
+        snap_next_paid = evaluate_budget(cfg=cfg, txns=posted2, as_of=date(2027, 1, 12), period_kind="rolling_30d")
+        self.assertEqual(snap_next_paid.spend_to_date, 5000)
+        self.assertEqual(snap_next_paid.bills_reserved_cents, 0)
+        self.assertEqual(snap_next_paid.committed_cents, 5000)
+
+
 if __name__ == "__main__":
     unittest.main()

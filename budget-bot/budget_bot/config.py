@@ -55,6 +55,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # cadence: "annual" → once-yearly due (month + day_of_month); leftover always
     # 1/12; cash-vs-bills uses the cash pull; charge month spend counts 1/12.
     # interval_months: 2–6 (anchor YYYY-MM) → full amount_cents on that cadence.
+    # interval_days / interval_weeks (anchor_date YYYY-MM-DD) → full amount_cents every N days/weeks.
     # Same Spotify path as a monthly bill (reserve, cash-vs-bills, arrears, clear,
     # amount-follow). Not a 1/N sinking fund. 1 is the default monthly row.
     # renews: false → term ends 12 months after the last in-band post (no next pull).

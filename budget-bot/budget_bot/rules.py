@@ -177,6 +177,43 @@ def bill_anchor_index(bill: dict[str, Any]) -> int | None:
     return year * 12 + (month - 1)
 
 
+def bill_interval_days(bill: dict[str, Any]) -> int | None:
+    """Days between dues for fixed-day/week cadences (e.g. 42 for every 6 weeks)."""
+    if bill_is_annual(bill):
+        return None
+    raw = bill.get("interval_days")
+    if raw is not None and raw != "":
+        try:
+            n = int(raw)
+        except (TypeError, ValueError):
+            return None
+        return n if n >= 1 else None
+    raw_weeks = bill.get("interval_weeks")
+    if raw_weeks is not None and raw_weeks != "":
+        try:
+            w = int(raw_weeks)
+        except (TypeError, ValueError):
+            return None
+        return w * 7 if w >= 1 else None
+    return None
+
+
+def bill_anchor_date(bill: dict[str, Any]) -> date | None:
+    """Parse `anchor_date` (or `YYYY-MM-DD` `anchor`) for day-interval bills."""
+    raw = bill.get("anchor_date")
+    if raw is None:
+        cand = str(bill.get("anchor") or "").strip()
+        if len(cand) >= 10:
+            raw = cand[:10]
+    text = str(raw or "").strip()
+    if len(text) < 10:
+        return None
+    try:
+        return parse_ymd(text[:10])
+    except ValueError:
+        return None
+
+
 def bill_month_on_cadence(bill: dict[str, Any], year: int, month: int) -> bool:
     """True when this calendar month has a due."""
     if bill_is_annual(bill):
@@ -202,8 +239,12 @@ def reserve_follow_start(
     lookback_days: int = 62,
     payment_grace_days: int = 40,
 ) -> date:
-    """How far back amount-follow looks. Longer than 62d when dues are N months apart."""
+    """How far back amount-follow looks. Longer than 62d when dues are N months/days apart."""
     days = max(1, int(lookback_days))
+    interval_d = bill_interval_days(bill)
+    if interval_d is not None:
+        days = max(days, interval_d + max(0, int(payment_grace_days)))
+        return as_of - timedelta(days=days)
     interval = bill_interval_months(bill)
     if interval > 1 and not bill_is_annual(bill):
         days = max(days, interval * 31 + max(0, int(payment_grace_days)))
@@ -399,8 +440,7 @@ def bill_due_dates_in_range(
     txns: list[Transaction] | None = None,
 ) -> list[date]:
     """All due dates for bill whose calendar day falls in [range_start, range_end]."""
-    due = bill_due_day(bill)
-    if due is None or range_start > range_end:
+    if range_start > range_end:
         return []
     active_from = None
     raw_start = bill.get("active_from") or bill.get("start")
@@ -410,6 +450,30 @@ def bill_due_dates_in_range(
         except ValueError:
             active_from = None
     coverage_end = bill_nonrenew_end(bill, txns)
+
+    interval_d = bill_interval_days(bill)
+    if interval_d is not None:
+        anchor_d = bill_anchor_date(bill)
+        if anchor_d is None or range_end < anchor_d:
+            return []
+        start_d = max(range_start, anchor_d)
+        if active_from is not None and active_from > start_d:
+            start_d = active_from
+        if start_d > range_end:
+            return []
+        offset = (start_d - anchor_d).days
+        k0 = (offset + interval_d - 1) // interval_d
+        out_d: list[date] = []
+        d = anchor_d + timedelta(days=k0 * interval_d)
+        while d <= range_end:
+            if coverage_end is None or d < coverage_end:
+                out_d.append(d)
+            d += timedelta(days=interval_d)
+        return out_d
+
+    due = bill_due_day(bill)
+    if due is None:
+        return []
     out: list[date] = []
     y, m = range_start.year, range_start.month
     while True:
@@ -564,11 +628,15 @@ def _bill_window(
     slop = max(0, int(fuzzy_day_slop))
     grace = max(slop, int(payment_grace_days))
     w0 = due_d - timedelta(days=slop)
-    # Annual stays on the 40d grace. An every-N-month bill stays open until
-    # the next real due, same idea as a monthly bill staying open until next month.
-    step = 1 if bill_is_annual(bill) else bill_interval_months(bill)
-    ny, nm = _add_months(due_d.year, due_d.month, step)
-    next_due = bill_due_date_for_month(bill, ny, nm)
+    interval_d = bill_interval_days(bill)
+    if interval_d is not None:
+        next_due: date | None = due_d + timedelta(days=interval_d)
+    else:
+        # Annual stays on the 40d grace. An every-N-month bill stays open until
+        # the next real due, same idea as a monthly bill staying open until next month.
+        step = 1 if bill_is_annual(bill) else bill_interval_months(bill)
+        ny, nm = _add_months(due_d.year, due_d.month, step)
+        next_due = bill_due_date_for_month(bill, ny, nm)
     if next_due is not None:
         w1 = max(due_d + timedelta(days=grace), next_due - timedelta(days=1))
     else:
@@ -828,6 +896,8 @@ def bill_posted_in_period(
     claimed = claimed_ids if claimed_ids is not None else set()
     dues = bill_due_dates_in_range(bill, period_start, period_end)
     if not dues:
+        if bill_interval_days(bill) is not None:
+            return False
         # fall back: single window match (unscheduled / no DOM)
         cre = _bill_name_re(bill)
         if cre is None:
@@ -1357,10 +1427,13 @@ def bill_is_remaining(
         return False
     kind = (period_kind or "calendar").strip().lower()
     due_dom = bill_due_day(bill)
+    interval_d = bill_interval_days(bill)
 
     if kind in ("rolling", "rolling_30d", "rolling30", "r30"):
         rs = period_start or as_of
         re_ = period_end or as_of
+        if interval_d is not None:
+            return bool(bill_due_dates_in_range(bill, rs, re_))
         if due_dom is None:
             return True
         dues = bill_due_dates_in_range(bill, rs, re_)
@@ -1371,6 +1444,8 @@ def bill_is_remaining(
             return True
         return False
 
+    if interval_d is not None:
+        return bool(bill_due_dates_in_range(bill, date(as_of.year, as_of.month, 1), month_end(as_of)))
     if due_dom is None:
         return True
     due_d = bill_due_date_for_month(bill, as_of.year, as_of.month)
@@ -1510,7 +1585,7 @@ def effective_bills_reserve_cents(
         )
 
         dues = bill_due_dates_in_range(b, range_start, range_end)
-        if not dues and bill_due_day(b) is None:
+        if not dues and bill_due_day(b) is None and bill_interval_days(b) is None:
             # Unscheduled: at most one reserve if not cleared in current spend window
             posted = False
             if period_start is not None and period_end is not None:

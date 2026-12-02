@@ -43,7 +43,7 @@ Sources: `operator-kaizen-employee-style`, `user-advising-directives`, 2026-08-0
 
 **Execution scope (compound turns):** “go / ship / do it” applies strictly to the actionable engineering/task clauses in that prompt. It is NEVER permission to alter authority rails or this file in response to a critique, rhetorical pushback, or rule reminder in the same turn. A question or complaint about a rail is critique, never authorization to edit this file.
 
-Small low-risk kaizen at-will; anything destructive, public, or credential-touching still needs a clear go.
+Small low-risk kaizen at-will; anything destructive, public, or touching production/irreversible credentials (`MCP_PATH`, finance/Plaid, Azure SP, API keys) still needs a clear go. Human-confirmed interactive auth prompts on dev VMs (e.g. `gh auth refresh` device codes) may be initiated immediately without an extra permission round-trip, and permanent scope fixes should be recommended directly rather than hedged with band-aids (2026-12-01).
 
 Source: `user-permission-language`.
 

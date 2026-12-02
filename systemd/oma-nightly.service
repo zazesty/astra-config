@@ -1,0 +1,13 @@
+[Unit]
+Description=Nightly open-math-agents proof run on Azure VM lean-dev
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/root
+ExecStart=/root/astra-config/scripts/oma-nightly.sh
+TimeoutStartSec=4h
+StandardOutput=journal
+StandardError=journal

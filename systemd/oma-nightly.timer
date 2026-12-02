@@ -1,0 +1,11 @@
+[Unit]
+Description=Run oma-nightly daily at 00:30 PT (off-peak Azure northcentralus & GitHub)
+
+[Timer]
+OnCalendar=*-*-* 00:30:00
+RandomizedDelaySec=120
+Persistent=false
+Unit=oma-nightly.service
+
+[Install]
+WantedBy=timers.target

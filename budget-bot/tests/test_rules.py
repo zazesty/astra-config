@@ -2609,5 +2609,59 @@ class TestXaiMonth(unittest.TestCase):
         self.assertEqual(second[0]["status"], "skipped_dedup")
 
 
+class TestCostcoExecutiveAnnual(unittest.TestCase):
+    def setUp(self):
+        self.costco = {
+            "active_from": "2026-12-01",
+            "annual_cents": 13000,
+            "cadence": "annual",
+            "day_of_month": 1,
+            "institution": "alliant",
+            "match": r"(?i)\bcostco\b(?!\s*gas)",
+            "month": 12,
+            "name": "Costco Executive",
+        }
+        self.cfg = dict(DEFAULT_CONFIG)
+        self.cfg["hardcap_cents"] = 120_000
+        self.cfg["bills"] = [self.costco]
+        self.cfg["bill_arrears_lookback_months"] = 6
+
+    def test_unposted_reserves_amortized_and_cash_pull(self):
+        snap = evaluate_budget([], self.cfg, as_of=date(2026, 12, 1))
+        self.assertEqual(snap.bills_reserved_cents, 1083)
+        self.assertEqual(snap.spend_to_date, 0)
+        due = upcoming_unpaid_bills_cents(
+            [self.costco], [], date(2026, 12, 1), horizon_days=5
+        )
+        self.assertEqual(due, 13000)
+
+    def test_posted_renewal_dedups_and_amortizes_one_twelfth(self):
+        tx = [
+            Transaction(
+                id="costco-renewal",
+                date="2026-12-01",
+                amount_cents=13000,
+                name="COSTCO ANNUAL RENEWAL",
+                merchant_name="Costco",
+                institution="alliant-credit-union",
+            ),
+            Transaction(
+                id="costco-gas",
+                date="2026-12-01",
+                amount_cents=6500,
+                name="COSTCO GAS #066",
+                merchant_name="Costco Gas",
+                institution="alliant-credit-union",
+            ),
+        ]
+        snap = evaluate_budget(tx, self.cfg, as_of=date(2026, 12, 1))
+        self.assertEqual(snap.bills_reserved_cents, 0)
+        self.assertEqual(snap.spend_to_date, 6500 + 1083)
+        due = upcoming_unpaid_bills_cents(
+            [self.costco], tx, date(2026, 12, 1), horizon_days=5
+        )
+        self.assertEqual(due, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
