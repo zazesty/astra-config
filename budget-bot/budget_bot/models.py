@@ -37,6 +37,7 @@ class Transaction:
     pending: bool = False
     transfer: bool = False  # internal transfer — exclude from spend
     excluded: bool = False  # force exclude
+    pending_transaction_id: str | None = None
 
     def display_name(self) -> str:
         return (self.merchant_name or self.name or "unknown").strip()
@@ -49,10 +50,14 @@ class Transaction:
         return bool(_REFUND_NAME_RE.search(blob))
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        d = asdict(self)
+        if d.get("pending_transaction_id") is None:
+            d.pop("pending_transaction_id", None)
+        return d
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> Transaction:
+        ptid = d.get("pending_transaction_id")
         return cls(
             id=str(d["id"]),
             date=str(d["date"]),
@@ -65,6 +70,7 @@ class Transaction:
             pending=bool(d.get("pending", False)),
             transfer=bool(d.get("transfer", False)),
             excluded=bool(d.get("excluded", False)),
+            pending_transaction_id=str(ptid) if ptid else None,
         )
 
 

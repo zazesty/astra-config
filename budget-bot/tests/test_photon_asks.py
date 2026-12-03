@@ -171,6 +171,163 @@ class PhotonAsksTests(unittest.TestCase):
         self.assertEqual(res["error"], "no_pending")
         self.assertTrue(photon_asks_path().is_file())
 
+    def test_photon_yes_claims_exclusively_and_blocks_second_row(self):
+        from budget_bot.buy_queue import persist_buy_queue_pulls
+
+        self._write_cfg(
+            buy_queue=[
+                {
+                    "id": "tint-1",
+                    "name": "Window tinting 1",
+                    "amount_cents": 50000,
+                    "merchant": "",
+                    "match": "",
+                    "confirm": True,
+                    "not_before": "2026-11-05",
+                },
+                {
+                    "id": "tint-2",
+                    "name": "Window tinting 2",
+                    "amount_cents": 50000,
+                    "merchant": "EAST BAY TINT",
+                    "match": "EAST BAY TINT",
+                    "not_before": "2026-11-05",
+                },
+            ]
+        )
+        tx = Transaction(
+            id="plaid-post-99",
+            pending_transaction_id="plaid-pend-99",
+            date="2026-11-06",
+            amount_cents=51000,
+            name="EAST BAY TINT",
+            merchant_name="EAST BAY TINT",
+        )
+        with patch("budget_bot.buy_queue_sync.reconcile_buy_queue", lambda c: c):
+            # Both rows match tx; tint-2 is named (rank 0) and tint-1 is amount-only (rank 1).
+            # Let's enqueue a Photon ask directly for tint-1 on plaid-pend-99 and confirm Yes.
+            entry = enqueue_photon_ask(
+                kind="buy_queue_ask",
+                key="buyq-ask:tint-1:plaid-pend-99",
+                item_id="tint-1",
+                name="Window tinting 1",
+                summary="Window tinting 1",
+                meta={
+                    "id": "tint-1",
+                    "txn_id": "plaid-pend-99",
+                    "canonical_purchase_id": "plaid-pend-99",
+                    "amount_cents": 50000,
+                    "txn_cents": 50000,
+                },
+            )
+            res = resolve_photon_ask("y", entry["code"])
+            self.assertTrue(res["ok"])
+            # Now tint-2 must NOT auto-pull on the posted version (with expected tax) of same purchase
+            cfg = json.loads((self.state / "config.json").read_text())
+            self.assertEqual(persist_buy_queue_pulls(cfg, [tx]), [])
+            # And a Photon ask for tint-2 on tx must fail with already_claimed conflict
+            entry2 = enqueue_photon_ask(
+                kind="buy_queue_ask",
+                key="buyq-ask:tint-2:plaid-pend-99",
+                item_id="tint-2",
+                name="Window tinting 2",
+                summary="Window tinting 2",
+                meta={
+                    "id": "tint-2",
+                    "txn_id": "plaid-post-99",
+                    "pending_transaction_id": "plaid-pend-99",
+                    "canonical_purchase_id": "plaid-pend-99",
+                    "amount_cents": 50000,
+                    "txn_cents": 51000,
+                },
+            )
+            res2 = resolve_photon_ask("y", entry2["code"])
+            self.assertFalse(res2["ok"])
+            self.assertEqual(res2["error"], "already_claimed")
+            cfg_after = json.loads((self.state / "config.json").read_text())
+            self.assertEqual([r["id"] for r in cfg_after["buy_queue"]], ["tint-2"])
+
+    def test_outstanding_confirmation_blocks_fallback_and_row_auto_claim_in_subsequent_pass(self):
+        from budget_bot.buy_queue import persist_buy_queue_pulls
+
+        laptop = {
+            "id": "x1-carbon-g9",
+            "name": "Lenovo X1 Carbon gen 9",
+            "amount_cents": 50000,
+            "merchant": "eBay",
+            "match": "eBay",
+            "not_before": "2026-11-01",
+        }
+        tint = {
+            "id": "window-tint",
+            "name": "Window tinting",
+            "amount_cents": 50000,
+            "merchant": "",
+            "match": "",
+            "confirm": True,
+            "not_before": "2026-11-01",
+        }
+        ebay_fallback = {
+            "id": "ebay-dock",
+            "name": "eBay Dock",
+            "amount_cents": 51000,
+            "merchant": "eBay",
+            "match": "eBay",
+            "not_before": "2026-11-01",
+        }
+        t_pend = Transaction(
+            id="plaid-pend-50",
+            date="2026-11-05",
+            amount_cents=50000,
+            name="EBAY",
+            merchant_name="eBay",
+        )
+        t_post = Transaction(
+            id="plaid-post-50",
+            pending_transaction_id="plaid-pend-50",
+            date="2026-11-06",
+            amount_cents=50000,
+            name="EBAY",
+            merchant_name="eBay",
+        )
+        t_other = Transaction(
+            id="plaid-other-51",
+            date="2026-11-07",
+            amount_cents=50000,
+            name="EBAY",
+            merchant_name="eBay",
+        )
+
+        # Pass 1: mixed-rank ambiguity asks about stronger (laptop), does not auto-pull.
+        cfg = self._write_cfg(buy_queue=[laptop, tint])
+        self.assertEqual(persist_buy_queue_pulls(cfg, [t_pend]), [])
+        res = notify_buy_queue_asks(cfg, [t_pend], dry_run=False)
+        self.assertEqual(len(res), 1)
+        pending = list_pending_photon_asks()
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["item_id"], "x1-carbon-g9")
+
+        # Pass 2 (while confirmation outstanding):
+        # - Even if tint is removed so laptop is the sole match, laptop must NOT auto-claim t_post (alias of t_pend).
+        # - Nor can laptop auto-claim a new txn t_other while its confirmation is outstanding.
+        self._write_cfg(buy_queue=[laptop])
+        self.assertEqual(persist_buy_queue_pulls(cfg, [t_post]), [])
+        self.assertEqual(persist_buy_queue_pulls(cfg, [t_other]), [])
+
+        # - Even if laptop is removed and a confirm=False fallback (ebay_fallback) matches t_post,
+        #   fallback must NOT auto-claim t_post while confirmation for t_pend is outstanding.
+        self._write_cfg(buy_queue=[ebay_fallback])
+        self.assertEqual(persist_buy_queue_pulls(cfg, [t_post]), [])
+
+        # Once the user answers 'no' to laptop, the rejection is recorded and ask is no longer pending,
+        # so the fallback can now claim t_post on the subsequent pass.
+        ans = resolve_photon_ask("n", pending[0]["code"])
+        self.assertTrue(ans["ok"])
+        self.assertEqual(
+            [p["id"] for p in persist_buy_queue_pulls(cfg, [t_post])],
+            ["ebay-dock"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

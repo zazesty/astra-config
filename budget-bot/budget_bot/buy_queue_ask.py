@@ -98,8 +98,13 @@ def mint_ask(ask: dict[str, Any]) -> str:
     data = _load()
     rid = str(ask.get("id") or "")
     txn = str(ask.get("txn_id") or "")
+    ptid = str(ask.get("pending_transaction_id") or "").strip() or None
+    canon = str(ask.get("canonical_purchase_id") or "").strip() or ptid or txn
     for token, row in (data.get("asks") or {}).items():
-        if row.get("id") == rid and row.get("txn_id") == txn:
+        if row.get("id") != rid:
+            continue
+        row_canon = str(row.get("canonical_purchase_id") or "").strip()
+        if row.get("txn_id") == txn or (canon and row_canon and row_canon == canon):
             return _url(secret, token)
     token = secrets.token_hex(16)
     data["asks"][token] = {
@@ -108,6 +113,8 @@ def mint_ask(ask: dict[str, Any]) -> str:
         "merchant": str(ask.get("merchant") or ""),
         "amount_cents": int(ask.get("amount_cents") or 0),
         "txn_id": txn,
+        "pending_transaction_id": ptid,
+        "canonical_purchase_id": canon,
         "txn_cents": int(ask.get("txn_cents") or 0),
         "txn_date": str(ask.get("txn_date") or "")[:10],
         "created": _now(),
@@ -206,13 +213,32 @@ def apply_answer(token: str, answer: str) -> tuple[int, bytes]:
     if answer not in ("yes", "no"):
         return 400, page_html(ask, message="Tap Yes or No.")
     if ask.get("answer") == "yes" or answer == "yes":
-        cleared = _clear_row(str(ask.get("id") or ""))
+        res = _clear_ask_claim(ask)
+        if res.get("conflict"):
+            claimed_name = str(res.get("claimed_name") or res.get("claimed_by") or "another item")
+            ask["answer"] = "conflict"
+            ask["answered_at"] = _now()
+            data["asks"][token] = ask
+            _save(data)
+            return 200, page_html(
+                ask,
+                message=f"Already claimed for {claimed_name}. Left on the list.",
+            )
+        cleared = bool(res.get("dropped"))
         ask["answer"] = "yes"
         ask["answered_at"] = _now()
         data["asks"][token] = ask
         _save(data)
         msg = "Cleared. It's off the list." if cleared else "Already off the list."
         return 200, page_html(ask, message=msg)
+    from .buy_queue import record_buy_queue_rejection
+
+    record_buy_queue_rejection(
+        row_id=str(ask.get("id") or ""),
+        txn_id=str(ask.get("txn_id") or "") or None,
+        pending_transaction_id=str(ask.get("pending_transaction_id") or "") or None,
+        canonical_id=str(ask.get("canonical_purchase_id") or "") or None,
+    )
     ask["answer"] = "no"
     ask["answered_at"] = _now()
     data["asks"][token] = ask
@@ -220,15 +246,27 @@ def apply_answer(token: str, answer: str) -> tuple[int, bytes]:
     return 200, page_html(ask, message="Left on the list.", buttons=True)
 
 
-def _clear_row(row_id: str) -> bool:
-    from .buy_queue import drop_buy_queue_row
+def _clear_ask_claim(ask: dict[str, Any]) -> dict[str, Any]:
+    from .buy_queue import confirm_buy_queue_claim
     from .buy_queue_sync import reconcile_buy_queue
     from .config import load_config
 
     cfg = load_config()
-    dropped = drop_buy_queue_row(cfg, row_id, reason="ask-yes")
-    reconcile_buy_queue(load_config())
-    return dropped
+    res = confirm_buy_queue_claim(
+        cfg,
+        row_id=str(ask.get("id") or ""),
+        txn_id=str(ask.get("txn_id") or "") or None,
+        pending_transaction_id=str(ask.get("pending_transaction_id") or "") or None,
+        canonical_id=str(ask.get("canonical_purchase_id") or "") or None,
+        row_name=str(ask.get("name") or ask.get("id") or ""),
+        amount_cents=int(ask.get("amount_cents") or 0),
+        txn_cents=int(ask.get("txn_cents") or 0),
+        source="web_yes",
+        reason="ask-yes",
+    )
+    if not res.get("conflict"):
+        reconcile_buy_queue(load_config())
+    return res
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -265,6 +303,15 @@ class Handler(BaseHTTPRequestHandler):
             return
         if ask.get("answer") == "yes":
             self._send(200, page_html(ask, message="Already off the list."))
+            return
+        if ask.get("answer") == "conflict":
+            self._send(
+                200,
+                page_html(
+                    ask,
+                    message="That charge was already claimed for another item. Left on the list.",
+                ),
+            )
             return
         if ask.get("answer") == "no":
             self._send(200, page_html(ask, message="Left on the list.", buttons=True))

@@ -206,9 +206,14 @@ def enqueue_photon_ask(
     """Add (or return existing) pending binary ask with a short sequential code."""
     cur = _now_utc(now)
     doc, _ = _load_doc(now=cur)
+    canon_meta = str((meta or {}).get("canonical_purchase_id") or "").strip()
     for row in doc["pending"]:
         if row.get("key") == key:
             return dict(row)
+        if kind == "buy_queue_ask" and canon_meta and row.get("kind") == kind and row.get("item_id") == str(item_id):
+            row_canon = str((row.get("meta") or {}).get("canonical_purchase_id") or "").strip()
+            if row_canon == canon_meta:
+                return dict(row)
     seq = int(doc.get("next_seq") or 1)
     entry = {
         "code": str(seq),
@@ -237,7 +242,14 @@ def list_pending_photon_asks(*, now: datetime | None = None) -> list[dict[str, A
     return rows
 
 
-def _mark_web_ask_answered(item_id: str, txn_id: str | None, answer: str, now: datetime) -> None:
+def _mark_web_ask_answered(
+    item_id: str,
+    txn_id: str | None,
+    answer: str,
+    now: datetime,
+    *,
+    canonical_id: str | None = None,
+) -> None:
     """Keep buy_queue_asks.json in sync if a web ask row already exists for this charge."""
     asks_path = state_dir() / "buy_queue_asks.json"
     if not asks_path.is_file():
@@ -253,7 +265,11 @@ def _mark_web_ask_answered(item_id: str, txn_id: str | None, answer: str, now: d
     for row in asks.values():
         if not isinstance(row, dict):
             continue
-        if row.get("id") == item_id and (not txn_id or row.get("txn_id") == txn_id):
+        if row.get("id") != item_id:
+            continue
+        row_canon = str(row.get("canonical_purchase_id") or "").strip() or None
+        matches_txn = (not txn_id and not canonical_id) or (txn_id and row.get("txn_id") == txn_id) or (canonical_id and row_canon == canonical_id)
+        if matches_txn:
             row["answer"] = answer
             row["answered_at"] = _iso(now)
             changed = True
@@ -313,22 +329,65 @@ def resolve_photon_ask(
     meta = dict(target.get("meta") or {})
 
     if kind == "buy_queue_ask":
-        from .buy_queue import drop_buy_queue_row
+        from .buy_queue import confirm_buy_queue_claim, record_buy_queue_rejection
         from .buy_queue_sync import reconcile_buy_queue
         from .config import load_config
 
         txn_id = str(meta.get("txn_id") or "") or None
+        ptid = str(meta.get("pending_transaction_id") or "") or None
+        canon = str(meta.get("canonical_purchase_id") or "") or None
         if norm_ans == "yes":
-            dropped = drop_buy_queue_row(load_config(), item_id, reason="photon-yes")
+            res = confirm_buy_queue_claim(
+                load_config(),
+                row_id=item_id,
+                txn_id=txn_id,
+                pending_transaction_id=ptid,
+                canonical_id=canon,
+                row_name=name,
+                amount_cents=int(meta.get("amount_cents") or 0),
+                txn_cents=int(meta.get("txn_cents") or 0),
+                source="photon_yes",
+                reason="photon-yes",
+            )
+            if res.get("conflict"):
+                claimed_name = str(res.get("claimed_name") or res.get("claimed_by") or "another item")
+                msg = f'That charge was already claimed for "{claimed_name}". Left "{name}" on buy list.'
+                doc["pending"] = [r for r in pending if str(r.get("code")) != str(target.get("code"))]
+                resolved = list(doc.get("resolved") or [])
+                resolved.append(
+                    {
+                        **target,
+                        "answer": "conflict",
+                        "resolved_at": _iso(cur),
+                        "result_message": msg,
+                    }
+                )
+                doc["resolved"] = resolved[-40:]
+                _save_doc(doc)
+                return {
+                    "ok": False,
+                    "error": "already_claimed",
+                    "code": str(target.get("code")),
+                    "kind": kind,
+                    "item_id": item_id,
+                    "message": msg,
+                }
             reconcile_buy_queue(load_config())
-            _mark_web_ask_answered(item_id, txn_id, "yes", cur)
+            _mark_web_ask_answered(item_id, txn_id, "yes", cur, canonical_id=canon)
+            dropped = bool(res.get("dropped"))
             msg = (
                 f'Cleared "{name}" from buy list.'
                 if dropped
                 else f'"{name}" was already off the buy list.'
             )
         else:
-            _mark_web_ask_answered(item_id, txn_id, "no", cur)
+            record_buy_queue_rejection(
+                row_id=item_id,
+                txn_id=txn_id,
+                pending_transaction_id=ptid,
+                canonical_id=canon,
+            )
+            _mark_web_ask_answered(item_id, txn_id, "no", cur, canonical_id=canon)
             msg = f'Left "{name}" on buy list.'
     elif kind == "interval_candidate":
         from .recurring import dismiss_interval_candidate, enroll_interval_candidate

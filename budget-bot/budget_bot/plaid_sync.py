@@ -264,8 +264,14 @@ def plaid_txn_to_hermes(
     # Belt-and-suspenders: never treat CU debit-card purchases as transfers
     if is_debit_card_purchase(name=str(name), merchant_name=str(merchant or "")):
         transfer = False
+    tid = raw.get("transaction_id")
+    ptid = raw.get("pending_transaction_id")
+    pending_tid: str | None = None
+    if ptid and tid and str(ptid) != str(tid):
+        raw_ptid = str(ptid)
+        pending_tid = raw_ptid if raw_ptid.startswith("plaid-") else f"plaid-{raw_ptid}"
     return Transaction(
-        id="plaid-" + str(raw.get("transaction_id") or raw.get("pending_transaction_id")),
+        id="plaid-" + str(tid or ptid),
         date=d,
         amount_cents=amount_cents,
         name=str(name)[:200],
@@ -276,6 +282,7 @@ def plaid_txn_to_hermes(
         pending=pending,
         transfer=transfer,
         excluded=False,
+        pending_transaction_id=pending_tid,
     )
 
 

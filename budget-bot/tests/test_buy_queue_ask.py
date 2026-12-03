@@ -156,6 +156,46 @@ class TestAskPage(unittest.TestCase):
         )
         self.assertNotIn("PUSHOVER_URL", _push_env(bad))
 
+    def test_web_yes_conflict_when_already_claimed_by_other_row(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = {
+                "buy_queue": [
+                    {"id": "row-a", "name": "Row A", "amount_cents": 10000, "confirm": True},
+                    {"id": "row-b", "name": "Row B", "amount_cents": 10000, "confirm": True},
+                ]
+            }
+            (root / "config.json").write_text(json.dumps(cfg))
+            with (
+                patch("budget_bot.config.state_dir", lambda: root),
+                patch("budget_bot.buy_queue.state_dir", lambda: root),
+                patch("budget_bot.config.config_path", lambda: root / "config.json"),
+                patch("budget_bot.buy_queue_sync.reconcile_buy_queue", lambda c: c),
+                patch("budget_bot.buy_queue_ask.funnel_host", lambda: "example.test"),
+            ):
+                url_a = mint_ask({**ASK, "id": "row-a", "name": "Row A", "txn_id": "plaid-pend-1"})
+                url_b = mint_ask({
+                    **ASK,
+                    "id": "row-b",
+                    "name": "Row B",
+                    "txn_id": "plaid-post-1",
+                    "pending_transaction_id": "plaid-pend-1",
+                    "canonical_purchase_id": "plaid-pend-1",
+                    "txn_cents": 10850,
+                })
+                tok_a = url_a.rsplit("/", 1)[-1]
+                tok_b = url_b.rsplit("/", 1)[-1]
+
+                code_a, body_a = apply_answer(tok_a, "yes")
+                self.assertEqual(code_a, 200)
+                self.assertIn(b"Cleared", body_a)
+
+                code_b, body_b = apply_answer(tok_b, "yes")
+                self.assertEqual(code_b, 200)
+                self.assertIn(b"Already claimed for Row A", body_b)
+                saved = json.loads((root / "config.json").read_text())
+                self.assertEqual([r["id"] for r in saved["buy_queue"]], ["row-b"])
+
 
 if __name__ == "__main__":
     unittest.main()

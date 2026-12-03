@@ -105,7 +105,7 @@ class TestProposedPulls(unittest.TestCase):
             [],
         )
 
-    def test_one_txn_one_row_closest_amount(self):
+    def test_one_txn_one_row_closest_amount_asks_strongest(self):
         q = [
             {
                 "id": "a",
@@ -121,8 +121,26 @@ class TestProposedPulls(unittest.TestCase):
             },
         ]
         t = _t(name="NORELCO", merchant_name="NORELCO", amount_cents=12400)
-        pulls = proposed_buy_queue_pulls(q, [t])
-        self.assertEqual([p["id"] for p in pulls], ["b"])
+        self.assertEqual(proposed_buy_queue_pulls(q, [t]), [])
+        asks = proposed_buy_queue_asks(q, [t])
+        self.assertEqual([a["id"] for a in asks], ["b"])
+        self.assertTrue(asks[0]["ambiguous"])
+
+    def test_one_row_multiple_txns_asks_strongest(self):
+        q = [
+            {
+                "id": "norelco",
+                "name": "Norelco",
+                "amount_cents": 12500,
+                "match": r"NORELCO",
+            }
+        ]
+        t1 = _t(id="t1", name="NORELCO", merchant_name="NORELCO", amount_cents=12000)
+        t2 = _t(id="t2", name="NORELCO", merchant_name="NORELCO", amount_cents=12400)
+        self.assertEqual(proposed_buy_queue_pulls(q, [t1, t2]), [])
+        asks = proposed_buy_queue_asks(q, [t1, t2])
+        self.assertEqual([(a["id"], a["txn_id"]) for a in asks], [("norelco", "t2")])
+        self.assertTrue(asks[0]["ambiguous"])
 
     def test_not_before_skips_older_ledger_hit(self):
         row = {
@@ -359,7 +377,7 @@ class TestProposedPulls(unittest.TestCase):
         self.assertEqual(proposed_buy_queue_pulls([row], [t]), [])
         self.assertEqual(proposed_buy_queue_asks([row], [t]), [])
 
-    def test_named_match_beats_amount_ask(self):
+    def test_named_match_with_eligible_amount_row_asks_stronger_and_skips_ineligible(self):
         laptop = {
             "id": "x1-carbon-g9",
             "name": "Lenovo X1 Carbon gen 9",
@@ -383,11 +401,45 @@ class TestProposedPulls(unittest.TestCase):
             merchant_name="EBAY",
             amount_cents=50000,
         )
+        # Both pass eligibility (mixed rank: rank 0 laptop + rank 1 tint) -> ask stronger, no auto-pull.
+        self.assertEqual(proposed_buy_queue_pulls([laptop, tint], [t]), [])
+        asks = proposed_buy_queue_asks([laptop, tint], [t])
+        self.assertEqual([a["id"] for a in asks], ["x1-carbon-g9"])
+        self.assertTrue(asks[0]["ambiguous"])
+
+        # When the rank-1 row is NOT eligible (date before not_before), the rank-0 row auto-pulls.
+        tint_later = {**tint, "not_before": "2026-11-10"}
         self.assertEqual(
-            [p["id"] for p in proposed_buy_queue_pulls([laptop, tint], [t])],
+            [p["id"] for p in proposed_buy_queue_pulls([laptop, tint_later], [t])],
             ["x1-carbon-g9"],
         )
-        self.assertEqual(proposed_buy_queue_asks([laptop, tint], [t]), [])
+        self.assertEqual(proposed_buy_queue_asks([laptop, tint_later], [t]), [])
+
+    def test_same_pass_fallback_does_not_auto_claim_when_stronger_needs_confirm(self):
+        stronger = {
+            "id": "ebay-laptop",
+            "name": "Laptop",
+            "amount_cents": 50000,
+            "merchant": "eBay",
+            "match": "eBay",
+            "confirm": True,
+        }
+        fallback = {
+            "id": "ebay-dock",
+            "name": "Dock",
+            "amount_cents": 52000,
+            "merchant": "eBay",
+            "match": "eBay",
+        }
+        t1 = _t(id="e1", date="2026-11-05", name="EBAY", merchant_name="EBAY", amount_cents=50000)
+        t2 = _t(id="e2", date="2026-11-06", name="EBAY", merchant_name="EBAY", amount_cents=52000)
+        self.assertEqual(proposed_buy_queue_pulls([stronger, fallback], [t1]), [])
+        self.assertEqual(
+            [a["id"] for a in proposed_buy_queue_asks([stronger, fallback], [t1])],
+            ["ebay-laptop"],
+        )
+        # Even with a second matching charge in the same pass, fallback must not auto-claim.
+        self.assertEqual(proposed_buy_queue_pulls([stronger, fallback], [t1, t2]), [])
 
     def test_overlapping_amount_asks_closest_wins(self):
         tax = {
@@ -455,6 +507,143 @@ class TestPersist(unittest.TestCase):
                 log = (root / "buy_queue_pulled.jsonl").read_text().strip().splitlines()
                 self.assertEqual(len(log), 1)
                 self.assertEqual(json.loads(log[0])["id"], "honda-oil")
+
+    def test_durable_claim_blocks_repeated_and_pending_to_posted_with_tax(self):
+        from budget_bot.plaid_sync import plaid_txn_to_hermes
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = {
+                "buy_queue": [
+                    {
+                        "id": "honda-oil-1",
+                        "name": "Honda oil 1",
+                        "amount_cents": 10000,
+                        "match": r"HONDA",
+                    }
+                ]
+            }
+            (root / "config.json").write_text(json.dumps(cfg))
+            with (
+                patch("budget_bot.buy_queue.state_dir", lambda: root),
+                patch("budget_bot.config.state_dir", lambda: root),
+                patch("budget_bot.config.config_path", lambda: root / "config.json"),
+            ):
+                pend = plaid_txn_to_hermes(
+                    {
+                        "transaction_id": "pend-1",
+                        "date": "2026-09-23",
+                        "amount": 100.00,
+                        "name": "HONDA DEALER",
+                        "merchant_name": "HONDA DEALER",
+                        "pending": True,
+                    },
+                    institution="cu",
+                )
+                assert pend is not None
+                self.assertEqual(persist_buy_queue_pulls(cfg, [pend]), [])
+
+                posted_with_tax = plaid_txn_to_hermes(
+                    {
+                        "transaction_id": "post-2",
+                        "pending_transaction_id": "pend-1",
+                        "date": "2026-09-24",
+                        "amount": 108.50,
+                        "name": "HONDA DEALER",
+                        "merchant_name": "HONDA DEALER",
+                        "pending": False,
+                    },
+                    institution="cu",
+                )
+                assert posted_with_tax is not None
+                self.assertEqual(posted_with_tax.pending_transaction_id, "plaid-pend-1")
+                pulls1 = persist_buy_queue_pulls(cfg, [posted_with_tax])
+                self.assertEqual([p["id"] for p in pulls1], ["honda-oil-1"])
+
+                # Second row added later must NOT claim the same purchase (posted or pending alias)
+                cfg2 = {
+                    "buy_queue": [
+                        {
+                            "id": "honda-oil-2",
+                            "name": "Honda oil 2",
+                            "amount_cents": 10500,
+                            "match": r"HONDA",
+                        }
+                    ]
+                }
+                (root / "config.json").write_text(json.dumps(cfg2))
+                self.assertEqual(persist_buy_queue_pulls(cfg2, [posted_with_tax]), [])
+                pend_as_posted = Transaction.from_dict(
+                    {**pend.to_dict(), "pending": False}
+                )
+                self.assertEqual(persist_buy_queue_pulls(cfg2, [pend_as_posted]), [])
+
+    def test_concurrent_persist_buy_queue_pulls_is_exclusive(self):
+        import threading
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = {"buy_queue": list(QUEUE), "hardcap_cents": 105000}
+            (root / "config.json").write_text(json.dumps(cfg))
+            results = []
+            barrier = threading.Barrier(4)
+
+            def worker():
+                local_cfg = {"buy_queue": list(QUEUE), "hardcap_cents": 105000}
+                barrier.wait()
+                res = persist_buy_queue_pulls(local_cfg, [_t()])
+                results.append([p["id"] for p in res])
+
+            with (
+                patch("budget_bot.buy_queue.state_dir", lambda: root),
+                patch("budget_bot.config.state_dir", lambda: root),
+                patch("budget_bot.config.config_path", lambda: root / "config.json"),
+            ):
+                threads = [threading.Thread(target=worker) for _ in range(4)]
+                for th in threads:
+                    th.start()
+                for th in threads:
+                    th.join(timeout=5)
+
+            non_empty = [r for r in results if r]
+            self.assertEqual(non_empty, [["honda-oil"]])
+            log = (root / "buy_queue_pulled.jsonl").read_text().strip().splitlines()
+            self.assertEqual(len(log), 1)
+
+    def test_rejection_blocks_same_purchase_across_pending_to_posted_but_allows_other_txn(self):
+        from budget_bot.buy_queue import load_buy_queue_claims, record_buy_queue_rejection
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            row = {
+                "id": "tint",
+                "name": "Window tinting",
+                "amount_cents": 50000,
+                "merchant": "",
+                "match": "",
+                "confirm": True,
+                "not_before": "2026-11-05",
+            }
+            t_post = Transaction(
+                id="plaid-post-1",
+                pending_transaction_id="plaid-pend-1",
+                date="2026-11-06",
+                amount_cents=51000,
+                name="SOME SHOP",
+                merchant_name="SOME SHOP",
+            )
+            t_other = Transaction(
+                id="plaid-post-2",
+                date="2026-11-07",
+                amount_cents=50500,
+                name="TINT SHOP",
+                merchant_name="TINT SHOP",
+            )
+            with patch("budget_bot.buy_queue.state_dir", lambda: root):
+                record_buy_queue_rejection(row_id="tint", txn_id="plaid-pend-1")
+                claims = load_buy_queue_claims()
+                asks = proposed_buy_queue_asks([row], [t_post, t_other], claims=claims)
+                self.assertEqual([(a["id"], a["txn_id"]) for a in asks], [("tint", "plaid-post-2")])
 
 
 if __name__ == "__main__":
