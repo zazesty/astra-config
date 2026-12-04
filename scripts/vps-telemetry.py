@@ -388,7 +388,11 @@ def collect_churn(cache: dict) -> dict[str, dict[str, int]]:
     if PHOTON_HEAL_LOG.is_file():
         for line in PHOTON_HEAL_LOG.read_text(errors="replace").splitlines():
             low = line.lower()
-            if "restarted" not in low and "heal" not in low and "failed" not in low:
+            is_heal = (
+                "photon-heal: restart " in low
+                or "restarted" in low
+            ) and "restart failed" not in low
+            if not is_heal:
                 continue
             parts = line.split()
             if not parts:
@@ -396,8 +400,7 @@ def collect_churn(cache: dict) -> dict[str, dict[str, int]]:
             dt = parse_any_ts(parts[0])
             if dt and dt.astimezone(TZ).date() >= since_day:
                 d_str = dt.astimezone(TZ).date().isoformat()
-                if "restarted" in low:
-                    daily_counts[d_str]["photon_heals"] += 1
+                daily_counts[d_str]["photon_heals"] += 1
 
     churn_cache = cache.setdefault("churn_daily", {})
     for d_str, counts in daily_counts.items():

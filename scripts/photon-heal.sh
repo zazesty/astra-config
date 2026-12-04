@@ -47,7 +47,11 @@ SEND_ERR = re.compile(
     r"read ECONNRESET"
     r"|ConnectionError: \[upstream\]"
     r"|photon-canned send failed"
-    r"|UPSTREAM_STREAM_DEGRADED"
+)
+CONNECTED_RE = re.compile(
+    r"photon connected"
+    r"|\[photon\] connected"
+    r"|photon reconnected successfully"
 )
 DEGRADED = {"degraded", "failed", "down", "error"}
 
@@ -107,11 +111,11 @@ def append_log(line):
 
 
 def unresolved_send_error(log_text):
-    """True when a send failure sits after the latest 'photon connected'."""
+    """True when a send failure sits after the latest Photon connect/reconnect."""
     lines = log_text.splitlines()
     last = -1
     for i, line in enumerate(lines):
-        if "photon connected" in line:
+        if CONNECTED_RE.search(line):
             last = i
     if last < 0:
         return False
@@ -383,6 +387,22 @@ def self_test():
     check(
         "old send error is cleared by connect",
         decide("active", healthy, log_before, 10 * 3600, empty, now)[0],
+        "hold",
+    )
+    log_reconnected = "INFO gateway.run: ✓ photon connected\nread ECONNRESET\nINFO gateway.run: ✓ photon reconnected successfully\n"
+    check(
+        "send error cleared by background reconnect",
+        decide("active", healthy, log_reconnected, 10 * 3600, empty, now)[0],
+        "hold",
+    )
+    log_quiet_degraded = (
+        "INFO gateway.run: ✓ photon connected\n"
+        "ERROR gateway.run: Fatal photon adapter error (UPSTREAM_STREAM_DEGRADED): inbound stream silent for 600850ms\n"
+        "INFO hermes_plugins.platforms__photon.adapter: [photon] connected — sidecar on 127.0.0.1:8789\n"
+    )
+    check(
+        "quiet healthy stream UPSTREAM_STREAM_DEGRADED holds",
+        decide("active", healthy, log_quiet_degraded, 10 * 3600, empty, now)[0],
         "hold",
     )
     zombie = dict(healthy, zombie=True)

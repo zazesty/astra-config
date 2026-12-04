@@ -261,6 +261,10 @@ def _amount_only_row(row: dict[str, Any]) -> bool:
 def _row_matchable(row: dict[str, Any]) -> bool:
     if not row.get("id"):
         return False
+    if row.get("display_only") or row.get("match_enabled") is False:
+        return False
+    if int(row.get("amount_cents") or 0) <= 0:
+        return False
     if _has_name_pattern(row):
         return True
     return _amount_only_row(row) and needs_confirm(row)

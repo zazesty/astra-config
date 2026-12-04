@@ -14,6 +14,7 @@ import hashlib
 import json
 import re
 import subprocess
+import warnings
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -99,7 +100,7 @@ def _table_order_key(pri: str, amount: int, name: str) -> tuple:
     return (2, 0, amount, name)
 
 
-def parse_queue_table(text: str) -> list[dict[str, Any]] | None:
+def parse_queue_table(text: str, *, strict: bool = False) -> list[dict[str, Any]] | None:
     """Rows from the Order-now table. None when the table is missing or empty."""
     lines = text.splitlines()
     start = _find_queue_table(lines)
@@ -117,10 +118,15 @@ def parse_queue_table(text: str) -> list[dict[str, Any]] | None:
         if not name or name.lower() == "item":
             continue
         cents = _parse_dollars(price)
-        if cents is None:
+        if cents is None or cents <= 0:
+            msg = f"Buy-queue row {name!r} is missing a positive price (got {price!r}; FMV required)"
+            if strict:
+                raise ValueError(msg)
+            warnings.warn(msg, UserWarning, stacklevel=2)
             continue
         notes = " | ".join(rest).strip()
         ask = bool(re.search(r"\bask\b", notes, re.I))
+        display_only = bool(re.search(r"\b(?:display[- ]only|no[- ]match)\b", notes, re.I))
         id_match = re.search(r"\bid:([a-z0-9-]+)", notes, re.I)
         if id_match:
             rid = id_match.group(1).lower()
@@ -141,6 +147,7 @@ def parse_queue_table(text: str) -> list[dict[str, Any]] | None:
                 "notes": notes,
                 "pri": pri.strip(),
                 "ask": ask,
+                "display_only": display_only,
                 "not_before": not_before,
             }
         )
@@ -232,6 +239,10 @@ def _row_from_spec(spec: dict[str, Any], prev: dict[str, Any] | None) -> dict[st
         row["amount_cents"] = int(spec["amount_cents"])
         row["merchant"] = merchant
         row["not_before"] = not_before
+        if spec.get("display_only"):
+            row["display_only"] = True
+        else:
+            row.pop("display_only", None)
         if not merchant:
             row["match"] = ""
             row["confirm"] = True
@@ -250,6 +261,8 @@ def _row_from_spec(spec: dict[str, Any], prev: dict[str, Any] | None) -> dict[st
         "name": spec["name"],
         "not_before": not_before,
     }
+    if spec.get("display_only"):
+        row["display_only"] = True
     if not merchant or costco or _spec_asks(spec):
         row["confirm"] = True
     else:
@@ -292,6 +305,10 @@ def _stamp_from_table(
         nxt = dict(row)
         merchant = str(spec.get("merchant") or "").strip()
         nxt["merchant"] = merchant
+        if spec.get("display_only"):
+            nxt["display_only"] = True
+        else:
+            nxt.pop("display_only", None)
         costco = is_costco_merchant(merchant)
         asks = costco or _spec_asks(spec)
         if not merchant:

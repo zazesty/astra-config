@@ -1,0 +1,16 @@
+[Unit]
+Description=Job Scout one-click Done/Skip checklist server (127.0.0.1:8774)
+After=network-online.target tailscaled.service
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/root
+ExecStart=/usr/bin/python3 /root/astra-config/scripts/job-scout/server.py
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

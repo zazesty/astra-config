@@ -349,6 +349,29 @@ updated: 2026-11-10T00:00:00.000Z
             self.assertTrue(maro.get("not_before"))
             self.assertEqual(len(maro["not_before"]), 10)
 
+    def test_missing_or_zero_price_not_accepted_silently(self):
+        from budget_bot.buy_queue_sync import parse_queue_table
+        from budget_bot.buy_queue import _row_matchable
+
+        bad_table = """### Order now
+
+| Pri | Item | ~$ | Merchant (auto-pull) | Notes |
+|-----|------|----|----------------------|-------|
+| A | Missing price item |  | Amazon | id:missing-price |
+| B | Zero price item | 0 | eBay | id:zero-price |
+| B | Valid display item | 45 | Gaucho Ninja | id:valid-display. display-only |
+"""
+        with self.assertRaises(ValueError):
+            parse_queue_table(bad_table, strict=True)
+
+        with self.assertWarns(UserWarning):
+            rows = parse_queue_table(bad_table)
+        assert rows is not None
+        self.assertEqual([r["id"] for r in rows], ["valid-display"])
+        self.assertTrue(rows[0]["display_only"])
+        self.assertFalse(_row_matchable({"id": "valid-display", "amount_cents": 4500, "match": "Gaucho", "display_only": True}))
+        self.assertFalse(_row_matchable({"id": "zero-price", "amount_cents": 0, "match": "eBay"}))
+
 
 if __name__ == "__main__":
     unittest.main()

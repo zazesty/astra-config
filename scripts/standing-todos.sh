@@ -8,6 +8,7 @@
 #   standing-todos.sh done <id>
 #   standing-todos.sh note <id> "text"
 #   standing-todos.sh priority <id> <1-5>
+#   standing-todos.sh update <id> [--open-only] [--note "text"] [--next "text"] [--priority 1-5] [--blocked-on "text"] [--plain "text"]
 set -euo pipefail
 export TODOS_PATH="${TODOS_PATH:-$HOME/.local/state/astra/standing-todos.json}"
 exec python3 - "$TODOS_PATH" "$@" <<'PY'
@@ -246,6 +247,80 @@ if cmd == "priority":
                 sys.exit(0)
     print(f"not found: {iid}", file=sys.stderr)
     sys.exit(1)
+
+if cmd == "update":
+    rest = args[1:]
+    if not rest:
+        print("usage: standing-todos.sh update <id> [--open-only] [--note text] [--next text] [--priority 1-5] [--blocked-on text] [--plain text]", file=sys.stderr)
+        sys.exit(2)
+    iid = rest[0]
+    open_only = False
+    note_text = None
+    nxt = None
+    has_next = False
+    prio = None
+    blocked = None
+    has_blocked = False
+    plain = None
+    has_plain = False
+    i = 1
+    while i < len(rest):
+        if rest[i] == "--open-only":
+            open_only = True; i += 1
+        elif rest[i] == "--note" and i + 1 < len(rest):
+            note_text = rest[i + 1]; i += 2
+        elif rest[i] == "--next" and i + 1 < len(rest):
+            nxt = rest[i + 1]; has_next = True; i += 2
+        elif rest[i] == "--priority" and i + 1 < len(rest):
+            try:
+                prio = int(rest[i + 1])
+            except ValueError:
+                print("priority must be an integer 1-5", file=sys.stderr)
+                sys.exit(2)
+            if not 1 <= prio <= 5:
+                print("priority must be between 1 and 5", file=sys.stderr)
+                sys.exit(2)
+            i += 2
+        elif rest[i] == "--blocked-on" and i + 1 < len(rest):
+            blocked = rest[i + 1]; has_blocked = True; i += 2
+        elif rest[i] == "--plain" and i + 1 < len(rest):
+            plain = rest[i + 1]; has_plain = True; i += 2
+        else:
+            print(f"unknown option: {rest[i]}", file=sys.stderr)
+            sys.exit(2)
+    if note_text is None and not has_next and prio is None and not has_blocked and not has_plain:
+        print("update requires at least one of --note, --next, --priority, --blocked-on, --plain", file=sys.stderr)
+        sys.exit(2)
+    with board_lock():
+        doc = load()
+        pool = [it for it in doc["items"] if (not open_only or it.get("status") == "open")]
+        exact = [it for it in pool if it["id"] == iid]
+        matches = exact if exact else [it for it in pool if it["id"].startswith(iid)]
+        if not matches:
+            print(f"not found: {iid}", file=sys.stderr)
+            sys.exit(1)
+        if len(matches) > 1:
+            print(f"ambiguous: {iid} ({len(matches)} matches)", file=sys.stderr)
+            sys.exit(2)
+        it = matches[0]
+        ts = now()
+        if note_text is not None:
+            it.setdefault("notes", []).append({"ts": ts, "text": note_text})
+        if has_next:
+            it["next_action"] = nxt.strip() if nxt.strip() else None
+        if prio is not None:
+            it["priority"] = prio
+        if has_blocked:
+            it["blocked_on"] = blocked.strip() if blocked.strip() else None
+        if has_plain:
+            if plain.strip():
+                it["plain"] = plain.strip()
+            else:
+                it.pop("plain", None)
+        it["updated"] = ts
+        save(doc)
+        print(it["id"])
+    sys.exit(0)
 
 print(f"unknown command: {cmd}", file=sys.stderr)
 sys.exit(2)

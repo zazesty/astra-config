@@ -154,7 +154,8 @@ def format_buy_queue(
     groups: list[tuple[str, list[str]]] = []
     for _key, pri_disp, name, amount in decorated:
         label = "Other" if pri_disp == "-" else pri_disp
-        bullet = f"{_BULLET} {name} {_EM} ${_format_dollars(amount)}"
+        price_str = f"${_format_dollars(amount)}" if amount > 0 else "price TBD (FMV needed)"
+        bullet = f"{_BULLET} {name} {_EM} {price_str}"
         if not groups or groups[-1][0] != label:
             groups.append((label, []))
         groups[-1][1].append(bullet)

@@ -1,0 +1,12 @@
+[Unit]
+Description=One-shot Azure lean-dev / OMA weekly summary email
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/root
+ExecStart=/usr/bin/python3 /root/astra-config/scripts/oma-weekly-report.py --since 2026-12-04
+StandardOutput=journal
+StandardError=journal

@@ -81,7 +81,7 @@ EOF
 
 echo "[$(date -Is)] Launching agy (gemini-4-neon-medium, wrap-up cue at $WRAP_TIME, print-timeout 3h30m)..."
 set +e
-timeout 3h45m /root/astra-config/scripts/agy-wrapper.sh \
+timeout 225m /root/astra-config/scripts/agy-wrapper.sh \
     -p "$PROMPT" \
     --model gemini-4-neon-medium \
     --print-timeout 3h30m \

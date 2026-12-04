@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily East Bay Job Scout email (<=5 items, <=30m)
+After=network-online.target job-scout-web.service
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/root
+ExecStart=/usr/bin/python3 /root/astra-config/scripts/job-scout/scout.py run
+StandardOutput=journal
+StandardError=journal

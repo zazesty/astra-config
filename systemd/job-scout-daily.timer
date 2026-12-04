@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Job Scout daily at 07:30 PT
+
+[Timer]
+OnCalendar=*-*-* 07:30:00
+RandomizedDelaySec=120
+Persistent=true
+Unit=job-scout-daily.service
+
+[Install]
+WantedBy=timers.target

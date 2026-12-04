@@ -305,5 +305,17 @@ class TestTodoListFormat(unittest.TestCase):
         self.assertEqual(format_todo_list([{"status": "done", "title": "X"}]), "No open items.")
 
 
+class TestBuyQueueMissingPrice(unittest.TestCase):
+    def test_missing_or_zero_price_shows_tbd_not_zero(self):
+        rows = [
+            {"id": "unpriced", "pri": "B", "name": "Unpriced item", "amount_cents": 0},
+            {"id": "priced", "pri": "A", "name": "Priced item", "amount_cents": 2500},
+        ]
+        out = format_buy_queue(rows)
+        self.assertIn("\u2022 Unpriced item \u2014 price TBD (FMV needed)", out)
+        self.assertIn("\u2022 Priced item \u2014 $25", out)
+        self.assertNotIn("$0", out)
+
+
 if __name__ == "__main__":
     unittest.main()
