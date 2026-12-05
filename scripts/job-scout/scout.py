@@ -197,6 +197,10 @@ def is_weekend(d_pt):
     return d_pt.weekday() >= 5  # 5=Sat, 6=Sun
 
 
+def is_wednesday(d_pt):
+    return d_pt.weekday() == 2  # 2=Wed
+
+
 @contextmanager
 def state_lock():
     STATE_DIR.mkdir(parents=True, exist_ok=True)
@@ -264,6 +268,12 @@ def action_url(cfg: dict, item_id: str, action: str) -> str:
     sig = sign_token(cfg["hmac_secret"], f"{item_id}:{action}")
     q = urllib.parse.urlencode({"id": item_id, "do": action, "sig": sig})
     return f"{cfg['funnel_base_url']}{cfg['funnel_path']}/act?{q}"
+
+
+def snooze_url(cfg: dict, item_id: str) -> str:
+    sig = sign_token(cfg["hmac_secret"], f"{item_id}:snooze")
+    q = urllib.parse.urlencode({"id": item_id, "sig": sig})
+    return f"{cfg['funnel_base_url']}{cfg['funnel_path']}/snooze?{q}"
 
 
 def checklist_url(cfg: dict) -> str:
@@ -433,6 +443,15 @@ def _days_since(iso_ts: str | None, now_dt: dt.datetime):
         return 999
 
 
+def is_snoozed_and_waiting(rec: dict | None, now_dt: dt.datetime) -> bool:
+    if not rec or rec.get("status") != "snoozed":
+        return False
+    until = rec.get("snooze_until") or ""
+    if not until:
+        return False
+    return now_dt.date().isoformat() < until
+
+
 def select_daily_items(
     online_jobs: list[dict],
     state: dict,
@@ -440,7 +459,9 @@ def select_daily_items(
     warm_leads=None,
     shop_targets=None,
 ):
-    """Pick <=5 items within <=30 min. No calls/warm leads on Sat/Sun. Never both Aerotek & PeopleReady same day."""
+    """Pick <=5 items within <=30 min. No sends on Wed. No calls/warm leads on Sat/Sun. Never both Aerotek & PeopleReady same day."""
+    if is_wednesday(now_dt):
+        return []
     warm_leads = DEFAULT_WARM_LEADS if warm_leads is None else warm_leads
     shop_targets = DEFAULT_SHOP_TARGETS if shop_targets is None else shop_targets
     tracked = state.get("items", {})
@@ -455,28 +476,37 @@ def select_daily_items(
     # 1. Weekdays only: pick AT MOST ONE warm lead OR shop call/walk-in (never both Aerotek & PeopleReady same day)
     if not weekend:
         picked_contact = None
-        # Check warm leads due (never touched, or >= WARM_COOLDOWN_DAYS since done/shown, not skipped)
+        # Check warm leads due (never touched, snooze elapsed, or >= WARM_COOLDOWN_DAYS since done/shown, not skipped)
         warm_candidates = []
         for w in warm_leads:
             rec = tracked.get(w["id"])
             if rec and rec.get("status") == "skipped":
                 continue
+            if is_snoozed_and_waiting(rec, now_dt):
+                continue
             last_touch = (rec or {}).get("acted_at") or (rec or {}).get("last_shown_at")
             days = _days_since(last_touch, now_dt)
-            if rec is None or (rec.get("status") == "done" and days >= WARM_COOLDOWN_DAYS) or (rec.get("status") == "pending" and days >= 2):
+            if (
+                rec is None
+                or rec.get("status") == "snoozed"
+                or (rec.get("status") == "done" and days >= WARM_COOLDOWN_DAYS)
+                or (rec.get("status") == "pending" and days >= 2)
+            ):
                 warm_candidates.append((days, w))
         warm_candidates.sort(key=lambda pair: pair[0], reverse=True)
         if warm_candidates:
             picked_contact = dict(warm_candidates[0][1])
 
         if picked_contact is None:
-            # Otherwise pick at most 1 shop call/check target not done/skipped
+            # Otherwise pick at most 1 shop call/check target not done/skipped/snoozed
             for s in shop_targets:
                 rec = tracked.get(s["id"])
                 if rec and rec.get("status") in ("done", "skipped"):
                     continue
+                if is_snoozed_and_waiting(rec, now_dt):
+                    continue
                 last_shown = (rec or {}).get("last_shown_at")
-                if rec and _days_since(last_shown, now_dt) < 3:
+                if rec and rec.get("status") != "snoozed" and _days_since(last_shown, now_dt) < 3:
                     continue
                 picked_contact = dict(s)
                 break
@@ -491,6 +521,8 @@ def select_daily_items(
             break
         rec = tracked.get(job["id"])
         if rec and rec.get("status") in ("done", "skipped"):
+            continue
+        if is_snoozed_and_waiting(rec, now_dt):
             continue
         if can_add(job):
             selected.append(dict(job))
@@ -511,6 +543,7 @@ def render_email(items: list[dict], cfg: dict, now_dt: dt.datetime):
 
     for idx, it in enumerate(items, 1):
         done_u = action_url(cfg, it["id"], "done")
+        snooze_u = snooze_url(cfg, it["id"])
         skip_u = action_url(cfg, it["id"], "skip")
         title_e = html.escape(it["title"])
         comp_e = html.escape(it["company"])
@@ -525,6 +558,7 @@ def render_email(items: list[dict], cfg: dict, now_dt: dt.datetime):
         if url:
             text_lines.append(f"   Apply: {url}")
         text_lines.append(f"   Done: {done_u}")
+        text_lines.append(f"   Snooze: {snooze_u}")
         text_lines.append(f"   Skip: {skip_u}")
         text_lines.append("")
 
@@ -534,6 +568,7 @@ def render_email(items: list[dict], cfg: dict, now_dt: dt.datetime):
   <div style="font-size:13px;color:#333;margin:4px 0 8px 0;">{act_e} <em>(~{est}m · Resume: {res_e})</em></div>
   <div>
     <a href="{html.escape(done_u)}" style="display:inline-block;padding:5px 12px;background:#188038;color:#fff;text-decoration:none;border-radius:4px;font-size:13px;margin-right:8px;">Done</a>
+    <a href="{html.escape(snooze_u)}" style="display:inline-block;padding:5px 12px;background:#fef7e0;color:#b06000;border:1px solid #f6c343;text-decoration:none;border-radius:4px;font-size:13px;margin-right:8px;">Snooze</a>
     <a href="{html.escape(skip_u)}" style="display:inline-block;padding:5px 12px;background:#e8eaed;color:#333;text-decoration:none;border-radius:4px;font-size:13px;">Skip</a>
   </div>
 </li>"""
@@ -595,6 +630,9 @@ def send_resend_email(subject: str, html_body: str, text_body: str):
 
 def run_daily(dry_run: bool = False, override_date: str | None = None):
     now_dt = now_pt(override_date)
+    if is_wednesday(now_dt):
+        print(f"job-scout: Wednesday no-send day ({now_dt.date().isoformat()}); skipping.")
+        return 0
     cfg = load_or_init_config()
     online_jobs = fetch_online_jobs(now_dt)
 

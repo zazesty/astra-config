@@ -1,8 +1,8 @@
 [Unit]
-Description=Run Job Scout daily at 07:30 PT
+Description=Run Job Scout daily except Wednesdays at 07:30 PT
 
 [Timer]
-OnCalendar=*-*-* 07:30:00
+OnCalendar=Mon,Tue,Thu,Fri,Sat,Sun *-*-* 07:30:00
 RandomizedDelaySec=120
 Persistent=true
 Unit=job-scout-daily.service

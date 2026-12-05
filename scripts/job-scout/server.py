@@ -44,12 +44,20 @@ def render_checklist_page(cfg: dict, state: dict, banner: str = "", undo_url: st
             badge = '<span style="color:#666;">Skipped</span>'
             u = html.escape(scout.action_url(cfg, iid, "undo"))
             btns = f'{badge} · <a href="{u}" style="color:#555;">Undo</a>'
+        elif status == "snoozed":
+            until_e = html.escape(it.get("snooze_until") or "")
+            badge = f'<span style="color:#b06000;font-weight:600;">Snoozed until {until_e}</span>'
+            u = html.escape(scout.action_url(cfg, iid, "undo"))
+            btns = f'{badge} · <a href="{u}" style="color:#555;">Undo</a>'
         else:
             d_u = html.escape(scout.action_url(cfg, iid, "done"))
+            z_u = html.escape(scout.snooze_url(cfg, iid))
             s_u = html.escape(scout.action_url(cfg, iid, "skip"))
             btns = (
                 f'<a href="{d_u}" style="display:inline-block;padding:6px 14px;background:#188038;color:#fff;'
                 f'text-decoration:none;border-radius:4px;margin-right:8px;">Done</a>'
+                f'<a href="{z_u}" style="display:inline-block;padding:6px 14px;background:#fef7e0;color:#b06000;'
+                f'border:1px solid #f6c343;text-decoration:none;border-radius:4px;margin-right:8px;">Snooze</a>'
                 f'<a href="{s_u}" style="display:inline-block;padding:6px 14px;background:#e8eaed;color:#333;'
                 f'text-decoration:none;border-radius:4px;">Skip</a>'
             )
@@ -75,6 +83,40 @@ def render_checklist_page(cfg: dict, state: dict, banner: str = "", undo_url: st
   {banner_html}
   <h3 style="margin-top:0;">Today's Checklist</h3>
   <ol style="padding-left:20px;">{body_list}</ol>
+</body></html>"""
+
+
+def render_snooze_page(cfg: dict, iid: str, it: dict, sig: str, error: str = "") -> str:
+    today_pt = scout.now_pt().date()
+    min_until = today_pt.isoformat()
+    default_until = (today_pt + dt.timedelta(days=1)).isoformat()
+    title_e = html.escape(it.get("title", iid))
+    comp_e = html.escape(it.get("company", ""))
+    chk_u = html.escape(scout.checklist_url(cfg))
+    err_html = (
+        f'<div style="padding:10px 14px;background:#fce8e6;color:#c5221f;border-radius:6px;margin-bottom:16px;">'
+        f'{html.escape(error)}</div>'
+        if error
+        else ""
+    )
+    return f"""<!doctype html>
+<html><head><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Snooze Job Action</title></head>
+<body style="font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;max-width:520px;margin:0 auto;padding:18px;color:#202124;">
+  {err_html}
+  <h3 style="margin-top:0;">Snooze Task</h3>
+  <p style="margin:0 0 16px 0;"><strong>{title_e}</strong> <span style="color:#555;">— {comp_e}</span></p>
+  <form method="POST">
+    <input type="hidden" name="id" value="{html.escape(iid)}">
+    <input type="hidden" name="sig" value="{html.escape(sig)}">
+    <label for="until" style="display:block;font-size:14px;margin-bottom:6px;">Do not show again before (PT date):</label>
+    <input type="date" id="until" name="until" value="{default_until}" min="{min_until}" required
+           style="padding:8px 10px;font-size:15px;border:1px solid #dadce0;border-radius:4px;margin-bottom:14px;">
+    <div>
+      <button type="submit" style="padding:8px 16px;background:#b06000;color:#fff;border:none;border-radius:4px;font-size:14px;cursor:pointer;margin-right:10px;">Snooze</button>
+      <a href="{chk_u}" style="color:#555;font-size:14px;text-decoration:none;">Cancel</a>
+    </div>
+  </form>
 </body></html>"""
 
 
@@ -146,21 +188,104 @@ def make_handler(cfg: dict):
                     if act == "done":
                         it["status"] = "done"
                         it["acted_at"] = ts
+                        it.pop("snooze_until", None)
                         banner = f"Marked Done: {it.get('title', iid)}"
                     elif act == "skip":
                         it["status"] = "skipped"
                         it["acted_at"] = ts
+                        it.pop("snooze_until", None)
                         banner = f"Skipped: {it.get('title', iid)}"
                     else:
                         it["status"] = "pending"
                         it["acted_at"] = None
+                        it.pop("snooze_until", None)
                         banner = f"Restored: {it.get('title', iid)}"
                     scout.save_state(state)
                 undo_u = scout.action_url(cfg, iid, "undo") if act != "undo" else ""
                 self._send(200, render_checklist_page(cfg, state, banner=banner, undo_url=undo_u))
                 return
 
+            if rel == "/snooze":
+                iid = (qs.get("id") or [""])[0]
+                sig = (qs.get("sig") or [""])[0]
+                if not iid:
+                    self._send(400, "Bad request", "text/plain")
+                    return
+                if not scout.verify_token(cfg["hmac_secret"], f"{iid}:snooze", sig):
+                    self._send(403, "Forbidden", "text/plain")
+                    return
+                if is_prefetch(self.headers):
+                    self._send(204, "", "text/plain")
+                    return
+                with scout.state_lock():
+                    state = scout.load_state()
+                    it = state.get("items", {}).get(iid)
+                if not it:
+                    self._send(404, "Item not found", "text/plain")
+                    return
+                self._send(200, render_snooze_page(cfg, iid, it, sig))
+                return
+
             self._send(404, "Not found", "text/plain")
+
+        def do_POST(self):
+            parsed = urllib.parse.urlsplit(self.path)
+            path = parsed.path.rstrip("/")
+            qs = urllib.parse.parse_qs(parsed.query)
+            rel = path[len(mount):] if path.startswith(mount) else path
+
+            if rel != "/snooze":
+                self._send(404, "Not found", "text/plain")
+                return
+
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                self._send(400, "Bad request", "text/plain")
+                return
+            if length < 0 or length > 4096:
+                self._send(400, "Bad request", "text/plain")
+                return
+            raw = self.rfile.read(length).decode("utf-8", errors="replace")
+            form = urllib.parse.parse_qs(raw)
+
+            iid = (form.get("id") or qs.get("id") or [""])[0]
+            sig = (form.get("sig") or qs.get("sig") or [""])[0]
+            until = (form.get("until") or [""])[0].strip()
+
+            if not iid:
+                self._send(400, "Bad request", "text/plain")
+                return
+            if not scout.verify_token(cfg["hmac_secret"], f"{iid}:snooze", sig):
+                self._send(403, "Forbidden", "text/plain")
+                return
+            if len(until) != 10:
+                self._send(400, "Invalid snooze date", "text/plain")
+                return
+            try:
+                until_date = dt.date.fromisoformat(until)
+            except ValueError:
+                self._send(400, "Invalid snooze date", "text/plain")
+                return
+            if until_date < scout.now_pt().date():
+                self._send(400, "Snooze date cannot be in the past", "text/plain")
+                return
+
+            with scout.state_lock():
+                state = scout.load_state()
+                it = state.get("items", {}).get(iid)
+                if not it:
+                    self._send(404, "Item not found", "text/plain")
+                    return
+                ts = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                it["status"] = "snoozed"
+                it["snooze_until"] = until
+                it["acted_at"] = ts
+                scout.save_state(state)
+
+            undo_u = scout.action_url(cfg, iid, "undo")
+            banner = f"Snoozed until {until}: {it.get('title', iid)}"
+            self._send(200, render_checklist_page(cfg, state, banner=banner, undo_url=undo_u))
 
     return Handler
 
