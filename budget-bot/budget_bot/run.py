@@ -753,6 +753,20 @@ def cmd_cull_review(args: argparse.Namespace) -> int:
     txns = load_txns()
     ev = cull_review_event(txns, cfg, as_of=as_of, use_llm=not bool(getattr(args, "no_llm", False)))
     dry_run = bool(getattr(args, "dry_run", False))
+    if ev is None:
+        if dry_run:
+            print("(skipped: nothing actionable)")
+        else:
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "status": "skipped_nothing_actionable",
+                        "as_of": as_of.isoformat(),
+                    }
+                )
+            )
+        return 0
     if dry_run:
         print(ev.body)
         return 0

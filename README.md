@@ -1,8 +1,8 @@
 # astra-config — zaz-astra rebuild runbook
 
 Config backup + reproducible rebuild for host **zaz-astra** (Debian 13).
-Runs the **astra MCP server** (`ad-astra` repo): 12 tools (`get_odds`, `ask_panel`,
-`get_news_digest`, `get_metrics`, `research_fanout`, `standing_todo_add`,
+Runs the **astra MCP server** (`ad-astra` repo): 13 tools (`get_odds`, `ask_panel`,
+`get_news_digest`, `get_metrics`, `research_fanout`, `standing_todo_add`, `standing_todo_update`,
 `personal_memory_sync`, `get_operator_context`, and four `memory_*` tools), exposed publicly via Tailscale Funnel as a custom
 connector for Claude / Grok / GPT / Gemini. (`ask_grok` + `ask_gemini` were merged into
 `ask_panel` on 2026-06-14.)
@@ -123,7 +123,7 @@ Run it anytime:
 ```bash
 sudo bash scripts/smoke-test.sh
 # discovers the funnel URL from `tailscale funnel status`, calls tools/list,
-# asserts EXPECTED_TOOLS (auto from toolSurface, currently 12): get_odds, ask_panel, get_news_digest, get_metrics, research_fanout, standing_todo_add, personal_memory_sync, get_operator_context + 4 memory_*
+# asserts EXPECTED_TOOLS (auto from toolSurface, currently 13): get_odds, ask_panel, get_news_digest, get_metrics, research_fanout, standing_todo_add, standing_todo_update, personal_memory_sync, get_operator_context + 4 memory_*
 # reads the mount path from MCP_PATH in the off-repo env file (/etc/grok-mcp.env)
 # tunables: EXPECTED_TOOLS, MCP_PATH (override), RETRIES, SLEEP_SECS, FUNNEL_URL
 ```
@@ -136,7 +136,7 @@ MCP_PATH="$(grep -E '^MCP_PATH=' /etc/grok-mcp.env | cut -d= -f2- | cut -d, -f1)
 curl -s "$BASE$MCP_PATH" -X POST \
   -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
-# expect 12 tools (see grok-mcp/src/toolSurface.ts)
+# expect 13 tools (see grok-mcp/src/toolSurface.ts)
 ```
 
 ## Gotchas that cost hours

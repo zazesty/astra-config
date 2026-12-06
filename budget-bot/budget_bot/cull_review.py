@@ -13,8 +13,11 @@ from typing import Any
 
 from .models import AlertEvent, Transaction
 
-_DEFAULT_MODEL = "google/gemini-3.8-flash"
+_DEFAULT_MODEL = "google/gemini-4-neon"
 _GROK_ENV = Path("/etc/grok-mcp.env")
+_ESSENTIAL_CATS = frozenset(
+    {"rent", "housing", "mortgage", "utilities", "groceries", "taxes", "insurance"}
+)
 
 
 def _prior_month_ym(as_of: date) -> tuple[str, str]:
@@ -55,6 +58,8 @@ def build_cull_summary(
     target_cats: dict[str, Counter[str]] = defaultdict(Counter)
     prev_totals: dict[str, int] = defaultdict(int)
     cat_totals: dict[str, int] = defaultdict(int)
+    cat_counts: dict[str, int] = defaultdict(int)
+    prev_cat_totals: dict[str, int] = defaultdict(int)
 
     for t in txns:
         if t.pending or t.transfer or t.excluded or t.amount_cents <= 0:
@@ -63,13 +68,19 @@ def build_cull_summary(
         if ym not in (target_ym, prev_ym):
             continue
         merch = t.display_name()
+        cat = t.category or "Misc / Other"
         if ym == target_ym:
             target_totals[merch] += t.amount_cents
             target_counts[merch] += 1
-            target_cats[merch][t.category or "Misc / Other"] += 1
-            cat_totals[t.category or "Misc / Other"] += t.amount_cents
+            target_cats[merch][cat] += 1
+            cat_totals[cat] += t.amount_cents
+            cat_counts[cat] += 1
         else:
             prev_totals[merch] += t.amount_cents
+            prev_cat_totals[cat] += t.amount_cents
+
+    total_cents = sum(target_totals.values())
+    prev_total_cents = sum(prev_totals.values())
 
     merchants = []
     for merch, cents in sorted(target_totals.items(), key=lambda kv: (-kv[1], kv[0])):
@@ -83,6 +94,19 @@ def build_cull_summary(
                 "category": cat,
                 "prev_cents": prev_c,
                 "is_bill": _is_bill_merchant(merch, bill_list),
+            }
+        )
+
+    categories = []
+    for cat, cents in sorted(cat_totals.items(), key=lambda kv: (-kv[1], kv[0])):
+        pct = round((cents / total_cents) * 100.0, 1) if total_cents > 0 else 0.0
+        categories.append(
+            {
+                "category": cat,
+                "cents": cents,
+                "prev_cents": prev_cat_totals.get(cat, 0),
+                "pct": pct,
+                "count": cat_counts[cat],
             }
         )
 
@@ -103,7 +127,9 @@ def build_cull_summary(
     return {
         "target_ym": target_ym,
         "prev_ym": prev_ym,
-        "total_cents": sum(target_totals.values()),
+        "total_cents": total_cents,
+        "prev_total_cents": prev_total_cents,
+        "categories": categories,
         "top_merchants": merchants[:12],
         "repeat_drips": repeat_drips,
         "spikes": spikes,
@@ -125,23 +151,42 @@ def _read_openrouter_key() -> str:
 
 
 def _deterministic_suggestions(summary: dict[str, Any]) -> list[str]:
+    """High-signal deterministic fallback; returns [] when nothing genuinely stands out."""
     lines: list[str] = []
-    for m in summary["repeat_drips"][:3]:
-        lines.append(
-            f"- Trim repeat drip: {m['merchant']} ({m['count']}x, ${m['cents'] / 100:.2f}, {m['category']})"
-        )
-    for m in summary["spikes"][:3]:
-        prev_s = f" vs ${m['prev_cents'] / 100:.2f} prior" if m["prev_cents"] else " (new)"
-        lines.append(
-            f"- Review spike: {m['merchant']} (${m['cents'] / 100:.2f}{prev_s}, {m['category']})"
-        )
-    if not lines:
-        lines.append("- No obvious repeat drips or spend spikes detected this month.")
-    return lines
+    for c in summary.get("categories", []):
+        cat_low = c["category"].strip().lower()
+        if any(e in cat_low for e in _ESSENTIAL_CATS):
+            continue
+        if c["pct"] >= 20.0 and c["cents"] >= 15000:
+            lines.append(
+                f"- {c['category']} took {c['pct']:.0f}% of total spend (${c['cents'] / 100:,.0f}) — too high, dial it back."
+            )
+        elif (
+            c["prev_cents"] > 0
+            and c["cents"] >= 15000
+            and c["cents"] >= int(c["prev_cents"] * 1.5)
+        ):
+            lines.append(
+                f"- {c['category']} jumped to ${c['cents'] / 100:,.0f} ({c['pct']:.0f}% of spend, up from ${c['prev_cents'] / 100:,.0f}) — check what crept up and cap it."
+            )
+    for m in summary["spikes"][:2]:
+        if m["is_bill"]:
+            continue
+        if m["prev_cents"] > 0 and m["cents"] >= 10000 and m["cents"] >= m["prev_cents"] * 2:
+            lines.append(
+                f"- {m['merchant']} ({m['category']}) doubled to ${m['cents'] / 100:,.0f} vs ${m['prev_cents'] / 100:,.0f} prior — worth auditing."
+            )
+    return lines[:4]
 
 
-def llm_cull_suggestions(summary: dict[str, Any], *, timeout_s: int = 20) -> tuple[list[str], str]:
-    """Ask OpenRouter for 3-5 concise cull suggestions; fall back deterministically on error."""
+def _is_none_reply(text: str) -> bool:
+    return bool(re.fullmatch(r"[\W_]*none[\W_]*", text.strip(), re.I))
+
+
+def llm_cull_suggestions(summary: dict[str, Any], *, timeout_s: int = 45) -> tuple[list[str], str]:
+    """Ask OpenRouter for blunt, high-signal cull callouts; returns [] if nothing actionable."""
+    if summary.get("total_cents", 0) <= 0:
+        return [], "empty"
     key = _read_openrouter_key()
     if not key:
         return _deterministic_suggestions(summary), "deterministic (no OPENROUTER_API_KEY)"
@@ -149,6 +194,17 @@ def llm_cull_suggestions(summary: dict[str, Any], *, timeout_s: int = 20) -> tup
     compact = {
         "month": summary["target_ym"],
         "total_usd": round(summary["total_cents"] / 100, 2),
+        "prev_total_usd": round(summary.get("prev_total_cents", 0) / 100, 2),
+        "categories": [
+            {
+                "category": c["category"],
+                "usd": round(c["cents"] / 100, 2),
+                "pct_of_spend": c["pct"],
+                "prev_usd": round(c["prev_cents"] / 100, 2),
+                "count": c["count"],
+            }
+            for c in summary.get("categories", [])[:12]
+        ],
         "top_merchants": [
             {
                 "merchant": m["merchant"],
@@ -160,24 +216,26 @@ def llm_cull_suggestions(summary: dict[str, Any], *, timeout_s: int = 20) -> tup
             }
             for m in summary["top_merchants"]
         ],
-        "repeat_drips": [
-            {"merchant": m["merchant"], "usd": round(m["cents"] / 100, 2), "count": m["count"]}
-            for m in summary["repeat_drips"]
-        ],
         "spikes": [
             {
                 "merchant": m["merchant"],
                 "usd": round(m["cents"] / 100, 2),
                 "prev_usd": round(m["prev_cents"] / 100, 2),
+                "cat": m["category"],
             }
             for m in summary["spikes"]
         ],
     }
     prompt = (
-        "You are a concise personal-finance co-admin reviewing prior-month merchant totals. "
-        "Give 3 to 5 bullet points of concrete spend to cull, pause, or cap (overlapping subs, "
-        "repeat small drips, or unusual spikes). Skip rent/utilities/groceries unless there is a clear spike. "
-        "One short line per bullet.\n\n"
+        "You are a blunt, high-signal personal-finance co-admin reviewing prior-month spend. "
+        "Flag ONLY genuinely actionable problems worth changing — e.g. a discretionary category "
+        "eating too large a share of total spend ('you spent 25% on car/dining — too much, slow it down'), "
+        "a real lifestyle-creep jump vs prior month, overlapping/forgotten subscriptions, or obvious waste.\n"
+        "Strict rules:\n"
+        "- NEVER just restate big spend or merchant counts (never write filler like 'you spent $X across 5 transit txns').\n"
+        "- Skip normal fixed/essential spend (rent, utilities, groceries, expected bills) unless there is an obvious abnormal spike or waste.\n"
+        "- If nothing genuinely worth acting on stands out, reply with ONLY the exact word: NONE\n"
+        "- Otherwise, write 1 to 4 blunt, direct bullet points (starting with '- '). Lead with the % of spend or concrete dollar delta and what to cut or cap.\n\n"
         f"Data:\n{json.dumps(compact)}"
     )
     model = os.environ.get("CULL_REVIEW_MODEL", _DEFAULT_MODEL)
@@ -185,7 +243,7 @@ def llm_cull_suggestions(summary: dict[str, Any], *, timeout_s: int = 20) -> tup
         {
             "model": model,
             "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": 350,
+            "max_tokens": 2000,
             "temperature": 0.2,
         }
     ).encode("utf-8")
@@ -201,10 +259,14 @@ def llm_cull_suggestions(summary: dict[str, Any], *, timeout_s: int = 20) -> tup
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        text = str(data["choices"][0]["message"]["content"]).strip()
-        bullets = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        text = str(data["choices"][0]["message"]["content"] or "").strip()
+        if not text or _is_none_reply(text):
+            return [], f"llm ({model}) — nothing actionable"
+        bullets = [ln.strip() for ln in text.splitlines() if ln.strip().startswith(("-", "*", "•"))]
+        if not bullets:
+            bullets = [ln.strip() for ln in text.splitlines() if ln.strip()]
         if bullets:
-            return bullets[:6], f"llm ({model})"
+            return bullets[:5], f"llm ({model})"
     except Exception:
         pass
     return _deterministic_suggestions(summary), "deterministic (llm fallback)"
@@ -216,34 +278,34 @@ def cull_review_event(
     *,
     as_of: date,
     use_llm: bool = True,
-) -> AlertEvent:
-    """Build the monthly spend-cull review email AlertEvent."""
+) -> AlertEvent | None:
+    """Build the monthly spend-cull review email AlertEvent, or None if nothing actionable."""
     summary = build_cull_summary(txns, cfg.get("bills"), as_of)
+    if summary["total_cents"] <= 0:
+        return None
     ym = summary["target_ym"]
     if use_llm:
-        suggestions, source = llm_cull_suggestions(summary)
+        suggestions, _source = llm_cull_suggestions(summary)
     else:
-        suggestions, source = _deterministic_suggestions(summary), "deterministic"
+        suggestions = _deterministic_suggestions(summary)
+    if not suggestions:
+        return None
 
     lines = [
         f"Monthly spend cull review ({ym})",
-        f"Total non-transfer spend: ${summary['total_cents'] / 100:,.2f}",
+        f"Total spend: ${summary['total_cents'] / 100:,.2f}",
         "",
-        f"Suggested culls / trims ({source}):",
         *suggestions,
-        "",
-        "Top merchants:",
     ]
-    for m in summary["top_merchants"][:8]:
-        tag = " [bill]" if m["is_bill"] else ""
-        lines.append(
-            f"  {m['merchant'][:34]:<34} ${m['cents'] / 100:>8,.2f} ({m['count']}x, {m['category']}){tag}"
-        )
-    if summary["repeat_drips"]:
+    major_cats = [c for c in summary["categories"] if c["pct"] >= 5.0][:6]
+    if major_cats:
         lines.append("")
-        lines.append("Repeat discretionary drips (>=3x):")
-        for m in summary["repeat_drips"][:5]:
-            lines.append(f"  {m['merchant'][:34]:<34} ${m['cents'] / 100:>8,.2f} ({m['count']}x)")
+        lines.append("Category shares (>=5%):")
+        for c in major_cats:
+            prev_s = f" (prev ${c['prev_cents'] / 100:,.0f})" if c["prev_cents"] else ""
+            lines.append(
+                f"  {c['category'][:28]:<28} {c['pct']:>5.1f}%  ${c['cents'] / 100:>8,.2f}{prev_s}"
+            )
     return AlertEvent(
         kind="cull_review",
         subject=f"Budget Bot: {ym} spend cull review",

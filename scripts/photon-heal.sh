@@ -309,13 +309,41 @@ def restart_gateway():
     subprocess.run(["systemctl", "restart", "hermes-gateway"], check=True, timeout=150)
 
 
+def plan_log(action, reason, state):
+    """Decide whether to log this cycle and update transition state in place.
+
+    Suppresses repeated identical skip reasons while keeping all restarts,
+    skip-reason transitions (e.g. cooldown -> cap, send-reset -> healthz-down),
+    and recovery back to ok visible.
+    """
+    prev_skip = state.get("last_skip")
+    if action == "restart":
+        changed = "last_skip" in state
+        state.pop("last_skip", None)
+        return True, "restart", reason, changed
+    if action == "skip":
+        if prev_skip == reason:
+            return False, None, None, False
+        state["last_skip"] = reason
+        return True, "skip", reason, True
+    if reason == "ok" and prev_skip:
+        state.pop("last_skip", None)
+        return True, "recovered", f"cleared {prev_skip}", True
+    return False, None, None, False
+
+
 def fmt(action, reason, health, up):
     silent = None if health is None else health.get("silent_s")
     probe = "-" if health is None else (health.get("probe") or "-")
     state = "-" if health is None else (health.get("state") or "-")
     silent_h = "-" if silent is None else f"{silent / 3600:.2f}"
     up_h = "-" if up is None else f"{up / 3600:.1f}"
-    verb = {"restart": "restart", "skip": "skip", "hold": "hold"}[action]
+    verb = {
+        "restart": "restart",
+        "skip": "skip",
+        "hold": "hold",
+        "recovered": "recovered",
+    }[action]
     return (
         f"photon-heal: {verb} reason={reason} "
         f"stream={state} probe={probe} silent_h={silent_h} uptime_h={up_h}"
@@ -331,15 +359,17 @@ def live(dry):
     health = fetch_health() if gstate == "active" else None
     up = uptime_s(now) if gstate == "active" else 0
     action, reason = decide(gstate, health, read_log(), up, state, now)
-    line = fmt(action, reason, health, up)
     if dry:
+        print(fmt(action, reason, health, up))
+        return 0
+    should_log, log_action, log_reason, state_changed = plan_log(action, reason, state)
+    if should_log:
+        line = fmt(log_action, log_reason, health, up)
+        append_log(now.isoformat() + " " + line)
         print(line)
-        return 0
-    if action == "hold":
-        return 0
-    append_log(now.isoformat() + " " + line)
-    print(line)
     if action != "restart":
+        if state_changed:
+            save_state(state)
         return 0
     restart_gateway()
     state.setdefault("restarts", []).append(now.isoformat())
@@ -502,6 +532,61 @@ def self_test():
     )
     flat = parse_health({"state": "healthy", "silentForHours": 0.5, "lastProbeOutcome": "alive", "zombieSuspected": False})
     check("parse flat health", (flat["silent_s"], flat["probe"], flat["degraded"]), (1800.0, "alive", False))
+
+    # Controlled transition replay: steady hold -> cap skip (repeated) ->
+    # healthz-down skip (repeated) -> starting hold -> recovery -> steady hold.
+    replay_state = {"restarts": list(capped["restarts"])}
+    emitted = []
+    replay_steps = [
+        ("active", healthy, "", 10 * 3600),
+        ("active", healthy, log_after, 10 * 3600),
+        ("active", healthy, log_after, 10 * 3600),
+        ("active", healthy, log_after, 10 * 3600),
+        ("active", None, log_after, 10 * 3600),
+        ("active", None, log_after, 10 * 3600),
+        ("activating", None, log_after, 0),
+        ("active", healthy, log_reconnected, 10 * 3600),
+        ("active", healthy, log_reconnected, 10 * 3600),
+    ]
+    for gstate, health_obj, ltext, up_s in replay_steps:
+        act, rsn = decide(gstate, health_obj, ltext, up_s, replay_state, now)
+        should_log, log_act, log_rsn, _ = plan_log(act, rsn, replay_state)
+        if should_log:
+            emitted.append((log_act, log_rsn))
+    check(
+        "controlled replay suppresses repeated skips and logs transitions + recovery",
+        emitted,
+        [
+            ("skip", "cap send-reset"),
+            ("skip", "cap healthz-down"),
+            ("recovered", "cleared cap healthz-down"),
+        ],
+    )
+    check("replay clears last_skip on recovery", "last_skip" in replay_state, False)
+
+    # Cooldown -> cap transition logs both, and restart clears last_skip.
+    t_state = {"restarts": []}
+    check(
+        "enter cooldown skip logs",
+        plan_log("skip", "cooldown send-reset", t_state)[:3],
+        (True, "skip", "cooldown send-reset"),
+    )
+    check(
+        "repeat cooldown skip suppressed",
+        plan_log("skip", "cooldown send-reset", t_state)[:3],
+        (False, None, None),
+    )
+    check(
+        "cooldown to cap transition logs",
+        plan_log("skip", "cap send-reset", t_state)[:3],
+        (True, "skip", "cap send-reset"),
+    )
+    check(
+        "restart after skip logs and clears last_skip",
+        (plan_log("restart", "healthz-down", t_state)[:3], "last_skip" in t_state),
+        ((True, "restart", "healthz-down"), False),
+    )
+
     failed = [n for n, ok in enumerate(checks, 1) if not ok]
     print(f"photon-heal self-test: {sum(checks)}/{len(checks)}")
     return 0 if not failed else 1
