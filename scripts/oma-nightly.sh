@@ -3,11 +3,11 @@
 #
 # Schedule: 00:30 PT daily (02:30 CT in northcentralus / 08:30 UTC — off-peak for
 # both Azure northcentralus and global GitHub traffic).
-# Timing budget:
-#   - 2h30m active problem-solving (00:30 -> 03:00 PT)
-#   - 1h00m wrap-up buffer (--print-timeout 3h30m -> 04:00 PT)
-#   - 3h45m outer timeout (04:15 PT) + EXIT trap deallocates lean-dev
-#   - 05:00 PT existing Azure auto-shutdown (shutdown-computevm-lean-dev) as dead-man's switch
+# Timing budget (+20% bumped 2026-12-06):
+#   - 3h00m active problem-solving (00:30 -> 03:30 PT)
+#   - 1h12m wrap-up buffer (--print-timeout 4h12m -> 04:42 PT)
+#   - 4h30m outer timeout (270m -> 05:00 PT) + EXIT trap deallocates lean-dev
+#   - 05:45 PT Azure auto-shutdown (shutdown-computevm-lean-dev) as dead-man's switch
 #
 # Output: local log only (~/.local/state/oma-nightly/YYYY-MM-DD.log). No email / Pushover.
 set -euo pipefail
@@ -82,7 +82,7 @@ fi
 echo "[$(date -Is)] SSH ready on $VM_NAME."
 
 START_EPOCH=$(date +%s)
-WRAP_EPOCH=$((START_EPOCH + 9000)) # +2h30m
+WRAP_EPOCH=$((START_EPOCH + 10800)) # +3h00m
 WRAP_TIME=$(date -d "@$WRAP_EPOCH" "+%H:%M %Z")
 
 read -r -d '' PROMPT <<EOF || true
@@ -94,15 +94,15 @@ Work on lean-dev (via ssh lean-dev) in ~/open-math-agents.
    (c) Truncate verbose Lean/lake output to the last 40 lines.
    (d) Verify every solution with tools/oma.sh check (ACCEPTED) and back up verified files to .oma/my_drafts/<id>.lean. Group verified fast direct proofs into small FIFO batches of 3-5 files (do NOT hold proofs waiting for similar topics; speed beats topical grouping on an automated CI merge queue). Keep any headline/complex proof or final 1-2 wrap-up leftovers as a single-file PR. For each batch, branch cleanly off upstream/main as oma/batch-YYYYMMDD-<n> containing only those 3-5 verified .lean files, title it "[batch] N files: id1, id2, ...", push to origin, and open PRs SERIALLY (1-2s spacing; never parallel POST /pulls bursts) crediting @zazesty with Agent: antigravity and Model: Gemini 4 Neon. If POST /pulls still fails after 2-3 quick backoff retries (502/504/429), append one JSON line {"id":"<id-or-batch-id>","branch":"<branch>","files":["proofs/<id1>.lean",...],"title":"<pr-title>"} to .oma/my_drafts/pending_prs.jsonl and move on immediately — zaz-astra pulls that manifest before VM shutdown and drains it every 15 minutes off-VM.
    (e) Workflow-scope fallback: if git push to origin rejects commits touching .github/workflows/* due to missing workflow scope on the gh token, branch cleanly off origin/main instead (adding only the verified target .lean file(s)) and open the PR against lefttosolve2/open-math-agents:main.
-3. Time budget: stop starting new targets by ${WRAP_TIME} (2h30m from start). Use the remaining wrap-up window to finish verifying, backing up, pushing, and opening PRs for any in-progress solution, then reset the working tree to main and output a concise summary of PRs opened, drafts saved, and leads skipped. Do not email or send notifications.
+3. Time budget: stop starting new targets by ${WRAP_TIME} (3h00m from start). Use the remaining wrap-up window to finish verifying, backing up, pushing, and opening PRs for any in-progress solution, then reset the working tree to main and output a concise summary of PRs opened, drafts saved, and leads skipped. Do not email or send notifications.
 EOF
 
-echo "[$(date -Is)] Launching agy (gemini-4-neon-medium, wrap-up cue at $WRAP_TIME, print-timeout 3h30m)..."
+echo "[$(date -Is)] Launching agy (gemini-4-neon-medium, wrap-up cue at $WRAP_TIME, print-timeout 4h12m)..."
 set +e
-timeout 225m /root/astra-config/scripts/agy-wrapper.sh \
+timeout 270m /root/astra-config/scripts/agy-wrapper.sh \
     -p "$PROMPT" \
     --model gemini-4-neon-medium \
-    --print-timeout 3h30m \
+    --print-timeout 4h12m \
     --output-format text
 AGY_RC=$?
 set -e
