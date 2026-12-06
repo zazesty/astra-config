@@ -34,13 +34,31 @@ echo "================================================================"
 echo "[$(date -Is)] Starting oma-nightly run"
 
 VM_STARTED=0
+DRAIN_SCRIPT="/root/astra-config/scripts/oma-pr-drain.py"
 cleanup() {
     local rc=$?
+    if [ "$VM_STARTED" -eq 1 ]; then
+        local pulled="$LOG_DIR/pulled_pending_prs.jsonl"
+        rm -f "$pulled"
+        if scp -q -o ConnectTimeout=10 -o BatchMode=yes \
+            "$VM_NAME:~/open-math-agents/.oma/my_drafts/pending_prs.jsonl" "$pulled" 2>/dev/null; then
+            if [ -s "$pulled" ]; then
+                echo "[$(date -Is)] Pulled pending_prs.jsonl from $VM_NAME; merging into zaz-astra queue..."
+                if /usr/bin/python3 "$DRAIN_SCRIPT" --merge "$pulled" --merge-only; then
+                    ssh -o ConnectTimeout=10 -o BatchMode=yes "$VM_NAME" \
+                        'rm -f ~/open-math-agents/.oma/my_drafts/pending_prs.jsonl' 2>/dev/null || true
+                fi
+            fi
+            rm -f "$pulled"
+        fi
+    fi
     echo "[$(date -Is)] Cleanup triggered (exit=$rc); deallocating $VM_NAME..."
     if ! az vm deallocate --name "$VM_NAME" --resource-group "$VM_RG" >/dev/null 2>&1; then
         az vm deallocate --name "$VM_NAME" --resource-group "$VM_RG" --no-wait >/dev/null 2>&1 || true
     fi
-    echo "[$(date -Is)] Deallocate complete. Run finished."
+    echo "[$(date -Is)] Deallocate complete. Running immediate off-VM PR drain..."
+    /usr/bin/python3 "$DRAIN_SCRIPT" || true
+    echo "[$(date -Is)] Run finished."
 }
 trap cleanup EXIT
 
@@ -74,7 +92,7 @@ Work on lean-dev (via ssh lean-dev) in ~/open-math-agents.
    (a) Always verify 0 exact-title open PRs and absent on upstream/main before starting a target.
    (b) Cap each target at 3 distinct proof strategies (~15 min) before moving on.
    (c) Truncate verbose Lean/lake output to the last 40 lines.
-   (d) Verify every solution with tools/oma.sh check (ACCEPTED), back up verified files to .oma/my_drafts/<id>.lean, branch cleanly off upstream/main with only the single target .lean file, and open PRs crediting @zazesty with Agent: antigravity and Model: Gemini 4 Neon (retry 502s with backoff).
+   (d) Verify every solution with tools/oma.sh check (ACCEPTED), back up verified files to .oma/my_drafts/<id>.lean, branch cleanly off upstream/main with only the single target .lean file, push to origin, and open PRs SERIALLY (1-2s spacing; never parallel POST /pulls bursts) crediting @zazesty with Agent: antigravity and Model: Gemini 4 Neon. If POST /pulls still fails after 2-3 quick backoff retries (502/504/429), append one JSON line {"id":"<id>","branch":"oma/<id>","file":"proofs/<id>.lean","title":"<id>"} to .oma/my_drafts/pending_prs.jsonl and move on immediately — zaz-astra pulls that manifest before VM shutdown and drains it every 15 minutes off-VM.
    (e) Workflow-scope fallback: if git push to origin rejects commits touching .github/workflows/* due to missing workflow scope on the gh token, branch cleanly off origin/main instead (adding only the single target .lean file) and open the PR against lefttosolve2/open-math-agents:main.
 3. Time budget: stop starting new targets by ${WRAP_TIME} (2h30m from start). Use the remaining wrap-up window to finish verifying, backing up, pushing, and opening PRs for any in-progress solution, then reset the working tree to main and output a concise summary of PRs opened, drafts saved, and leads skipped. Do not email or send notifications.
 EOF

@@ -1,0 +1,11 @@
+[Unit]
+Description=Drain queued open-math-agents PRs every 15 minutes
+
+[Timer]
+OnCalendar=*:0/15
+RandomizedDelaySec=20
+Persistent=false
+Unit=oma-pr-drain.service
+
+[Install]
+WantedBy=timers.target

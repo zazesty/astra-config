@@ -1,0 +1,12 @@
+[Unit]
+Description=Drain queued open-math-agents PRs from zaz-astra (no Azure VM needed)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/root
+ExecStart=/usr/bin/python3 /root/astra-config/scripts/oma-pr-drain.py
+StandardOutput=journal
+StandardError=journal
