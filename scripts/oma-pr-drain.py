@@ -70,21 +70,29 @@ def normalize_entry(raw: dict) -> dict | None:
     head = str(raw.get("head", "")).strip() or f"{FORK_OWNER}:{branch}"
     base = str(raw.get("base", "")).strip() or "main"
     title = str(raw.get("title", "")).strip() or pid
-    fpath = str(raw.get("file", "")).strip() or f"proofs/{pid}.lean"
-    body = str(raw.get("body", "")).strip() or (
+    raw_files = raw.get("files")
+    if isinstance(raw_files, list) and raw_files:
+        files = [str(f).strip() for f in raw_files if str(f).strip()]
+    else:
+        fpath = str(raw.get("file", "")).strip() or f"proofs/{pid}.lean"
+        files = [fpath]
+    is_batch = len(files) > 1 or title.startswith("[batch]")
+    default_body = (
         f"Lease: none\n"
         f"Agent: antigravity\n"
         f"Model: Gemini 4 Neon\n"
         f"Credit: @{FORK_OWNER}\n\n"
-        f"Problem: https://lefttosolve.com/p/{pid}\n"
-        f"Checked locally with tools/oma.sh check (ACCEPTED)."
+        + (f"Files: {', '.join(files)}\n" if is_batch else f"Problem: https://lefttosolve.com/p/{pid}\n")
+        + "Checked locally with tools/oma.sh check (ACCEPTED)."
     )
+    body = str(raw.get("body", "")).strip() or default_body
     return {
         "id": pid,
         "head": head,
         "base": base,
         "title": title,
-        "file": fpath,
+        "files": files,
+        "is_batch": is_batch,
         "body": body,
         "queued_at": raw.get("queued_at") or now_iso(),
         "attempts": int(raw.get("attempts", 0)),
@@ -200,38 +208,50 @@ def drain(items: list[dict], token: str, dry_run: bool, max_per_run: int) -> lis
                 rate_limited = True
             continue
 
-        # 2. Check if target file already exists on upstream/main
-        q_file = urllib.parse.quote(item["file"], safe="/")
-        st, _ = gh_request("GET", f"/repos/{UPSTREAM_REPO}/contents/{q_file}?ref={item['base']}", token)
-        if st == 200:
-            log(f"DROP_ON_MAIN {pid}: {item['file']} already exists on {UPSTREAM_REPO}:{item['base']}")
+        # 2. Check if any target file already exists on upstream/main
+        on_main_hit = None
+        transient_err = None
+        for fpath in item["files"]:
+            q_file = urllib.parse.quote(fpath, safe="/")
+            st, _ = gh_request("GET", f"/repos/{UPSTREAM_REPO}/contents/{q_file}?ref={item['base']}", token)
+            if st == 200:
+                on_main_hit = fpath
+                break
+            if st != 404:
+                transient_err = (fpath, st)
+                break
+        if on_main_hit:
+            tag = "DROP_BATCH_CONFLICT" if item.get("is_batch") else "DROP_ON_MAIN"
+            log(f"{tag} {pid}: {on_main_hit} already exists on {UPSTREAM_REPO}:{item['base']}")
             continue
-        if st != 404:
-            log(f"RETRY_LATER {pid}: contents check returned HTTP {st}")
+        if transient_err:
+            fpath, st = transient_err
+            log(f"RETRY_LATER {pid}: contents check for {fpath} returned HTTP {st}")
             item["attempts"] = item.get("attempts", 0) + 1
             remaining.append(item)
             if st in (403, 429):
                 rate_limited = True
             continue
 
-        # 3. Check if another contributor already has an exact-title open PR
-        q_search = urllib.parse.quote(f'repo:{UPSTREAM_REPO} is:pr is:open "{pid}" in:title')
-        st, sdata = gh_request("GET", f"/search/issues?q={q_search}&per_page=10", token)
-        if st == 200 and isinstance(sdata, dict):
-            exact = [
-                it for it in sdata.get("items", [])
-                if it.get("title", "").strip() == pid
-            ]
-            if exact:
-                log(f"DROP_CLAIMED {pid}: exact-title open PR #{exact[0].get('number')} by {exact[0].get('user', {}).get('login')}")
+        # 3. For single-file PRs, check if another contributor already has an exact-title open PR
+        if not item.get("is_batch"):
+            q_search = urllib.parse.quote(f'repo:{UPSTREAM_REPO} is:pr is:open "{pid}" in:title')
+            st, sdata = gh_request("GET", f"/search/issues?q={q_search}&per_page=10", token)
+            if st == 200 and isinstance(sdata, dict):
+                exact = [
+                    it for it in sdata.get("items", [])
+                    if it.get("title", "").strip() == pid
+                ]
+                if exact:
+                    log(f"DROP_CLAIMED {pid}: exact-title open PR #{exact[0].get('number')} by {exact[0].get('user', {}).get('login')}")
+                    continue
+            elif st in (0, 403, 429) or st >= 500:
+                log(f"RETRY_LATER {pid}: search returned HTTP {st}")
+                item["attempts"] = item.get("attempts", 0) + 1
+                remaining.append(item)
+                if st in (403, 429):
+                    rate_limited = True
                 continue
-        elif st in (0, 403, 429) or st >= 500:
-            log(f"RETRY_LATER {pid}: search returned HTTP {st}")
-            item["attempts"] = item.get("attempts", 0) + 1
-            remaining.append(item)
-            if st in (403, 429):
-                rate_limited = True
-            continue
 
         if dry_run:
             log(f"DRY_RUN_WOULD_OPEN {pid} ({item['head']} -> {item['base']})")
