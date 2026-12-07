@@ -8,6 +8,6 @@ Type=oneshot
 User=root
 WorkingDirectory=/root
 ExecStart=/root/astra-config/scripts/oma-nightly.sh
-TimeoutStartSec=3h30m
+TimeoutStartSec=2h
 StandardOutput=journal
 StandardError=journal
