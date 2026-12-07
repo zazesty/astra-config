@@ -83,12 +83,13 @@ def remote_scan(
     min_points: int,
     max_difficulty: int,
     max_lean_bytes: int = 2500,
+    max_open_utility: int = 60,
 ) -> list[dict[str, Any]]:
     cmd = (
         f"cd {REMOTE_REPO} && python3 {REMOTE_TOOLS}/scanner.py "
         f"--repo . --tier {shlex.quote(tier)} --limit {limit} "
         f"--min-points {min_points} --max-difficulty {max_difficulty} "
-        f"--max-lean-bytes {max_lean_bytes}"
+        f"--max-lean-bytes {max_lean_bytes} --max-open-utility {max_open_utility}"
     )
     proc = ssh_run(cmd, timeout=180)
     if proc.returncode != 0 or not proc.stdout.strip():
@@ -135,7 +136,14 @@ def remote_submit_batch(ids: list[str], model_label: str, points_map: dict[str, 
 
 
 def run_prepass(max_targets: int = 20, max_seconds: int = 420) -> list[dict[str, Any]]:
-    cands = remote_scan(tier="prepass", limit=max_targets, min_points=10, max_difficulty=60, max_lean_bytes=2000)
+    cands = remote_scan(
+        tier="prepass",
+        limit=max_targets,
+        min_points=10,
+        max_difficulty=60,
+        max_lean_bytes=2000,
+        max_open_utility=55,
+    )
     if not cands:
         log("Pre-pass: 0 candidates.")
         return []
@@ -277,8 +285,15 @@ def run_sweep(
     max_targets: int,
     batch_flush_size: int = 4,
     use_lease: bool = False,
+    max_open_utility: int = 60,
 ) -> dict[str, Any]:
-    cands = remote_scan(tier=tier, limit=max_targets, min_points=min_points, max_difficulty=max_difficulty)
+    cands = remote_scan(
+        tier=tier,
+        limit=max_targets,
+        min_points=min_points,
+        max_difficulty=max_difficulty,
+        max_open_utility=max_open_utility,
+    )
     log(f"Sweep [{tier}]: {len(cands)} candidates (min_pts={min_points}, max_D={max_difficulty}, lease={use_lease}).")
     solved_ids: list[str] = []
     pending_batch: list[str] = []
@@ -366,6 +381,7 @@ def main() -> int:
         max_difficulty=65,
         max_targets=20,
         use_lease=True,
+        max_open_utility=55,
     )
 
     # Phase 3: Sweep 2 — AI Pro Neon Medium (escalated high-point targets)
@@ -380,6 +396,7 @@ def main() -> int:
         max_difficulty=75,
         max_targets=15,
         use_lease=True,
+        max_open_utility=68,
     )
 
     # Clean up remote working tree

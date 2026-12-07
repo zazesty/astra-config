@@ -62,20 +62,23 @@ def tractability_rank(
     lean_len: int,
     kind: str,
     tier: str = "hydrogen",
+    is_statement: bool = False,
 ) -> float:
     """Rank score balancing points_v2 against estimated solve probability.
 
-    - Tier 'hydrogen': favors tractable high-point targets (known + lower-D open,
-      short statements) to maximize points per Vertex dollar.
-    - Tier 'neon': favors high-point open/high-U targets that justify AI Pro quota.
+    - Tier 'hydrogen': favors tractable high-point targets (fresh statements/*
+      arxiv/mse/mo targets, tractable reduction steps, lower-D known results)
+      to maximize points per Vertex dollar.
+    - Tier 'neon': favors high-point open/statement/step targets that justify
+      AI Pro quota.
     """
     len_penalty = 1.0 + max(0, lean_len - 400) / 1800.0
+    stmt_bonus = 1.60 if (is_statement and tier == "hydrogen") else (1.30 if is_statement else 1.0)
     if tier == "hydrogen":
-        # Penalize very high difficulty so Hydrogen doesn't burn turns on D>=75 brick walls
         diff_factor = 1.0 if difficulty <= 55 else max(0.15, 1.0 - (difficulty - 55) / 35.0)
-        kind_bonus = 1.10 if kind == "known" else 1.0
-        return (pts * diff_factor * kind_bonus) / len_penalty
+        kind_bonus = 1.05 if kind in ("known", "step") else 1.0
+        return (pts * diff_factor * kind_bonus * stmt_bonus) / len_penalty
     # tier == "neon"
     diff_factor = 1.0 if difficulty <= 70 else max(0.20, 1.0 - (difficulty - 70) / 35.0)
-    kind_bonus = 1.20 if kind == "open" else 1.0
-    return (pts * diff_factor * kind_bonus) / (1.0 + max(0, lean_len - 600) / 2500.0)
+    kind_bonus = 1.15 if kind == "open" else 1.0
+    return (pts * diff_factor * kind_bonus * stmt_bonus) / (1.0 + max(0, lean_len - 600) / 2500.0)

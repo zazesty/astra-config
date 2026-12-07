@@ -126,6 +126,7 @@ def scan_candidates(
     min_points: int = 1,
     max_difficulty: int = 75,
     max_lean_bytes: int = 2500,
+    max_open_utility: int = 100,
     kinds: set[str] | None = None,
     skip_gh: bool = False,
     cache_path: Path | None = None,
@@ -216,7 +217,9 @@ def scan_candidates(
             step_diff = max(20, int(round(parent_diff * 0.8)))
             mod_name = "OMAReductions." + _san_reduction(rid)
             ns_name = "OMA." + _san_reduction(rid)
-            for hm in HYPOTHESIS_RE.finditer(code):
+            hyps = list(HYPOTHESIS_RE.finditer(code))
+            num_hyps = max(1, len(hyps))
+            for hm in hyps:
                 k = int(hm.group(1))
                 body = hm.group(2).strip()
                 step_id = f"{rid}.H{k}"
@@ -225,6 +228,7 @@ def scan_candidates(
                 step_meta = dict(parent_meta)
                 step_meta["id"] = step_id
                 step_meta["parent_id"] = parent_id
+                step_meta["num_hyps"] = num_hyps
                 step_meta["kind"] = "step"
                 step_meta["difficulty"] = step_diff
                 step_meta["decl"] = f"{ns_name}.H{k}"
@@ -271,12 +275,27 @@ def scan_candidates(
             if parent_obj:
                 score_target = parent_obj
         u = utility_of(score_target, curated)
+        # Skip famous unsolved conjectures (e.g. Goldbach U=100, Collatz U=92)
+        # AND their reduction steps (which often remain the hard core) as well as
+        # Fields-medal-level known theorems (U>=80) during tractable sweeps.
+        if kind in ("open", "step") and u > max_open_utility:
+            continue
+        if tier in ("prepass", "hydrogen"):
+            if kind in ("open", "step") and pid.startswith(("wp-", "opg-")):
+                continue
+            if kind == "known" and u > 72:
+                continue
         pts = points_v2(score_target, curated)
+        if kind == "step":
+            # In 009_contributions.sql, a step earns ~1/(num_hyps+1) share of parent points
+            pts = max(1, int(round(pts / (int(p.get("num_hyps") or 2) + 1))))
         if pts < min_points:
             continue
 
+        file_path = str(p.get("file", ""))
+        is_statement = file_path.startswith("statements/") and pid.startswith(("arxiv-", "mse-", "mo-"))
         statement = str(p.get("statement") or f"type_of% @{decl}")
-        rscore = tractability_rank(pts, diff, lean_len, kind, tier=tier)
+        rscore = tractability_rank(pts, diff, lean_len, kind, tier=tier, is_statement=is_statement)
         candidates.append({
             "id": pid,
             "points": pts,
@@ -305,6 +324,7 @@ def main() -> int:
     ap.add_argument("--min-points", type=int, default=1)
     ap.add_argument("--max-difficulty", type=int, default=75)
     ap.add_argument("--max-lean-bytes", type=int, default=2500)
+    ap.add_argument("--max-open-utility", type=int, default=100, help="Skip kind=open targets with utility above this (avoids Goldbach/Collatz brick walls)")
     ap.add_argument("--kinds", default="", help="Comma-separated kinds filter (e.g. open,known)")
     ap.add_argument("--skip-gh", action="store_true", help="Do not query GitHub open PRs")
     ap.add_argument("--cache", default="", help="Override attempt_cache.json path")
@@ -320,6 +340,7 @@ def main() -> int:
         min_points=args.min_points,
         max_difficulty=args.max_difficulty,
         max_lean_bytes=args.max_lean_bytes,
+        max_open_utility=args.max_open_utility,
         kinds=kinds,
         skip_gh=args.skip_gh,
         cache_path=cache_path,

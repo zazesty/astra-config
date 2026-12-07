@@ -173,7 +173,8 @@ class TestScannerAndCache(unittest.TestCase):
             self.assertEqual(cands[0]["kind"], "step")
             self.assertEqual(cands[0]["module"], "OMAReductions.R_ABC_abc_R1")
             self.assertEqual(cands[0]["statement"], "OMA.R_ABC_abc_R1.H2")
-            self.assertGreater(cands[0]["points"], 100)
+            # 2-hypothesis reduction of high-point ABC.abc -> ~1/3 share (>40 pts)
+            self.assertGreater(cands[0]["points"], 40)
 
 
 if __name__ == "__main__":
