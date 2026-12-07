@@ -30,6 +30,7 @@ FORK_OWNER = "zazesty"
 STATE_DIR = os.path.expanduser("~/.local/state/oma-nightly")
 QUEUE_PATH = os.path.join(STATE_DIR, "pending-prs.jsonl")
 LOG_PATH = os.path.join(STATE_DIR, "pr-drain.log")
+TOKEN_ENV_PATH = os.path.join(STATE_DIR, "github.env")
 LOCK_PATH = "/run/lock/oma-pr-drain.lock"
 MAX_AGE_HOURS = 48
 MAX_ATTEMPTS = 96
@@ -48,10 +49,24 @@ def log(msg: str) -> None:
 
 
 def load_token() -> str:
-    for env_key in ("GITHUB_TOKEN", "GH_TOKEN"):
+    for env_key in ("OMA_GITHUB_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"):
         val = os.environ.get(env_key, "").strip()
         if val:
             return val
+    if os.path.exists(TOKEN_ENV_PATH):
+        with open(TOKEN_ENV_PATH, encoding="utf-8") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                if k.startswith("export "):
+                    k = k[7:].strip()
+                if k in ("OMA_GITHUB_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"):
+                    v = v.strip().strip('"').strip("'")
+                    if v:
+                        return v
     cred_path = os.path.expanduser("~/.git-credentials")
     if os.path.exists(cred_path):
         with open(cred_path, encoding="utf-8") as fh:
@@ -59,7 +74,7 @@ def load_token() -> str:
                 m = re.search(r"https://[^:]+:([^@]+)@github\.com", line.strip())
                 if m:
                     return m.group(1)
-    raise RuntimeError("No GitHub token found in env or ~/.git-credentials")
+    raise RuntimeError(f"No GitHub token found in env, {TOKEN_ENV_PATH}, or ~/.git-credentials")
 
 
 def normalize_entry(raw: dict) -> dict | None:

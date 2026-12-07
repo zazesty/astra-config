@@ -81,6 +81,28 @@ if [ "$SSH_OK" -ne 1 ]; then
 fi
 echo "[$(date -Is)] SSH ready on $VM_NAME."
 
+# Sync lean-dev's gh OAuth token (capable of cross-repo PR creation) to local mode-600 env
+# so off-VM oma-pr-drain.py does not fall back to ~/.git-credentials' fine-grained PAT (403).
+GH_ENV_PATH="$LOG_DIR/github.env"
+VM_GH_TOKEN=$(ssh -o ConnectTimeout=10 -o BatchMode=yes "$VM_NAME" 'gh auth token 2>/dev/null || true' 2>/dev/null | tr -d '\r\n' || true)
+if [ -n "$VM_GH_TOKEN" ] && [[ ! "$VM_GH_TOKEN" =~ [[:space:]] ]]; then
+    CUR_GH_TOKEN=""
+    if [ -f "$GH_ENV_PATH" ]; then
+        CUR_GH_TOKEN=$(sed -n 's/^OMA_GITHUB_TOKEN=//p' "$GH_ENV_PATH" 2>/dev/null | head -n1 || true)
+    fi
+    if [ "$VM_GH_TOKEN" != "$CUR_GH_TOKEN" ]; then
+        (
+            umask 077
+            TMP_ENV="$GH_ENV_PATH.tmp.$$"
+            printf 'OMA_GITHUB_TOKEN=%s\n' "$VM_GH_TOKEN" >"$TMP_ENV"
+            chmod 600 "$TMP_ENV"
+            mv -f "$TMP_ENV" "$GH_ENV_PATH"
+        )
+        echo "[$(date -Is)] Synced GitHub OAuth token from $VM_NAME to github.env."
+    fi
+fi
+unset VM_GH_TOKEN CUR_GH_TOKEN
+
 START_EPOCH=$(date +%s)
 WRAP_EPOCH=$((START_EPOCH + 7200)) # +2h00m
 WRAP_TIME=$(date -d "@$WRAP_EPOCH" "+%H:%M %Z")
