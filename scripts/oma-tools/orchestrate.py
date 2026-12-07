@@ -65,12 +65,16 @@ def sync_tools_to_vm() -> None:
 
 def remote_git_sync() -> None:
     log("Syncing upstream/main on lean-dev...")
-    proc = ssh_run(
-        f"cd {REMOTE_REPO} && git checkout main && git reset --hard HEAD && git clean -fd proofs/ && git fetch upstream main --no-tags",
-        timeout=90,
-    )
-    if proc.returncode != 0:
-        log(f"WARN: remote git sync returned {proc.returncode}: {proc.stderr.strip()[:200]}")
+    try:
+        proc = ssh_run(
+            f"cd {REMOTE_REPO} && git checkout main && git reset --hard HEAD && git clean -fd proofs/ "
+            f"&& git fetch upstream main --no-tags && git reset --hard upstream/main",
+            timeout=300,
+        )
+        if proc.returncode != 0:
+            log(f"WARN: remote git sync returned {proc.returncode}: {proc.stderr.strip()[:200]}")
+    except subprocess.TimeoutExpired:
+        log("WARN: remote git sync timed out after 300s; continuing with local checkout.")
 
 
 def remote_scan(
@@ -86,7 +90,7 @@ def remote_scan(
         f"--min-points {min_points} --max-difficulty {max_difficulty} "
         f"--max-lean-bytes {max_lean_bytes}"
     )
-    proc = ssh_run(cmd, timeout=90)
+    proc = ssh_run(cmd, timeout=180)
     if proc.returncode != 0 or not proc.stdout.strip():
         log(f"WARN: scanner ({tier}) failed rc={proc.returncode}: {proc.stderr.strip()[:200]}")
         return []
