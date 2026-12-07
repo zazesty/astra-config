@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily 16:00 PT OMA nightly post-run evaluator (Photon summary / todo parking)
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/root
+ExecStart=/usr/bin/python3 /root/astra-config/scripts/oma-tools/post_run_report.py
+StandardOutput=journal
+StandardError=journal

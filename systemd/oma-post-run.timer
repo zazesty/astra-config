@@ -1,0 +1,11 @@
+[Unit]
+Description=Run OMA nightly post-run evaluator daily at 16:00 PT
+
+[Timer]
+OnCalendar=*-*-* 16:00:00
+RandomizedDelaySec=60
+Persistent=false
+Unit=oma-post-run.service
+
+[Install]
+WantedBy=timers.target
