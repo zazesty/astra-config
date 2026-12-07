@@ -3,11 +3,14 @@
 #
 # Schedule: 00:30 PT daily (02:30 CT in northcentralus / 08:30 UTC — off-peak for
 # both Azure northcentralus and global GitHub traffic).
-# Timing budget (2026-12-06, trimmed to 1h nightly):
-#   - 1h00m active problem-solving (00:30 -> 01:30 PT)
-#   - 30m wrap-up buffer (--print-timeout 1h30m -> 02:00 PT)
-#   - 1h45m outer timeout (105m -> 02:15 PT) + EXIT trap deallocates lean-dev
-#   - 02:45 PT Azure auto-shutdown (shutdown-computevm-lean-dev) as dead-man's switch
+# Timing budget (2026-12-06, 2h active tiered oma-tools pipeline):
+#   - 2h00m active problem-solving (00:30 -> 02:30 PT):
+#       Phase 1: deterministic pointsV2 scan + zero-token Lean tactic pre-pass
+#       Phase 2: Sweep 1 — Vertex Hydrogen (agy-gcp, ~55m, fresh context/target)
+#       Phase 3: Sweep 2 — AI Pro Neon Medium (agy, ~65m, escalated >=35 pt targets)
+#   - 1h00m wrap-up buffer -> 03:30 PT
+#   - 3h15m outer timeout (195m -> 03:45 PT) + EXIT trap deallocates lean-dev
+#   - 04:30 PT Azure auto-shutdown (shutdown-computevm-lean-dev) as dead-man's switch
 #
 # Output: local log only (~/.local/state/oma-nightly/YYYY-MM-DD.log). No email / Pushover.
 set -euo pipefail
@@ -103,29 +106,17 @@ if [ -n "$VM_GH_TOKEN" ] && [[ ! "$VM_GH_TOKEN" =~ [[:space:]] ]]; then
 fi
 unset VM_GH_TOKEN CUR_GH_TOKEN
 
-START_EPOCH=$(date +%s)
-WRAP_EPOCH=$((START_EPOCH + 3600)) # +1h00m
-WRAP_TIME=$(date -d "@$WRAP_EPOCH" "+%H:%M %Z")
-
-read -r -d '' PROMPT <<EOF || true
-Work on lean-dev (via ssh lean-dev) in ~/open-math-agents.
-1. Sync upstream/main (git fetch upstream main --no-tags) and batch-scout newly merged zero-PR direct-proof statements (plus any unproved zero-PR leads in .oma/my_drafts/VM_HANDOFF.md) using a single script.
-2. Efficiency rails:
-   (a) Always verify 0 exact-title open PRs and absent on upstream/main before starting a target.
-   (b) Cap each target at 3 distinct proof strategies (~15 min) before moving on.
-   (c) Truncate verbose Lean/lake output to the last 40 lines.
-   (d) Verify every solution with tools/oma.sh check (ACCEPTED) and back up verified files to .oma/my_drafts/<id>.lean. Group verified fast direct proofs into small FIFO batches of 3-5 files (do NOT hold proofs waiting for similar topics; speed beats topical grouping on an automated CI merge queue). Keep any headline/complex proof or final 1-2 wrap-up leftovers as a single-file PR. For each batch, branch cleanly off upstream/main as oma/batch-YYYYMMDD-<n> containing only those 3-5 verified .lean files, title it "[batch] N files: id1, id2, ...", push to origin, and open PRs SERIALLY (1-2s spacing; never parallel POST /pulls bursts) crediting @zazesty with Agent: antigravity and Model: Gemini 4 Neon. If POST /pulls still fails after 2-3 quick backoff retries (502/504/429), append one JSON line {"id":"<id-or-batch-id>","branch":"<branch>","files":["proofs/<id1>.lean",...],"title":"<pr-title>"} to .oma/my_drafts/pending_prs.jsonl and move on immediately — zaz-astra pulls that manifest before VM shutdown and drains it every 15 minutes off-VM.
-   (e) Workflow-scope fallback: if git push to origin rejects commits touching .github/workflows/* due to missing workflow scope on the gh token, branch cleanly off origin/main instead (adding only the verified target .lean file(s)) and open the PR against lefttosolve2/open-math-agents:main.
-3. Time budget: stop starting new targets by ${WRAP_TIME} (1h00m from start). Use the remaining wrap-up window to finish verifying, backing up, pushing, and opening PRs for any in-progress solution, then reset the working tree to main and output a concise summary of PRs opened, drafts saved, and leads skipped. Do not email or send notifications.
-EOF
-
-echo "[$(date -Is)] Launching agy (gemini-4-neon-medium, wrap-up cue at $WRAP_TIME, print-timeout 1h30m)..."
+echo "[$(date -Is)] Launching oma-tools/orchestrate.py (2h active: prepass -> Vertex Hydrogen 55m -> AI Pro Neon 65m, 195m outer timeout)..."
 set +e
-timeout 105m /root/astra-config/scripts/agy-wrapper.sh \
-    -p "$PROMPT" \
-    --model gemini-4-neon-medium \
-    --print-timeout 1h30m \
-    --output-format text
+timeout 195m /usr/bin/python3 /root/astra-config/scripts/oma-tools/orchestrate.py \
+    --total-active-minutes 120 \
+    --hydrogen-minutes 55 \
+    --prepass-targets 20 \
+    --hydrogen-model gemini-4-hydrogen-medium \
+    --neon-model gemini-4-neon-medium \
+    --hydrogen-cap-min 7 \
+    --neon-cap-min 13 \
+    --neon-min-points 35
 AGY_RC=$?
 set -e
-echo "[$(date -Is)] agy exited with code $AGY_RC."
+echo "[$(date -Is)] oma-tools orchestrator exited with code $AGY_RC."

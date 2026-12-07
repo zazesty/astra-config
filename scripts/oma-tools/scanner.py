@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+"""Deterministic score-weighted scanner for lefttosolve2/open-math-agents.
+
+Runs inside ~/open-math-agents on lean-dev (or any OMA checkout). Loads:
+  - data/catalog.json (formal-conjectures provable targets)
+  - data/statements.json + data/extra*.json[.gz] (community-formalized targets)
+  - data/utility.json (curated utility scores for Scoring v2)
+  - data/status_overrides.json (skip already-solved)
+  - data/placeholders.json (skip non-auto-accepted placeholder targets)
+  - open PRs via `gh pr list` (skip problems with active PRs)
+  - .oma/my_drafts/attempt_cache.json (skip recent failures per tier)
+
+Outputs a JSON list of ranked candidates to stdout.
+"""
+
+from __future__ import annotations
+
+import argparse
+import gzip
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+from scoring import points_v2, tractability_rank, utility_of
+
+UPSTREAM_REPO = "lefttosolve2/open-math-agents"
+PROOF_PATH_RE = re.compile(r"^proofs/(.+)\.lean$")
+
+
+def _load_json(path: Path, default: Any) -> Any:
+    if not path.exists():
+        return default
+    if path.suffix == ".gz":
+        with gzip.open(path, "rt", encoding="utf-8") as f:
+            return json.load(f)
+    with path.open("r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def fetch_open_pr_ids(repo: str = UPSTREAM_REPO) -> set[str]:
+    """Fetch problem IDs that already have an open PR upstream."""
+    ids: set[str] = set()
+    try:
+        proc = subprocess.run(
+            [
+                "gh", "pr", "list",
+                "--repo", repo,
+                "--state", "open",
+                "--limit", "500",
+                "--json", "title,files",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return ids
+        prs = json.loads(proc.stdout)
+        for pr in prs:
+            for f in pr.get("files") or []:
+                m = PROOF_PATH_RE.match(str(f.get("path", "")))
+                if m:
+                    ids.add(m.group(1))
+            # Also scan title for exact problem IDs in case files list was truncated
+            title = str(pr.get("title", ""))
+            for token in re.findall(r"[A-Za-z0-9_.-]{4,}", title):
+                if "." in token or "-" in token:
+                    ids.add(token)
+    except Exception:
+        pass
+    return ids
+
+
+def load_attempt_cache(cache_path: Path) -> dict[str, Any]:
+    data = _load_json(cache_path, {})
+    return data if isinstance(data, dict) else {}
+
+
+def is_cached_skip(
+    pid: str,
+    tier: str,
+    cache: dict[str, Any],
+    now_ts: float,
+    cooldown_days: int = 21,
+) -> bool:
+    entry = cache.get(pid)
+    if not isinstance(entry, dict):
+        return False
+    status = entry.get("status")
+    if status == "solved":
+        return True
+    tiers = entry.get("failed_tiers") or {}
+    if not isinstance(tiers, dict):
+        return False
+    cooldown_sec = cooldown_days * 86400
+    # If this exact tier failed recently, skip
+    ts = tiers.get(tier)
+    if isinstance(ts, (int, float)) and (now_ts - ts) < cooldown_sec:
+        return True
+    # If neon already failed recently, don't bother retrying on hydrogen or prepass
+    neon_ts = tiers.get("neon")
+    if tier in ("hydrogen", "prepass") and isinstance(neon_ts, (int, float)) and (now_ts - neon_ts) < cooldown_sec:
+        return True
+    return False
+
+
+def scan_candidates(
+    repo_root: Path,
+    tier: str = "hydrogen",
+    limit: int = 30,
+    min_points: int = 1,
+    max_difficulty: int = 75,
+    max_lean_bytes: int = 2500,
+    kinds: set[str] | None = None,
+    skip_gh: bool = False,
+    cache_path: Path | None = None,
+    cooldown_days: int = 21,
+) -> list[dict[str, Any]]:
+    data_dir = repo_root / "data"
+    proofs_dir = repo_root / "proofs"
+    drafts_dir = repo_root / ".oma" / "my_drafts"
+
+    curated = _load_json(data_dir / "utility.json", {})
+    overrides = _load_json(data_dir / "status_overrides.json", {})
+    placeholders = _load_json(data_dir / "placeholders.json", {})
+
+    solved_overrides: set[str] = set()
+    if isinstance(overrides, dict):
+        for k, v in overrides.items():
+            if isinstance(v, dict) and v.get("status") == "solved":
+                solved_overrides.add(k)
+    elif isinstance(overrides, list):
+        for item in overrides:
+            if isinstance(item, dict) and item.get("status") == "solved" and item.get("id"):
+                solved_overrides.add(str(item["id"]))
+
+    placeholder_ids = set(placeholders.keys()) if isinstance(placeholders, dict) else set()
+    existing_proofs = {p.stem for p in proofs_dir.glob("*.lean")} if proofs_dir.exists() else set()
+    existing_drafts = {p.stem for p in drafts_dir.glob("*.lean")} if drafts_dir.exists() else set()
+    open_pr_ids = set() if skip_gh else fetch_open_pr_ids()
+
+    cache = load_attempt_cache(cache_path or (drafts_dir / "attempt_cache.json"))
+    now_ts = time.time()
+
+    # Collect extra metadata for community-formalized statements
+    extra_meta: dict[str, dict[str, Any]] = {}
+    for fname in ("extra.json", "extra2.json", "extra3.json.gz"):
+        raw = _load_json(data_dir / fname, {})
+        probs = raw.get("problems", []) if isinstance(raw, dict) else []
+        for p in probs:
+            if isinstance(p, dict) and p.get("id"):
+                extra_meta[str(p["id"])] = p
+
+    raw_items: dict[str, dict[str, Any]] = {}
+
+    # 1) formal-conjectures catalog
+    catalog = _load_json(data_dir / "catalog.json", {})
+    for p in catalog.get("problems", []) if isinstance(catalog, dict) else []:
+        if not isinstance(p, dict) or not p.get("id"):
+            continue
+        if p.get("kind") == "unformalized":
+            continue
+        raw_items[str(p["id"])] = p
+
+    # 2) community-formalized statements
+    statements = _load_json(data_dir / "statements.json", {})
+    if isinstance(statements, dict):
+        for pid, st in statements.items():
+            if pid in raw_items or not isinstance(st, dict):
+                continue
+            meta = dict(extra_meta.get(pid, {}))
+            meta["id"] = pid
+            meta["kind"] = "open"
+            meta["decl"] = st.get("decl", "")
+            meta["module"] = st.get("module", "")
+            meta["lean"] = st.get("lean", "")
+            meta["file"] = st.get("file", f"statements/{pid}.lean")
+            if "difficulty" not in meta or meta["difficulty"] is None:
+                meta["difficulty"] = 45
+            raw_items[pid] = meta
+
+    candidates: list[dict[str, Any]] = []
+    for pid, p in raw_items.items():
+        if pid in existing_proofs or pid in existing_drafts:
+            continue
+        if pid in solved_overrides or pid in placeholder_ids or pid in open_pr_ids:
+            continue
+        if is_cached_skip(pid, tier, cache, now_ts, cooldown_days=cooldown_days):
+            continue
+
+        kind = str(p.get("kind", "open"))
+        if kinds and kind not in kinds:
+            continue
+        if kind == "unformalized":
+            continue
+
+        diff = float(p.get("difficulty") if p.get("difficulty") is not None else 45)
+        if diff > max_difficulty:
+            continue
+
+        lean_text = str(p.get("lean", "") or "")
+        lean_len = len(lean_text.encode("utf-8"))
+        if max_lean_bytes > 0 and lean_len > max_lean_bytes:
+            continue
+
+        decl = str(p.get("decl", "") or "")
+        module = str(p.get("module", "") or "")
+        if not decl or not module:
+            continue
+
+        u = utility_of(p, curated)
+        pts = points_v2(p, curated)
+        if pts < min_points:
+            continue
+
+        rscore = tractability_rank(pts, diff, lean_len, kind, tier=tier)
+        candidates.append({
+            "id": pid,
+            "points": pts,
+            "utility": u,
+            "difficulty": int(round(diff)),
+            "kind": kind,
+            "lean_len": lean_len,
+            "rank_score": round(rscore, 3),
+            "module": module,
+            "decl": decl,
+            "file": str(p.get("file", "")),
+            "title": str(p.get("title", pid))[:120],
+            "source": str(p.get("source", "")),
+        })
+
+    candidates.sort(key=lambda c: (-c["rank_score"], -c["points"], c["lean_len"], c["id"]))
+    return candidates[:limit]
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Score-weighted OMA problem scanner")
+    ap.add_argument("--repo", default=".", help="Path to open-math-agents checkout")
+    ap.add_argument("--tier", choices=["prepass", "hydrogen", "neon"], default="hydrogen")
+    ap.add_argument("--limit", type=int, default=30)
+    ap.add_argument("--min-points", type=int, default=1)
+    ap.add_argument("--max-difficulty", type=int, default=75)
+    ap.add_argument("--max-lean-bytes", type=int, default=2500)
+    ap.add_argument("--kinds", default="", help="Comma-separated kinds filter (e.g. open,known)")
+    ap.add_argument("--skip-gh", action="store_true", help="Do not query GitHub open PRs")
+    ap.add_argument("--cache", default="", help="Override attempt_cache.json path")
+    ap.add_argument("--cooldown-days", type=int, default=21)
+    args = ap.parse_args()
+
+    kinds = {k.strip() for k in args.kinds.split(",") if k.strip()} or None
+    cache_path = Path(args.cache) if args.cache else None
+    results = scan_candidates(
+        repo_root=Path(args.repo).resolve(),
+        tier=args.tier,
+        limit=args.limit,
+        min_points=args.min_points,
+        max_difficulty=args.max_difficulty,
+        max_lean_bytes=args.max_lean_bytes,
+        kinds=kinds,
+        skip_gh=args.skip_gh,
+        cache_path=cache_path,
+        cooldown_days=args.cooldown_days,
+    )
+    json.dump(results, sys.stdout, indent=2)
+    sys.stdout.write("\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
