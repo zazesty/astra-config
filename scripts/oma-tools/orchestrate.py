@@ -353,6 +353,10 @@ def main() -> int:
     ap.add_argument("--hydrogen-cap-min", type=int, default=7)
     ap.add_argument("--neon-cap-min", type=int, default=13)
     ap.add_argument("--neon-min-points", type=int, default=35)
+    ap.add_argument("--hydrogen-max-targets", type=int, default=40)
+    ap.add_argument("--neon-max-targets", type=int, default=20)
+    ap.add_argument("--skip-hydrogen", action="store_true")
+    ap.add_argument("--skip-neon", action="store_true")
     args = ap.parse_args()
 
     start = time.time()
@@ -370,34 +374,40 @@ def main() -> int:
         remote_submit_batch(ids, "Zero-token Lean tactic pre-pass", pts_map)
 
     # Phase 2: Sweep 1 — Vertex Hydrogen (uses GCP credits, preserves AI Pro weekly cap)
-    h_stats = run_sweep(
-        tier="hydrogen",
-        agy_bin=AGY_GCP,
-        model_slug=args.hydrogen_model,
-        model_label="Gemini 4 Hydrogen",
-        deadline_epoch=hydrogen_deadline,
-        per_target_min=args.hydrogen_cap_min,
-        min_points=15,
-        max_difficulty=65,
-        max_targets=20,
-        use_lease=True,
-        max_open_utility=55,
-    )
+    if args.skip_hydrogen:
+        h_stats = {"tier": "hydrogen", "attempted": 0, "skipped_lease": 0, "solved": [], "points": 0}
+    else:
+        h_stats = run_sweep(
+            tier="hydrogen",
+            agy_bin=AGY_GCP,
+            model_slug=args.hydrogen_model,
+            model_label="Gemini 4 Hydrogen",
+            deadline_epoch=hydrogen_deadline,
+            per_target_min=args.hydrogen_cap_min,
+            min_points=15,
+            max_difficulty=65,
+            max_targets=args.hydrogen_max_targets,
+            use_lease=True,
+            max_open_utility=55,
+        )
 
     # Phase 3: Sweep 2 — AI Pro Neon Medium (escalated high-point targets)
-    n_stats = run_sweep(
-        tier="neon",
-        agy_bin=AGY_NEON,
-        model_slug=args.neon_model,
-        model_label="Gemini 4 Neon",
-        deadline_epoch=active_deadline,
-        per_target_min=args.neon_cap_min,
-        min_points=args.neon_min_points,
-        max_difficulty=75,
-        max_targets=15,
-        use_lease=True,
-        max_open_utility=68,
-    )
+    if args.skip_neon:
+        n_stats = {"tier": "neon", "attempted": 0, "skipped_lease": 0, "solved": [], "points": 0}
+    else:
+        n_stats = run_sweep(
+            tier="neon",
+            agy_bin=AGY_NEON,
+            model_slug=args.neon_model,
+            model_label="Gemini 4 Neon",
+            deadline_epoch=active_deadline,
+            per_target_min=args.neon_cap_min,
+            min_points=args.neon_min_points,
+            max_difficulty=75,
+            max_targets=args.neon_max_targets,
+            use_lease=True,
+            max_open_utility=68,
+        )
 
     # Clean up remote working tree
     ssh_run(f"cd {REMOTE_REPO} && git checkout main && git reset --hard HEAD && git clean -fd proofs/", timeout=30)
