@@ -30,9 +30,9 @@ def build_proof_skeleton(
     module: str,
     decl: str,
     disproof: bool = False,
-    statement: str = "",
+    lean_target: str = "",
 ) -> str:
-    stmt = statement or f"type_of% @{decl}"
+    stmt = lean_target or f"type_of% @{decl}"
     if disproof:
         return (
             f"import {module}\n"
@@ -49,7 +49,7 @@ def build_proof_skeleton(
     return (
         f"import {module}\n"
         "import Mathlib\n\n"
-        f"theorem OMA.proof : {stmt} := by\n"
+        f"theorem OMA.solution : {stmt} := by\n"
         "  first\n"
         "  | simp\n"
         "  | omega\n"
@@ -108,11 +108,11 @@ def try_candidate(
     draft_file = repo_root / ".oma" / "my_drafts" / f"{pid}.lean"
 
     modes = [False, True] if (try_disproof and kind == "open") else [False]
-    stmt = str(cand.get("statement") or f"type_of% @{decl}")
+    stmt = str(cand.get("lean_target") or f"type_of% @{decl}")
     for is_disproof in modes:
         proof_file.parent.mkdir(parents=True, exist_ok=True)
         proof_file.write_text(
-            build_proof_skeleton(module, decl, disproof=is_disproof, statement=stmt),
+            build_proof_skeleton(module, decl, disproof=is_disproof, lean_target=stmt),
             encoding="utf-8",
         )
         try:

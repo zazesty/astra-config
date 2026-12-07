@@ -217,13 +217,13 @@ def build_target_prompt(cand: dict[str, Any], tier: str, minutes: int) -> str:
     util = cand["utility"]
     module = cand["module"]
     decl = cand["decl"]
-    stmt = cand.get("statement") or f"type_of% @{decl}"
+    stmt = cand.get("lean_target") or f"type_of% @{decl}"
     return (
         f"Work on lean-dev (via ssh lean-dev) in ~/open-math-agents.\n"
         f"Target: `{pid}` ({pts} pts, kind={kind}, D={diff}, U={util}, module=`{module}`, target=`{stmt}`).\n"
         f"Rules:\n"
         f"1. Inspect the statement and brief quickly (check `.oma/briefs/{pid}.txt` if present, or `tools/oma.sh brief {pid}` / statement file).\n"
-        f"2. Write `proofs/{pid}.lean` (`theorem OMA.proof : {stmt} := ...` or, if open and false, `theorem OMA.disproof : ¬ ({stmt}) := ...`).\n"
+        f"2. Write `proofs/{pid}.lean` (`theorem OMA.solution : {stmt} := ...` or, if open and false, `theorem OMA.disproof : ¬ ({stmt}) := ...`).\n"
         f"3. Cap at 3 distinct proof strategies (~{minutes} min hard cap). Truncate verbose Lean/lake output to the last 40 lines.\n"
         f"4. Verify with `tools/oma.sh check {pid}` until ACCEPTED. Once ACCEPTED, copy `proofs/{pid}.lean` to `.oma/my_drafts/{pid}.lean`.\n"
         f"5. Do NOT create branches, commit, push, or open PRs — the harness handles batching and PR submission.\n"

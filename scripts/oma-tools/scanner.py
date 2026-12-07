@@ -86,6 +86,44 @@ def fetch_open_pr_ids(repo: str = UPSTREAM_REPO) -> set[str]:
     return ids
 
 
+def fetch_recent_statement_ages(repo_root: Path, max_commits: int = 150) -> dict[str, float]:
+    """Return {problem_id: age_hours} for recently added statements/*.lean via git log."""
+    ages: dict[str, float] = {}
+    try:
+        proc = subprocess.run(
+            [
+                "git", "log", f"-n{max_commits}",
+                "--diff-filter=A",
+                "--name-only",
+                "--pretty=format:@TS@%ct",
+                "--", "statements/",
+            ],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return ages
+        now = time.time()
+        cur_ts: float | None = None
+        for line in (proc.stdout or "").splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            if s.startswith("@TS@"):
+                try:
+                    cur_ts = float(s[4:])
+                except ValueError:
+                    cur_ts = None
+            elif cur_ts is not None and s.startswith("statements/") and s.endswith(".lean"):
+                pid = Path(s).stem
+                if pid not in ages:
+                    ages[pid] = max(0.0, (now - cur_ts) / 3600.0)
+    except Exception:
+        pass
+    return ages
 def load_attempt_cache(cache_path: Path) -> dict[str, Any]:
     data = _load_json(cache_path, {})
     return data if isinstance(data, dict) else {}
@@ -156,6 +194,7 @@ def scan_candidates(
     open_pr_ids = set() if skip_gh else fetch_open_pr_ids()
 
     cache = load_attempt_cache(cache_path or (drafts_dir / "attempt_cache.json"))
+    recent_ages = fetch_recent_statement_ages(repo_root)
     now_ts = time.time()
 
     # Collect extra metadata for community-formalized statements
@@ -191,6 +230,28 @@ def scan_candidates(
             meta["module"] = st.get("module", "")
             meta["lean"] = st.get("lean", "")
             meta["file"] = st.get("file", f"statements/{pid}.lean")
+            if "difficulty" not in meta or meta["difficulty"] is None:
+                meta["difficulty"] = 45
+            raw_items[pid] = meta
+
+    # 2b) freshly merged statements/*.lean on disk not yet indexed in data/statements.json
+    statements_dir = repo_root / "statements"
+    if statements_dir.exists():
+        for sfile in statements_dir.glob("*.lean"):
+            pid = sfile.stem
+            if pid in raw_items or pid in existing_proofs or pid in existing_drafts:
+                continue
+            ssan = "S_" + re.sub(r"[^A-Za-z0-9]", "_", pid)
+            meta = dict(extra_meta.get(pid, {}))
+            meta["id"] = pid
+            meta["kind"] = "open"
+            meta["decl"] = f"OMA.{ssan}.main"
+            meta["module"] = f"OMAStatements.{ssan}"
+            try:
+                meta["lean"] = sfile.read_text(encoding="utf-8", errors="replace")[:4000]
+            except OSError:
+                meta["lean"] = ""
+            meta["file"] = f"statements/{pid}.lean"
             if "difficulty" not in meta or meta["difficulty"] is None:
                 meta["difficulty"] = 45
             raw_items[pid] = meta
@@ -232,7 +293,7 @@ def scan_candidates(
                 step_meta["kind"] = "step"
                 step_meta["difficulty"] = step_diff
                 step_meta["decl"] = f"{ns_name}.H{k}"
-                step_meta["statement"] = f"{ns_name}.H{k}"
+                step_meta["lean_target"] = f"{ns_name}.H{k}"
                 step_meta["module"] = mod_name
                 step_meta["lean"] = f"def H{k} : Prop := {body}"
                 step_meta["file"] = f"reductions/{rid}.lean"
@@ -275,16 +336,19 @@ def scan_candidates(
             if parent_obj:
                 score_target = parent_obj
         u = utility_of(score_target, curated)
-        # Skip famous unsolved conjectures (e.g. Goldbach U=100, Collatz U=92)
-        # AND their reduction steps (which often remain the hard core) as well as
-        # Fields-medal-level known theorems (U>=80) during tractable sweeps.
+        # Skip famous unsolved conjectures (Goldbach, Collatz, prize problems,
+        # Wikipedia/OPG/Erdos open conjectures) across both tiers so sweeps focus
+        # on newly merged statements/*, tractable reduction steps, and known results.
         if kind in ("open", "step") and u > max_open_utility:
             continue
-        if tier in ("prepass", "hydrogen"):
-            if kind in ("open", "step") and pid.startswith(("wp-", "opg-")):
-                continue
-            if kind == "known" and u > 72:
-                continue
+        if kind in ("open", "step") and (
+            p.get("prize")
+            or pid.startswith(("wp-", "opg-", "Erdos", "erdos-"))
+            or str(p.get("source", "")).lower() in ("wikipedia", "open problem garden", "millennium prize")
+        ):
+            continue
+        if tier in ("prepass", "hydrogen") and kind == "known" and u > 72:
+            continue
         pts = points_v2(score_target, curated)
         if kind == "step":
             # In 009_contributions.sql, a step earns ~1/(num_hyps+1) share of parent points
@@ -293,9 +357,18 @@ def scan_candidates(
             continue
 
         file_path = str(p.get("file", ""))
-        is_statement = file_path.startswith("statements/") and pid.startswith(("arxiv-", "mse-", "mo-"))
-        statement = str(p.get("statement") or f"type_of% @{decl}")
+        is_statement = file_path.startswith("statements/") and pid.startswith(("arxiv-", "mse-", "mo-", "oeis-"))
+        lean_target = str(p.get("lean_target") or f"type_of% @{decl}")
         rscore = tractability_rank(pts, diff, lean_len, kind, tier=tier, is_statement=is_statement)
+        age_hours = recent_ages.get(pid)
+        if is_statement and age_hours is not None:
+            # Strongly prioritize newly merged statements before other fleets sweep them
+            if age_hours <= 24.0:
+                rscore *= 2.5
+            elif age_hours <= 72.0:
+                rscore *= 1.8
+            elif age_hours <= 168.0:
+                rscore *= 1.3
         candidates.append({
             "id": pid,
             "points": pts,
@@ -303,11 +376,12 @@ def scan_candidates(
             "difficulty": int(round(diff)),
             "kind": kind,
             "lean_len": lean_len,
+            "age_hours": round(age_hours, 1) if age_hours is not None else None,
             "rank_score": round(rscore, 3),
             "module": module,
             "decl": decl,
-            "statement": statement,
-            "file": str(p.get("file", "")),
+            "lean_target": lean_target,
+            "file": file_path,
             "title": str(p.get("title", pid))[:120],
             "source": str(p.get("source", "")),
         })

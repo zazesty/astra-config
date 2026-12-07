@@ -124,11 +124,11 @@ class TestScannerAndCache(unittest.TestCase):
     def test_prepass_skeleton(self) -> None:
         s1 = build_proof_skeleton("FormalConjectures.Test", "Test.thm", disproof=False)
         self.assertIn("import FormalConjectures.Test", s1)
-        self.assertIn("theorem OMA.proof : type_of% @Test.thm := by", s1)
+        self.assertIn("theorem OMA.solution : type_of% @Test.thm := by", s1)
         s2 = build_proof_skeleton("FormalConjectures.Test", "Test.thm", disproof=True)
         self.assertIn("theorem OMA.disproof : ¬ (type_of% @Test.thm) := by", s2)
-        s3 = build_proof_skeleton("OMAReductions.R_ABC_abc_R1", "OMA.R_ABC_abc_R1.H1", statement="OMA.R_ABC_abc_R1.H1")
-        self.assertIn("theorem OMA.proof : OMA.R_ABC_abc_R1.H1 := by", s3)
+        s3 = build_proof_skeleton("OMAReductions.R_ABC_abc_R1", "OMA.R_ABC_abc_R1.H1", lean_target="OMA.R_ABC_abc_R1.H1")
+        self.assertIn("theorem OMA.solution : OMA.R_ABC_abc_R1.H1 := by", s3)
 
     def test_reduction_step_scanning(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -172,7 +172,7 @@ class TestScannerAndCache(unittest.TestCase):
             self.assertEqual(ids, ["ABC.abc.R1.H2"])
             self.assertEqual(cands[0]["kind"], "step")
             self.assertEqual(cands[0]["module"], "OMAReductions.R_ABC_abc_R1")
-            self.assertEqual(cands[0]["statement"], "OMA.R_ABC_abc_R1.H2")
+            self.assertEqual(cands[0]["lean_target"], "OMA.R_ABC_abc_R1.H2")
             # 2-hypothesis reduction of high-point ABC.abc -> ~1/3 share (>40 pts)
             self.assertGreater(cands[0]["points"], 40)
 
