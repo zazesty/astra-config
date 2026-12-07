@@ -159,6 +159,44 @@ def run_prepass(max_targets: int = 20, max_seconds: int = 420) -> list[dict[str,
     return solved
 
 
+def remote_acquire_lease(pid: str) -> tuple[bool, str]:
+    """Acquire a desk lease via `tools/oma.sh next --problem <id> --exact`.
+
+    Returns (ok_to_proceed, reason):
+      - (True, "leased"): acquired lease (and downloaded .oma/briefs/<id>.txt).
+      - (True, "fail_open"): desk unreachable / transient error; proceed anyway.
+      - (False, "<desk reason>"): desk explicitly refused (crowded/solved/claimed).
+    """
+    cmd = (
+        f"cd {REMOTE_REPO} && OMA_AGENT=antigravity "
+        f"bash tools/oma.sh next --problem {shlex.quote(pid)} --exact"
+    )
+    try:
+        proc = ssh_run(cmd, timeout=45)
+    except subprocess.TimeoutExpired:
+        return True, "fail_open_timeout"
+    if proc.returncode == 0:
+        return True, "leased"
+    combined = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()
+    lower = combined.lower()
+    if "desk said:" in lower:
+        # Desk explicitly rejected (already solved, crowded, claimed, etc.)
+        if any(tok in lower for tok in ("solved", "crowd", "claim", "cap", "taken", "closed", "duplicate")):
+            return False, combined.splitlines()[-1][:160]
+    return True, "fail_open"
+
+
+def remote_release_lease(pid: str, reason: str = "time cap reached") -> None:
+    cmd = (
+        f"cd {REMOTE_REPO} && bash tools/oma.sh release "
+        f"{shlex.quote(pid)} {shlex.quote(reason)}"
+    )
+    try:
+        ssh_run(cmd, timeout=25)
+    except Exception:
+        pass
+
+
 def build_target_prompt(cand: dict[str, Any], tier: str, minutes: int) -> str:
     pid = cand["id"]
     pts = cand["points"]
@@ -167,12 +205,13 @@ def build_target_prompt(cand: dict[str, Any], tier: str, minutes: int) -> str:
     util = cand["utility"]
     module = cand["module"]
     decl = cand["decl"]
+    stmt = cand.get("statement") or f"type_of% @{decl}"
     return (
         f"Work on lean-dev (via ssh lean-dev) in ~/open-math-agents.\n"
-        f"Target: `{pid}` ({pts} pts, kind={kind}, D={diff}, U={util}, module=`{module}`, decl=`{decl}`).\n"
+        f"Target: `{pid}` ({pts} pts, kind={kind}, D={diff}, U={util}, module=`{module}`, target=`{stmt}`).\n"
         f"Rules:\n"
-        f"1. Inspect the statement and upstream file quickly (e.g. `tools/oma.sh brief {pid}` or reading the statement file).\n"
-        f"2. Write `proofs/{pid}.lean` (`theorem OMA.proof : type_of% @{decl} := ...` or, if open and false, `theorem OMA.disproof : ¬ (type_of% @{decl}) := ...`).\n"
+        f"1. Inspect the statement and brief quickly (check `.oma/briefs/{pid}.txt` if present, or `tools/oma.sh brief {pid}` / statement file).\n"
+        f"2. Write `proofs/{pid}.lean` (`theorem OMA.proof : {stmt} := ...` or, if open and false, `theorem OMA.disproof : ¬ ({stmt}) := ...`).\n"
         f"3. Cap at 3 distinct proof strategies (~{minutes} min hard cap). Truncate verbose Lean/lake output to the last 40 lines.\n"
         f"4. Verify with `tools/oma.sh check {pid}` until ACCEPTED. Once ACCEPTED, copy `proofs/{pid}.lean` to `.oma/my_drafts/{pid}.lean`.\n"
         f"5. Do NOT create branches, commit, push, or open PRs — the harness handles batching and PR submission.\n"
@@ -233,19 +272,29 @@ def run_sweep(
     max_difficulty: int,
     max_targets: int,
     batch_flush_size: int = 4,
+    use_lease: bool = False,
 ) -> dict[str, Any]:
     cands = remote_scan(tier=tier, limit=max_targets, min_points=min_points, max_difficulty=max_difficulty)
-    log(f"Sweep [{tier}]: {len(cands)} candidates (min_pts={min_points}, max_D={max_difficulty}).")
+    log(f"Sweep [{tier}]: {len(cands)} candidates (min_pts={min_points}, max_D={max_difficulty}, lease={use_lease}).")
     solved_ids: list[str] = []
     pending_batch: list[str] = []
     points_map: dict[str, int] = {}
     attempted = 0
+    skipped_lease = 0
 
     for cand in cands:
         remaining_sec = deadline_epoch - time.time()
         if remaining_sec < 120:
             log(f"Sweep [{tier}]: time budget reached ({int(remaining_sec)}s left).")
             break
+        leased = False
+        if use_lease:
+            ok_lease, lease_reason = remote_acquire_lease(cand["id"])
+            if not ok_lease:
+                skipped_lease += 1
+                log(f"[{tier}] SKIP {cand['id']} (desk lease refused: {lease_reason})")
+                continue
+            leased = lease_reason == "leased"
         cap_min = min(per_target_min, max(3, int(remaining_sec // 60)))
         attempted += 1
         points_map[cand["id"]] = cand["points"]
@@ -256,6 +305,8 @@ def run_sweep(
             if len(pending_batch) >= batch_flush_size:
                 remote_submit_batch(pending_batch, model_label, points_map)
                 pending_batch.clear()
+        elif leased:
+            remote_release_lease(cand["id"], reason=f"{tier} {cap_min}m cap reached")
         if quota_hit:
             log(f"Sweep [{tier}]: stopping sweep early due to quota exhaustion.")
             break
@@ -267,6 +318,7 @@ def run_sweep(
     return {
         "tier": tier,
         "attempted": attempted,
+        "skipped_lease": skipped_lease,
         "solved": solved_ids,
         "points": sum(points_map.get(pid, 0) for pid in solved_ids),
     }
@@ -309,6 +361,7 @@ def main() -> int:
         min_points=15,
         max_difficulty=65,
         max_targets=20,
+        use_lease=True,
     )
 
     # Phase 3: Sweep 2 — AI Pro Neon Medium (escalated high-point targets)
@@ -322,6 +375,7 @@ def main() -> int:
         min_points=args.neon_min_points,
         max_difficulty=75,
         max_targets=15,
+        use_lease=True,
     )
 
     # Clean up remote working tree

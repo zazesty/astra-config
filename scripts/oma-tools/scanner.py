@@ -30,6 +30,15 @@ from scoring import points_v2, tractability_rank, utility_of
 
 UPSTREAM_REPO = "lefttosolve2/open-math-agents"
 PROOF_PATH_RE = re.compile(r"^proofs/(.+)\.lean$")
+REDUCTION_FILE_RE = re.compile(r"^(.+)\.R(\d{1,2})$")
+HYPOTHESIS_RE = re.compile(
+    r"^def\s+H([1-4])\s*:\s*Prop\s*:=\s*(.*?)(?=^\s*(?:def|theorem|lemma|end|namespace|open|section|variable|@\[)\b|\Z)",
+    re.S | re.M,
+)
+
+
+def _san_reduction(rid: str) -> str:
+    return "R_" + re.sub(r"[^A-Za-z0-9]", "_", rid)
 
 
 def _load_json(path: Path, default: Any) -> Any:
@@ -185,6 +194,47 @@ def scan_candidates(
                 meta["difficulty"] = 45
             raw_items[pid] = meta
 
+    # 3) open reduction steps (reductions/<parent>.R<n>.lean -> <parent>.R<n>.H<k>)
+    reductions_dir = repo_root / "reductions"
+    if reductions_dir.exists():
+        for rfile in sorted(reductions_dir.glob("*.lean")):
+            rid = rfile.stem
+            m = REDUCTION_FILE_RE.match(rid)
+            if not m:
+                continue
+            parent_id = m.group(1)
+            # Skip steps of already-solved parents
+            if parent_id in existing_proofs or parent_id in solved_overrides:
+                continue
+            try:
+                code = rfile.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            parent_meta = raw_items.get(parent_id) or extra_meta.get(parent_id) or {}
+            parent_diff = float(parent_meta.get("difficulty") if parent_meta.get("difficulty") is not None else 55)
+            # A reduction step is typically easier than its parent conjecture
+            step_diff = max(20, int(round(parent_diff * 0.8)))
+            mod_name = "OMAReductions." + _san_reduction(rid)
+            ns_name = "OMA." + _san_reduction(rid)
+            for hm in HYPOTHESIS_RE.finditer(code):
+                k = int(hm.group(1))
+                body = hm.group(2).strip()
+                step_id = f"{rid}.H{k}"
+                if step_id in raw_items:
+                    continue
+                step_meta = dict(parent_meta)
+                step_meta["id"] = step_id
+                step_meta["parent_id"] = parent_id
+                step_meta["kind"] = "step"
+                step_meta["difficulty"] = step_diff
+                step_meta["decl"] = f"{ns_name}.H{k}"
+                step_meta["statement"] = f"{ns_name}.H{k}"
+                step_meta["module"] = mod_name
+                step_meta["lean"] = f"def H{k} : Prop := {body}"
+                step_meta["file"] = f"reductions/{rid}.lean"
+                step_meta["title"] = f"Step H{k} of {rid}"
+                raw_items[step_id] = step_meta
+
     candidates: list[dict[str, Any]] = []
     for pid, p in raw_items.items():
         if pid in existing_proofs or pid in existing_drafts:
@@ -214,11 +264,18 @@ def scan_candidates(
         if not decl or not module:
             continue
 
-        u = utility_of(p, curated)
-        pts = points_v2(p, curated)
+        # Steps inherit utility/points from their parent problem (like oma_steps)
+        score_target = p
+        if kind == "step" and p.get("parent_id"):
+            parent_obj = raw_items.get(str(p["parent_id"]))
+            if parent_obj:
+                score_target = parent_obj
+        u = utility_of(score_target, curated)
+        pts = points_v2(score_target, curated)
         if pts < min_points:
             continue
 
+        statement = str(p.get("statement") or f"type_of% @{decl}")
         rscore = tractability_rank(pts, diff, lean_len, kind, tier=tier)
         candidates.append({
             "id": pid,
@@ -230,6 +287,7 @@ def scan_candidates(
             "rank_score": round(rscore, 3),
             "module": module,
             "decl": decl,
+            "statement": statement,
             "file": str(p.get("file", "")),
             "title": str(p.get("title", pid))[:120],
             "source": str(p.get("source", "")),

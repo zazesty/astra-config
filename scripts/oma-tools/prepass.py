@@ -26,12 +26,18 @@ from pathlib import Path
 from typing import Any
 
 
-def build_proof_skeleton(module: str, decl: str, disproof: bool = False) -> str:
+def build_proof_skeleton(
+    module: str,
+    decl: str,
+    disproof: bool = False,
+    statement: str = "",
+) -> str:
+    stmt = statement or f"type_of% @{decl}"
     if disproof:
         return (
             f"import {module}\n"
             "import Mathlib\n\n"
-            f"theorem OMA.disproof : ¬ (type_of% @{decl}) := by\n"
+            f"theorem OMA.disproof : ¬ ({stmt}) := by\n"
             "  push_neg\n"
             "  first\n"
             "  | decide\n"
@@ -43,7 +49,7 @@ def build_proof_skeleton(module: str, decl: str, disproof: bool = False) -> str:
     return (
         f"import {module}\n"
         "import Mathlib\n\n"
-        f"theorem OMA.proof : type_of% @{decl} := by\n"
+        f"theorem OMA.proof : {stmt} := by\n"
         "  first\n"
         "  | simp\n"
         "  | omega\n"
@@ -102,9 +108,13 @@ def try_candidate(
     draft_file = repo_root / ".oma" / "my_drafts" / f"{pid}.lean"
 
     modes = [False, True] if (try_disproof and kind == "open") else [False]
+    stmt = str(cand.get("statement") or f"type_of% @{decl}")
     for is_disproof in modes:
         proof_file.parent.mkdir(parents=True, exist_ok=True)
-        proof_file.write_text(build_proof_skeleton(module, decl, disproof=is_disproof), encoding="utf-8")
+        proof_file.write_text(
+            build_proof_skeleton(module, decl, disproof=is_disproof, statement=stmt),
+            encoding="utf-8",
+        )
         try:
             proc = subprocess.run(
                 ["bash", "tools/oma.sh", "check", pid],

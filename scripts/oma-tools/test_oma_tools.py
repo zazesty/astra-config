@@ -127,6 +127,53 @@ class TestScannerAndCache(unittest.TestCase):
         self.assertIn("theorem OMA.proof : type_of% @Test.thm := by", s1)
         s2 = build_proof_skeleton("FormalConjectures.Test", "Test.thm", disproof=True)
         self.assertIn("theorem OMA.disproof : ¬ (type_of% @Test.thm) := by", s2)
+        s3 = build_proof_skeleton("OMAReductions.R_ABC_abc_R1", "OMA.R_ABC_abc_R1.H1", statement="OMA.R_ABC_abc_R1.H1")
+        self.assertIn("theorem OMA.proof : OMA.R_ABC_abc_R1.H1 := by", s3)
+
+    def test_reduction_step_scanning(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "data").mkdir()
+            (root / "proofs").mkdir()
+            (root / "reductions").mkdir()
+            (root / ".oma" / "my_drafts").mkdir(parents=True)
+
+            # One step already proved, one open
+            (root / "proofs" / "ABC.abc.R1.H1.lean").write_text("-- proved\n", encoding="utf-8")
+            (root / "reductions" / "ABC.abc.R1.lean").write_text(
+                "namespace OMA.R_ABC_abc_R1\n"
+                "def H1 : Prop := True\n"
+                "def H2 : Prop := ∀ n : Nat, n = n\n"
+                "theorem main : H1 → H2 → True := by intros; trivial\n"
+                "end OMA.R_ABC_abc_R1\n",
+                encoding="utf-8",
+            )
+            catalog = {
+                "problems": [
+                    {
+                        "id": "ABC.abc",
+                        "kind": "open",
+                        "difficulty": 90,
+                        "decl": "ABC.abc",
+                        "module": "FormalConjectures.ABC",
+                        "lean": "theorem abc : True",
+                    }
+                ]
+            }
+            (root / "data" / "catalog.json").write_text(json.dumps(catalog), encoding="utf-8")
+            (root / "data" / "utility.json").write_text(json.dumps({"ABC.abc": 93}), encoding="utf-8")
+            (root / "data" / "placeholders.json").write_text(json.dumps({}), encoding="utf-8")
+            (root / "data" / "status_overrides.json").write_text(json.dumps({}), encoding="utf-8")
+            (root / "data" / "statements.json").write_text(json.dumps({}), encoding="utf-8")
+
+            cands = scan_candidates(root, tier="hydrogen", limit=10, max_difficulty=75, skip_gh=True)
+            ids = [c["id"] for c in cands]
+            # Parent ABC.abc is D=90 (>75), H1 is already proved, so only H2 (D=72) appears!
+            self.assertEqual(ids, ["ABC.abc.R1.H2"])
+            self.assertEqual(cands[0]["kind"], "step")
+            self.assertEqual(cands[0]["module"], "OMAReductions.R_ABC_abc_R1")
+            self.assertEqual(cands[0]["statement"], "OMA.R_ABC_abc_R1.H2")
+            self.assertGreater(cands[0]["points"], 100)
 
 
 if __name__ == "__main__":
