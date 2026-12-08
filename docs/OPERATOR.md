@@ -59,6 +59,7 @@ Source: `user-permission-language`.
 6. **Don’t add a second swap** (2 GB already active).
 7. **Secrets stay in chmod-600 files outside git.** Presence-only discovery: `~/.local/state/astra/env-presence.sh`.
 8. **Bank / Budget Bot personal finance data NEVER goes to GitHub** (txns, xlsx/csv exports, tokens, digests with live merchants, filled budget-bot env). Lives only under `~/.local/state/budget-bot/` (mode 700/600) or `/etc/budget-bot.env`. No auto-commit path includes it; astra-config only commits that repo’s tree. If budget-bot code is ever published, ship **code + synthetic fixtures only**.
+9. **Long-running or callback jobs must be detached (`systemd-run`), never CLI child tasks (2026-12-07).** Any task expected to run >5 minutes, manage a cloud VM lifecycle, or send a completion notification (Hermes/email/Pushover) must run as a detached `systemd-run` unit (or systemd service) with its own `EXIT` cleanup trap and completion callback baked into the unit script. Never rely on an interactive CLI (`agy`/Grok/Claude) background tool task to survive SSH disconnect, terminal close, or server restart.
 
 Sources: `astra-mcp-path-is-a-secret`, `astra-url-rotation-consumers`, `grok-mcp-push-reminder-pref`, `prefer-self-healing-defaults`, `keep-workspace-clean`, AGENTS.md.
 

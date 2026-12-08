@@ -111,12 +111,15 @@ set +e
 timeout 195m /usr/bin/python3 /root/astra-config/scripts/oma-tools/orchestrate.py \
     --total-active-minutes 120 \
     --hydrogen-minutes 55 \
-    --prepass-targets 20 \
+    --prepass-targets 15 \
+    --prepass-seconds 120 \
     --hydrogen-model gemini-4-hydrogen-medium \
     --neon-model gemini-4-neon-medium \
-    --hydrogen-cap-min 7 \
-    --neon-cap-min 13 \
-    --neon-min-points 35
+    --hydrogen-cap-min 10 \
+    --neon-cap-min 12 \
+    --hydrogen-batch-size 6 \
+    --neon-batch-size 5 \
+    --neon-min-points 20
 AGY_RC=$?
 set -e
 echo "[$(date -Is)] oma-tools orchestrator exited with code $AGY_RC."

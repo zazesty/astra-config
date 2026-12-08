@@ -9,10 +9,13 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from prepass import build_proof_skeleton, update_cache
+import orchestrate
+import post_run_report
+from prepass import _run_check_with_pgkill, build_proof_skeleton, update_cache
 from scanner import is_cached_skip, scan_candidates
 from scoring import points_v2, tractability_rank, utility_of
 
@@ -85,24 +88,35 @@ class TestScannerAndCache(unittest.TestCase):
                         "lean": "theorem narrow : True",
                     },
                     {
-                        "id": "High.useful",
+                        "id": "mo-999999",
                         "kind": "open",
                         "difficulty": 40,
-                        "decl": "High.useful",
-                        "module": "FC.High",
+                        "decl": "OMA.S_mo_999999.main",
+                        "module": "OMAStatements.S_mo_999999",
+                        "file": "statements/mo-999999.lean",
                         "lean": "theorem useful : True",
+                    },
+                    {
+                        "id": "LatinSquare.ryser",
+                        "kind": "open",
+                        "difficulty": 50,
+                        "decl": "LatinSquare.ryser",
+                        "module": "FormalConjectures.LatinSquare",
+                        "file": "FormalConjectures/LatinSquare.lean",
+                        "lean": "theorem ryser : True",
                     },
                 ]
             }
             (root / "data" / "catalog.json").write_text(json.dumps(catalog), encoding="utf-8")
-            (root / "data" / "utility.json").write_text(json.dumps({"High.useful": 85}), encoding="utf-8")
+            (root / "data" / "utility.json").write_text(json.dumps({"mo-999999": 85}), encoding="utf-8")
             (root / "data" / "placeholders.json").write_text(json.dumps({"Placeholder.prob": ["answer"]}), encoding="utf-8")
             (root / "data" / "status_overrides.json").write_text(json.dumps({}), encoding="utf-8")
             (root / "data" / "statements.json").write_text(json.dumps({}), encoding="utf-8")
 
             cands = scan_candidates(root, tier="hydrogen", limit=10, skip_gh=True)
             ids = [c["id"] for c in cands]
-            self.assertEqual(ids, ["High.useful", "Low.narrow"])
+            # Formal-conjectures open conjecture (LatinSquare.ryser) is excluded by default
+            self.assertEqual(ids, ["mo-999999", "Low.narrow"])
             self.assertGreater(cands[0]["points"], cands[1]["points"])
 
     def test_attempt_cache_tier_escalation(self) -> None:
@@ -120,6 +134,19 @@ class TestScannerAndCache(unittest.TestCase):
             cache = json.loads(cache_path.read_text(encoding="utf-8"))
             self.assertTrue(is_cached_skip("Prob.A", "neon", cache, now))
             self.assertTrue(is_cached_skip("Prob.A", "hydrogen", cache, now))
+
+            # Dead-end marked by Hydrogen is skipped by Neon too (no wasted AI Pro quota)
+            update_cache(cache_path, "Prob.Dead", "dead_end", tier="hydrogen")
+            cache = json.loads(cache_path.read_text(encoding="utf-8"))
+            self.assertTrue(is_cached_skip("Prob.Dead", "hydrogen", cache, now))
+            self.assertTrue(is_cached_skip("Prob.Dead", "neon", cache, now))
+
+            # Escalated by Hydrogen is skipped by Hydrogen but eligible for Neon
+            update_cache(cache_path, "Prob.Esc", "escalate", tier="hydrogen")
+            cache = json.loads(cache_path.read_text(encoding="utf-8"))
+            self.assertTrue(is_cached_skip("Prob.Esc", "hydrogen", cache, now))
+            self.assertFalse(is_cached_skip("Prob.Esc", "neon", cache, now))
+            self.assertIn("escalate_to_neon", cache["Prob.Esc"])
 
     def test_prepass_skeleton(self) -> None:
         s1 = build_proof_skeleton("FormalConjectures.Test", "Test.thm", disproof=False)
@@ -175,6 +202,66 @@ class TestScannerAndCache(unittest.TestCase):
             self.assertEqual(cands[0]["lean_target"], "OMA.R_ABC_abc_R1.H2")
             # 2-hypothesis reduction of high-point ABC.abc -> ~1/3 share (>40 pts)
             self.assertGreater(cands[0]["points"], 40)
+
+
+class TestResilienceFixes(unittest.TestCase):
+    def test_pgkill_kills_grandchild_holding_stdout(self) -> None:
+        # Spawn bash that spawns a long-lived sleep grandchild inheriting stdout
+        t0 = time.time()
+        res = _run_check_with_pgkill(
+            ["bash", "-c", "sleep 30 & wait"],
+            cwd="/tmp",
+            timeout_sec=0.4,
+        )
+        elapsed = time.time() - t0
+        self.assertIsNone(res)
+        self.assertLess(elapsed, 4.0)
+
+    def test_run_prepass_survives_timeout(self) -> None:
+        fake_cands = [
+            {
+                "id": "mo-1",
+                "points": 41,
+                "kind": "open",
+                "module": "OMAStatements.S_mo_1",
+                "decl": "OMA.S_mo_1.main",
+            }
+        ]
+        with mock.patch.object(orchestrate, "remote_scan", return_value=fake_cands):
+            with mock.patch.object(
+                orchestrate,
+                "ssh_run",
+                side_effect=orchestrate.subprocess.TimeoutExpired(cmd="ssh", timeout=480),
+            ):
+                solved = orchestrate.run_prepass(max_targets=1, max_seconds=420)
+        self.assertEqual(solved, [])
+
+    def test_post_run_todo_title_before_author(self) -> None:
+        captured: list[list[str]] = []
+
+        def fake_run(cmd, **kwargs):
+            captured.append(list(cmd))
+            return orchestrate.subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+        with mock.patch.object(post_run_report, "has_open_oma_todo", return_value=False):
+            with mock.patch.object(post_run_report.subprocess, "run", side_effect=fake_run):
+                res = post_run_report.add_standing_todo("Test title", "Next step", 1)
+        self.assertEqual(res, "added_todo:ok")
+        self.assertEqual(captured[0][1], "add")
+        self.assertEqual(captured[0][2], "Test title")
+        self.assertEqual(captured[0][3], "--author")
+
+    def test_parse_batch_verdicts(self) -> None:
+        sample = (
+            "some log\n"
+            "VERDICT mo-123: SOLVED\n"
+            "VERDICT mo-456: DEAD_END independent of ZFC\n"
+            "VERDICT mo-789: ESCALATE partial proof needs ring_nf\n"
+        )
+        parsed = orchestrate.parse_batch_verdicts(sample)
+        self.assertEqual(parsed["mo-123"][0], "SOLVED")
+        self.assertEqual(parsed["mo-456"], ("DEAD_END", "independent of ZFC"))
+        self.assertEqual(parsed["mo-789"], ("ESCALATE", "partial proof needs ring_nf"))
 
 
 if __name__ == "__main__":

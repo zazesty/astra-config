@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -82,16 +84,77 @@ def update_cache(cache_path: Path, pid: str, status: str, tier: str = "prepass")
         entry["status"] = "solved"
         entry["solved_by"] = tier
         entry["solved_at"] = now
+        entry.pop("escalate_to_neon", None)
+    elif status == "dead_end":
+        tiers = entry.get("failed_tiers")
+        if not isinstance(tiers, dict):
+            tiers = {}
+        tiers[tier] = now
+        tiers["dead_end"] = now
+        entry["failed_tiers"] = tiers
+        entry.pop("escalate_to_neon", None)
+    elif status == "escalate":
+        tiers = entry.get("failed_tiers")
+        if not isinstance(tiers, dict):
+            tiers = {}
+        tiers[tier] = now
+        entry["failed_tiers"] = tiers
+        entry["escalate_to_neon"] = now
     else:
         tiers = entry.get("failed_tiers")
         if not isinstance(tiers, dict):
             tiers = {}
         tiers[tier] = now
         entry["failed_tiers"] = tiers
+        if tier == "neon":
+            entry.pop("escalate_to_neon", None)
     data[pid] = entry
     tmp = cache_path.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     tmp.replace(cache_path)
+
+
+def _run_check_with_pgkill(
+    cmd: list[str],
+    cwd: str,
+    timeout_sec: float,
+) -> tuple[int, str, str] | None:
+    """Run cmd in its own process group; on timeout, kill the whole group so
+    child Lean/lake processes cannot hold stdout/stderr pipes open."""
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_sec)
+        return proc.returncode, stdout or "", stderr or ""
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                pass
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+        return None
 
 
 def try_candidate(
@@ -99,6 +162,7 @@ def try_candidate(
     cand: dict[str, Any],
     timeout_sec: int = 45,
     try_disproof: bool = True,
+    deadline: float | None = None,
 ) -> tuple[bool, str]:
     pid = cand["id"]
     module = cand["module"]
@@ -110,27 +174,30 @@ def try_candidate(
     modes = [False, True] if (try_disproof and kind == "open") else [False]
     stmt = str(cand.get("lean_target") or f"type_of% @{decl}")
     for is_disproof in modes:
+        eff_timeout: float = float(timeout_sec)
+        if deadline is not None:
+            remaining = deadline - time.time()
+            if remaining < 5.0:
+                break
+            eff_timeout = min(eff_timeout, remaining)
         proof_file.parent.mkdir(parents=True, exist_ok=True)
         proof_file.write_text(
             build_proof_skeleton(module, decl, disproof=is_disproof, lean_target=stmt),
             encoding="utf-8",
         )
         try:
-            proc = subprocess.run(
+            res = _run_check_with_pgkill(
                 ["bash", "tools/oma.sh", "check", pid],
                 cwd=str(repo_root),
-                capture_output=True,
-                text=True,
-                timeout=timeout_sec,
-                check=False,
+                timeout_sec=eff_timeout,
             )
-            combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
-            if proc.returncode == 0 and ("ACCEPTED" in combined.upper() or '"verdict": "accepted"' in combined.lower()):
-                draft_file.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(proof_file, draft_file)
-                return True, ("disproof" if is_disproof else "proof")
-        except subprocess.TimeoutExpired:
-            pass
+            if res is not None:
+                rc, stdout, stderr = res
+                combined = stdout + "\n" + stderr
+                if rc == 0 and ("ACCEPTED" in combined.upper() or '"verdict": "accepted"' in combined.lower()):
+                    draft_file.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(proof_file, draft_file)
+                    return True, ("disproof" if is_disproof else "proof")
         finally:
             if proof_file.exists():
                 proof_file.unlink()
@@ -152,15 +219,19 @@ def main() -> int:
     cands = json.loads(Path(args.candidates).read_text(encoding="utf-8"))[: args.max_targets]
 
     start = time.time()
+    deadline = start + args.max_seconds
     solved: list[dict[str, Any]] = []
+    checked = 0
     for cand in cands:
-        if (time.time() - start) >= args.max_seconds:
+        if (deadline - time.time()) < 5.0:
             break
+        checked += 1
         ok, mode = try_candidate(
             repo_root,
             cand,
             timeout_sec=args.timeout,
             try_disproof=not args.no_disproof,
+            deadline=deadline,
         )
         if ok:
             update_cache(cache_path, cand["id"], "solved", tier="prepass")
@@ -169,7 +240,7 @@ def main() -> int:
         else:
             update_cache(cache_path, cand["id"], "failed", tier="prepass")
 
-    print(json.dumps({"solved": solved, "checked": len(cands)}, indent=2))
+    print(json.dumps({"solved": solved, "checked": checked}, indent=2))
     return 0
 
 

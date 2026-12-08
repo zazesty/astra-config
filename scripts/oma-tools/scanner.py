@@ -146,6 +146,11 @@ def is_cached_skip(
     if not isinstance(tiers, dict):
         return False
     cooldown_sec = cooldown_days * 86400
+    # Dead-end problems (ZFC-independent, genuinely open conjectures, missing Mathlib infra)
+    # are skipped by ALL tiers during cooldown so Neon never re-runs Hydrogen's dead ends.
+    dead_ts = tiers.get("dead_end")
+    if isinstance(dead_ts, (int, float)) and (now_ts - dead_ts) < cooldown_sec:
+        return True
     # If this exact tier failed recently, skip
     ts = tiers.get(tier)
     if isinstance(ts, (int, float)) and (now_ts - ts) < cooldown_sec:
@@ -169,6 +174,7 @@ def scan_candidates(
     skip_gh: bool = False,
     cache_path: Path | None = None,
     cooldown_days: int = 21,
+    include_fc_open: bool = False,
 ) -> list[dict[str, Any]]:
     data_dir = repo_root / "data"
     proofs_dir = repo_root / "proofs"
@@ -358,6 +364,11 @@ def scan_candidates(
 
         file_path = str(p.get("file", ""))
         is_statement = file_path.startswith("statements/") and pid.startswith(("arxiv-", "mse-", "mo-", "oeis-"))
+        # Exclude formal-conjectures open research conjectures (Ryser, Reed, Pudlak,
+        # BurningNumber, Erdős, etc.) from unattended sweeps unless explicitly requested.
+        # Keep community statements/*, known theorems, and reduction steps.
+        if kind == "open" and not is_statement and not include_fc_open:
+            continue
         lean_target = str(p.get("lean_target") or f"type_of% @{decl}")
         rscore = tractability_rank(pts, diff, lean_len, kind, tier=tier, is_statement=is_statement)
         age_hours = recent_ages.get(pid)
@@ -369,6 +380,14 @@ def scan_candidates(
                 rscore *= 1.8
             elif age_hours <= 168.0:
                 rscore *= 1.3
+        # Boost targets explicitly escalated by Hydrogen to Neon
+        escalated = False
+        cache_entry = cache.get(pid)
+        if tier == "neon" and isinstance(cache_entry, dict):
+            esc_ts = cache_entry.get("escalate_to_neon")
+            if isinstance(esc_ts, (int, float)) and (now_ts - esc_ts) < (cooldown_days * 86400):
+                escalated = True
+                rscore *= 2.2
         candidates.append({
             "id": pid,
             "points": pts,
@@ -377,6 +396,7 @@ def scan_candidates(
             "kind": kind,
             "lean_len": lean_len,
             "age_hours": round(age_hours, 1) if age_hours is not None else None,
+            "escalated": escalated,
             "rank_score": round(rscore, 3),
             "module": module,
             "decl": decl,
@@ -403,6 +423,7 @@ def main() -> int:
     ap.add_argument("--skip-gh", action="store_true", help="Do not query GitHub open PRs")
     ap.add_argument("--cache", default="", help="Override attempt_cache.json path")
     ap.add_argument("--cooldown-days", type=int, default=21)
+    ap.add_argument("--include-fc-open", action="store_true", help="Include formal-conjectures open conjectures")
     args = ap.parse_args()
 
     kinds = {k.strip() for k in args.kinds.split(",") if k.strip()} or None
@@ -419,6 +440,7 @@ def main() -> int:
         skip_gh=args.skip_gh,
         cache_path=cache_path,
         cooldown_days=args.cooldown_days,
+        include_fc_open=args.include_fc_open,
     )
     json.dump(results, sys.stdout, indent=2)
     sys.stdout.write("\n")

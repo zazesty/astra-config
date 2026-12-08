@@ -73,12 +73,12 @@ def tractability_rank(
       AI Pro quota.
     """
     len_penalty = 1.0 + max(0, lean_len - 400) / 1800.0
-    stmt_bonus = 1.60 if (is_statement and tier == "hydrogen") else (1.30 if is_statement else 1.0)
+    stmt_bonus = 1.60 if (is_statement and tier == "hydrogen") else (1.50 if is_statement else 1.0)
     if tier == "hydrogen":
         diff_factor = 1.0 if difficulty <= 55 else max(0.15, 1.0 - (difficulty - 55) / 35.0)
-        kind_bonus = 1.05 if kind in ("known", "step") else 1.0
+        kind_bonus = 1.15 if kind in ("known", "step") else 1.0
         return (pts * diff_factor * kind_bonus * stmt_bonus) / len_penalty
     # tier == "neon"
     diff_factor = 1.0 if difficulty <= 70 else max(0.20, 1.0 - (difficulty - 70) / 35.0)
-    kind_bonus = 1.15 if kind == "open" else 1.0
+    kind_bonus = 1.15 if kind in ("known", "step") else 1.0
     return (pts * diff_factor * kind_bonus * stmt_bonus) / (1.0 + max(0, lean_len - 600) / 2500.0)

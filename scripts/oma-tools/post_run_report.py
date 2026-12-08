@@ -75,11 +75,11 @@ def add_standing_todo(title: str, next_action: str, priority: int, dry_run: bool
         return "deduped_existing_open_todo"
     cmd = [
         str(STANDING_TODOS), "add",
+        title,
         "--author", "oma-nightly",
         "--owner", "agent",
         "--priority", str(priority),
         "--next", next_action,
-        title,
     ]
     if dry_run:
         return f"dry_run_todo: P{priority} {title}"
