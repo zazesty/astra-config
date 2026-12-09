@@ -1,5 +1,5 @@
 [Unit]
-Description=Daily 16:00 PT OMA nightly post-run evaluator (Photon summary / todo parking)
+Description=Daily 08:00 PT OMA nightly post-run evaluator (Photon morning report / todo parking)
 After=network-online.target
 
 [Service]

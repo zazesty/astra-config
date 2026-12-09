@@ -263,6 +263,20 @@ class TestResilienceFixes(unittest.TestCase):
         self.assertEqual(parsed["mo-456"], ("DEAD_END", "independent of ZFC"))
         self.assertEqual(parsed["mo-789"], ("ESCALATE", "partial proof needs ring_nf"))
 
+    def test_post_run_parses_pure_neon_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "2026-12-09.log"
+            p.write_text(
+                "Starting oma-nightly run\n"
+                "SUMMARY: total_solved=7 total_pts=287 | prs=2 | kaizen=added formalizer filter\n",
+                encoding="utf-8",
+            )
+            res = post_run_report.parse_log(p)
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["solved"], 7)
+        self.assertEqual(res["pts"], 287)
+        self.assertIn("kaizen=added formalizer filter", res["detail"])
+
 
 if __name__ == "__main__":
     unittest.main()

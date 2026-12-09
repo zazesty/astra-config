@@ -3,13 +3,11 @@
 #
 # Schedule: 00:30 PT daily (02:30 CT in northcentralus / 08:30 UTC — off-peak for
 # both Azure northcentralus and global GitHub traffic).
-# Timing budget (2026-12-06, 2h active tiered oma-tools pipeline):
-#   - 2h00m active problem-solving (00:30 -> 02:30 PT):
-#       Phase 1: deterministic pointsV2 scan + zero-token Lean tactic pre-pass
-#       Phase 2: Sweep 1 — Vertex Hydrogen (agy-gcp, ~55m, fresh context/target)
-#       Phase 3: Sweep 2 — AI Pro Neon Medium (agy, ~65m, escalated >=35 pt targets)
-#   - 1h00m wrap-up buffer -> 03:30 PT
-#   - 3h15m outer timeout (195m -> 03:45 PT) + EXIT trap deallocates lean-dev
+# Timing budget (2026-12-08, Pure Neon Medium + Self-Healing Sync + Self-Kaizen):
+#   - Pre-flight: self-healing shallow sync of upstream/main (auto-reclone if bloated/stuck)
+#   - 1h12m (1.2h) active problem-solving (00:30 -> 01:42 PT) with full toolkit & adaptive scouting
+#   - ~23m wrap-up + mandatory 1-item Kaizen commit to ~/oma-kaizen/ (--print-timeout 1h35m)
+#   - 1h50m outer timeout (110m -> 02:20 PT) + EXIT trap deallocates lean-dev
 #   - 04:30 PT Azure auto-shutdown (shutdown-computevm-lean-dev) as dead-man's switch
 #
 # Output: local log only (~/.local/state/oma-nightly/YYYY-MM-DD.log). No email / Pushover.
@@ -34,7 +32,7 @@ if ! flock -n 9; then
 fi
 
 echo "================================================================"
-echo "[$(date -Is)] Starting oma-nightly run"
+echo "[$(date -Is)] Starting oma-nightly run (Pure Neon Medium + Self-Kaizen)"
 
 VM_STARTED=0
 DRAIN_SCRIPT="/root/astra-config/scripts/oma-pr-drain.py"
@@ -106,20 +104,92 @@ if [ -n "$VM_GH_TOKEN" ] && [[ ! "$VM_GH_TOKEN" =~ [[:space:]] ]]; then
 fi
 unset VM_GH_TOKEN CUR_GH_TOKEN
 
-echo "[$(date -Is)] Launching oma-tools/orchestrate.py (2h active: prepass -> Vertex Hydrogen 55m -> AI Pro Neon 65m, 195m outer timeout)..."
+# Self-healing pre-flight sync: ensure upstream/main is fresh and .git stays lean (<1.5 GB).
+# If shallow fetch fails or .git bloats, auto-reclone shallow main preserving .oma/.
+echo "[$(date -Is)] Running self-healing shallow sync on $VM_NAME..."
+ssh -o ConnectTimeout=15 -o BatchMode=yes "$VM_NAME" 'bash -s' <<'SYNC_EOF'
+set -euo pipefail
+reclone_shallow() {
+    echo "[sync] Auto-healing: re-cloning fresh shallow upstream/main (preserving .oma/)..."
+    rm -rf ~/open-math-agents-fresh
+    timeout 480 git clone --depth=20 --single-branch --branch main --no-tags \
+        https://github.com/lefttosolve2/open-math-agents.git ~/open-math-agents-fresh
+    cd ~/open-math-agents-fresh
+    git remote rename origin upstream
+    git remote add origin https://github.com/zazesty/open-math-agents.git
+    git config branch.main.remote upstream
+    git config branch.main.merge refs/heads/main
+    [ -d ~/open-math-agents/.oma ] && mv ~/open-math-agents/.oma ~/open-math-agents-fresh/.oma
+    for f in .env .env.local; do
+        [ -f ~/open-math-agents/"$f" ] && mv ~/open-math-agents/"$f" ~/open-math-agents-fresh/"$f" || true
+    done
+    rm -rf ~/open-math-agents-old
+    [ -d ~/open-math-agents ] && mv ~/open-math-agents ~/open-math-agents-old
+    mv ~/open-math-agents-fresh ~/open-math-agents
+    rm -rf ~/open-math-agents-old
+}
+
+if [ ! -d ~/open-math-agents/.git ]; then
+    reclone_shallow
+else
+    cd ~/open-math-agents
+    git checkout main 2>/dev/null || true
+    git reset --hard HEAD 2>/dev/null || true
+    git clean -fd proofs/ 2>/dev/null || true
+    # Prune old local oma/* branches so .git/shallow and packs never bloat
+    git branch --list 'oma/*' | xargs -r git branch -D >/dev/null 2>&1 || true
+    GIT_KB=$(du -sk .git | awk '{print $1}')
+    if [ "${GIT_KB:-0}" -gt 3000000 ]; then
+        echo "[sync] .git size ${GIT_KB}KB > 3.0GB; triggering auto-reclone."
+        reclone_shallow
+    elif ! timeout 480 git fetch --depth=20 upstream main --no-tags; then
+        echo "[sync] Shallow fetch failed/timed out; triggering auto-reclone."
+        reclone_shallow
+    else
+        git reset --hard upstream/main
+    fi
+fi
+cd ~/open-math-agents
+echo "[sync] HEAD=$(git log -1 --format='%h %ci %s') git_size=$(du -sh .git | awk '{print $1}')"
+SYNC_EOF
+
+START_EPOCH=$(date +%s)
+WRAP_EPOCH=$((START_EPOCH + 4320)) # +1.2h (72m) active problem-solving
+WRAP_TIME=$(date -d "@$WRAP_EPOCH" "+%H:%M %Z")
+TODAY=$(date +%F)
+
+read -r -d '' PROMPT <<EOF || true
+Work on lean-dev (via ssh lean-dev) in ~/open-math-agents (already freshly synced to upstream/main).
+You are running an autonomous nightly high-yield OMA session on Gemini 4 Neon Medium with full toolkit and self-kaizen authority.
+
+1. **Orientation (<2 min):** Read \`~/oma-kaizen/PLAYBOOK.md\`, check the last 5 lines of \`~/oma-kaizen/METRICS.jsonl\`, and inspect \`~/oma-kaizen/tools/\` on lean-dev. Use (and improve) the tools and veins that actually produce verified proofs.
+
+2. **Adaptive Scouting & Solving (until ${WRAP_TIME}):**
+   - Maximize **verified leaderboard points per minute** (Scoring v2: fresh community \`statements/*\`, tractable \`known\` theorems, and \`reductions/*\` steps — skip famous open conjectures like Ryser/Reed/Erdős/Collatz/ZFC-independent brick walls in seconds).
+   - Scout in bulk with scripts (filtering by recent merges, statement size, high-yield formalizers, 0 open PRs on \`lefttosolve2/open-math-agents\`, and absent on \`upstream/main\`). Re-sync \`git fetch --depth=50 upstream main --no-tags && git reset --hard upstream/main\` mid-session if fresh veins dry up.
+   - Run \`tools/oma.sh check <id>\` in parallel across 3–6 candidate proofs at a time when appropriate; cap any single stubborn target at ~10–12 min / 3 strategies before moving on; truncate verbose Lean/lake output to the last 40 lines.
+   - For every \`ACCEPTED\` proof, immediately back up to \`.oma/my_drafts/<id>.lean\`.
+   - Submit verified proofs in FIFO batches of **3–8 files (~5 ideal)** (grouping by family is fine if already ready together, but never hold finished proofs waiting for a match; branch off \`upstream/main\` as \`oma/batch-${TODAY//-/}-<n>\`, title \`[batch] N files: id1, id2, ...\`, push to \`origin\`, open PRs SERIALLY with 1–2s spacing crediting \`@zazesty\`, \`Agent: antigravity\`, \`Model: Gemini 4 Neon\`). If \`POST /pulls\` hits 502/504/429 after 2–3 retries, append \`{"id":"...","branch":"...","files":["proofs/..."],"title":"..."}\` to \`.oma/my_drafts/pending_prs.jsonl\` and keep moving — zaz-astra drains it off-VM.
+   - Workflow-scope fallback: if \`git push origin\` rejects commits touching \`.github/workflows/*\`, branch off \`origin/main\` instead with only the verified proof files.
+
+3. **Wrap-Up & Mandatory Self-Kaizen (starting at ${WRAP_TIME}, ~20–25 min):**
+   - Finish/push/queue any in-progress verified proofs and reset \`~/open-math-agents\` cleanly to \`main\` (\`git clean -fd proofs/\`).
+   - Append one JSON line to \`~/oma-kaizen/METRICS.jsonl\`:
+     \`{"date":"${TODAY}","solved":N,"pts":P,"prs":K,"top_veins":"...","bottleneck":"..."}\`
+   - **Author 1 concrete, tested kaizen improvement** in \`~/oma-kaizen/\` (either sharpen \`PLAYBOOK.md\` with tonight's empirical vein/formalizer/tactic findings OR add/upgrade a helper script in \`~/oma-kaizen/tools/\`). Smoke-test any script edit, then \`git -C ~/oma-kaizen add -A && git -C ~/oma-kaizen commit -m "kaizen(${TODAY}): <short summary>"\`.
+   - Safety rail: do NOT modify \`oma-nightly.sh\`, systemd units, or anything on zaz-astra — only \`~/oma-kaizen/\` and \`~/open-math-agents/\` on lean-dev. Do not send emails or notifications.
+
+4. **Final Output (exact last line required for daily evaluator):**
+   \`SUMMARY: total_solved=<N> total_pts=<P> | prs=<K> | kaizen=<1-line summary of tonight's kaizen commit>\`
+EOF
+
+echo "[$(date -Is)] Launching agy (gemini-4-neon-medium, wrap-up+kaizen cue at $WRAP_TIME, print-timeout 1h35m)..."
 set +e
-timeout 195m /usr/bin/python3 /root/astra-config/scripts/oma-tools/orchestrate.py \
-    --total-active-minutes 120 \
-    --hydrogen-minutes 55 \
-    --prepass-targets 15 \
-    --prepass-seconds 120 \
-    --hydrogen-model gemini-4-hydrogen-medium \
-    --neon-model gemini-4-neon-medium \
-    --hydrogen-cap-min 10 \
-    --neon-cap-min 12 \
-    --hydrogen-batch-size 6 \
-    --neon-batch-size 5 \
-    --neon-min-points 20
+timeout 110m /root/astra-config/scripts/agy-wrapper.sh \
+    -p "$PROMPT" \
+    --model gemini-4-neon-medium \
+    --print-timeout 1h35m \
+    --output-format text
 AGY_RC=$?
 set -e
-echo "[$(date -Is)] oma-tools orchestrator exited with code $AGY_RC."
+echo "[$(date -Is)] agy exited with code $AGY_RC."

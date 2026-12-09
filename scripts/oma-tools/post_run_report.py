@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Daily 16:00 PT post-run evaluator for oma-nightly.
+"""Daily 08:00 PT post-run evaluator & morning Photon report for oma-nightly.
 
-Reads ~/.local/state/oma-nightly/YYYY-MM-DD.log and applies the 3-way feedback rule:
-  - Solved >= 1 (went well): sends a quiet 1-line Photon summary.
-  - Solved == 0 (healthy run, 0 hits): parks a deduped P2 standing todo on zaz-astra
-    (no Photon ping unless 2+ consecutive nights hit 0 solved -> P1 + Photon).
-  - Hard failure (missing log / boot or SSH error / crash without SUMMARY):
-    parks a deduped P1 standing todo + sends a 1-line Photon alert.
+Reads ~/.local/state/oma-nightly/YYYY-MM-DD.log and sends a concise 08:00 PT
+Photon summary with last night's proof count (est. ~32 pts/proof) and current
+live ranking from lefttosolve.com/contributors (noting it may lag recent merges):
+  - Solved >= 1: quiet 1-line Photon summary + current rank.
+  - Solved == 0 (healthy run): parks a deduped P2 standing todo (P1 if 2+ consecutive
+    nights) + sends 1-line morning Photon status with current rank.
+  - Hard failure: parks a deduped P1 standing todo + sends 1-line Photon alert.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ import json
 import re
 import subprocess
 import sys
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +30,9 @@ BUDGET_BOT_ROOT = Path("/root/astra-config/budget-bot")
 SUMMARY_RE = re.compile(
     r"SUMMARY:\s*total_solved=(\d+)\s+total_pts=(\d+)\s*\|\s*"
     r"prepass=([^|]+)\|\s*hydrogen=([^|]+)\|\s*neon=(.+)$"
+)
+NEON_SUMMARY_RE = re.compile(
+    r"SUMMARY:\s*total_solved=(\d+)\s+total_pts=(\d+)\s*\|\s*(.+)$"
 )
 
 
@@ -43,14 +48,29 @@ def parse_log(log_path: Path) -> dict[str, Any]:
                 "status": "ok",
                 "solved": int(m.group(1)),
                 "pts": int(m.group(2)),
-                "prepass": m.group(3).strip(),
-                "hydrogen": m.group(4).strip(),
-                "neon": m.group(5).strip(),
+                "detail": f"prepass {m.group(3).strip()}, Hydrogen {m.group(4).strip()}, Neon {m.group(5).strip()}",
+            }
+        m2 = NEON_SUMMARY_RE.search(line)
+        if m2:
+            return {
+                "status": "ok",
+                "solved": int(m2.group(1)),
+                "pts": int(m2.group(2)),
+                "detail": m2.group(3).strip(),
             }
     if "ERROR: SSH to lean-dev did not come up" in text:
         return {"status": "hard_failure", "reason": "SSH to lean-dev timed out"}
     if "Traceback (most recent call last)" in text:
         return {"status": "hard_failure", "reason": "orchestrator crashed (traceback in log)"}
+    # Fallback for pure-Neon runs that hit print-timeout before printing SUMMARY
+    if re.search(r"agy exited with code (0|3)\b", text):
+        pr_urls = sorted(set(re.findall(r"https://github\.com/lefttosolve2/open-math-agents/pull/\d+", text)))
+        return {
+            "status": "ok",
+            "solved": len(pr_urls),
+            "pts": 0,
+            "detail": f"pure-Neon (no SUMMARY line; {len(pr_urls)} PR URL(s) in log)",
+        }
     return {"status": "hard_failure", "reason": "no SUMMARY line in nightly log"}
 
 
@@ -99,14 +119,36 @@ def send_photon(text: str, dry_run: bool = False) -> str:
     return f"photon_ok:{detail}" if ok else f"photon_err:{detail}"
 
 
+def fetch_leaderboard_rank() -> str:
+    """Fetch live rank/points for zazesty from lefttosolve.com/contributors."""
+    try:
+        req = urllib.request.Request(
+            "https://lefttosolve.com/contributors",
+            headers={"User-Agent": "astra-oma-post-run"},
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            html = resp.read().decode("utf-8", errors="replace")
+        m = re.search(
+            r'\\?"rank\\?"\s*:\s*(\d+)\s*,\s*\\?"handle\\?"\s*:\s*\\?"zazesty\\?".*?\\?"points\\?"\s*:\s*(\d+)',
+            html,
+            re.I | re.S,
+        )
+        if m:
+            return f"rank {m.group(1)}/500, {m.group(2)} pts (may lag recent merges)"
+    except Exception:
+        pass
+    return "rank unavailable"
+
+
 def evaluate_and_report(date_str: str, dry_run: bool = False) -> dict[str, Any]:
     log_path = LOG_DIR / f"{date_str}.log"
     res = parse_log(log_path)
+    rank_str = fetch_leaderboard_rank()
     actions: list[str] = []
 
     if res["status"] == "hard_failure":
         reason = res["reason"]
-        msg = f"OMA nightly ({date_str}) failed: {reason}. Check {log_path}."
+        msg = f"OMA nightly ({date_str}) failed: {reason} | {rank_str}. Check {log_path}."
         actions.append(
             add_standing_todo(
                 title=f"Investigate oma-nightly failure ({date_str})",
@@ -117,9 +159,10 @@ def evaluate_and_report(date_str: str, dry_run: bool = False) -> dict[str, Any]:
         )
         actions.append(send_photon(msg, dry_run=dry_run))
     elif res["solved"] >= 1:
+        est_pts = res["solved"] * 32
         msg = (
-            f"OMA nightly ({date_str}): +{res['solved']} proofs (+{res['pts']} pts) — "
-            f"prepass {res['prepass']}, Hydrogen {res['hydrogen']}, Neon {res['neon']}."
+            f"OMA nightly ({date_str}): +{res['solved']} proofs (est. ~{est_pts} pts) — "
+            f"{res['detail']} | {rank_str}."
         )
         actions.append(send_photon(msg, dry_run=dry_run))
     else:
@@ -133,26 +176,26 @@ def evaluate_and_report(date_str: str, dry_run: bool = False) -> dict[str, Any]:
             add_standing_todo(
                 title=f"Rework oma-nightly targeting (0 solved on {date_str})",
                 next_action=(
-                    f"Inspect {log_path} (prepass {res['prepass']}, Hydrogen {res['hydrogen']}, Neon {res['neon']}). "
-                    "Adjust scanner/prepass/model selection to improve yield."
+                    f"Inspect {log_path} ({res['detail']}). "
+                    "Review ~/oma-kaizen/PLAYBOOK.md and targeting strategy to improve yield."
                 ),
                 priority=pri,
                 dry_run=dry_run,
             )
         )
-        if two_zeros:
-            actions.append(
-                send_photon(
-                    f"OMA nightly ({date_str}): 0 proofs for 2 consecutive nights — P1 todo parked on zaz-astra.",
-                    dry_run=dry_run,
-                )
+        suffix = " (2nd zero-night, P1 todo parked)" if two_zeros else ""
+        actions.append(
+            send_photon(
+                f"OMA nightly ({date_str}): 0 proofs{suffix} | {rank_str}.",
+                dry_run=dry_run,
             )
+        )
 
-    return {"date": date_str, "parsed": res, "actions": actions}
+    return {"date": date_str, "parsed": res, "rank": rank_str, "actions": actions}
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Daily 16:00 PT OMA post-run report")
+    ap = argparse.ArgumentParser(description="Daily 08:00 PT OMA post-run report")
     ap.add_argument("--date", default=dt.date.today().isoformat(), help="YYYY-MM-DD log date")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
