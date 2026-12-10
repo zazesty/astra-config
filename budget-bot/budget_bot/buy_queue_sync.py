@@ -214,11 +214,23 @@ def _spec_asks(spec: dict[str, Any]) -> bool:
     return bool(re.search(r"\bask\b", str(spec.get("notes") or ""), re.I))
 
 
-def _match_for_merchant(merchant: str) -> str:
+def _legacy_match_for_merchant(merchant: str) -> str:
     parts = [p.strip() for p in re.split(r"\s*/\s*|\s+or\s+", merchant) if p.strip()]
     if not parts:
         return ""
     return "|".join(re.escape(p) for p in parts)
+
+
+def _match_for_merchant(merchant: str) -> str:
+    parts = [p.strip() for p in re.split(r"\s*/\s*|\s+or\s+", merchant) if p.strip()]
+    if not parts:
+        return ""
+    out: list[str] = []
+    for p in parts:
+        words = [w for w in re.split(r"[\s\-]+", p) if w]
+        if words:
+            out.append(r"[\s\-]*".join(re.escape(w) for w in words))
+    return "|".join(out)
 
 
 def _row_from_spec(spec: dict[str, Any], prev: dict[str, Any] | None) -> dict[str, Any]:
@@ -239,6 +251,8 @@ def _row_from_spec(spec: dict[str, Any], prev: dict[str, Any] | None) -> dict[st
         row["amount_cents"] = int(spec["amount_cents"])
         row["merchant"] = merchant
         row["not_before"] = not_before
+        if not costco and merchant and row.get("match") == _legacy_match_for_merchant(merchant):
+            row["match"] = _match_for_merchant(merchant)
         if spec.get("display_only"):
             row["display_only"] = True
         else:
