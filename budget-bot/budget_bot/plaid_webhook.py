@@ -268,6 +268,12 @@ def _process_update_unlocked(
         results.extend(notify_interval_candidates(dry_run=dry_run))
     except Exception as e:
         whlog(f"interval-candidates notify error: {e}")
+    try:
+        from .reserve_asks import notify_reserve_asks
+
+        results.extend(notify_reserve_asks(cfg, txns, as_of=as_of, dry_run=dry_run))
+    except Exception as e:
+        whlog(f"reserve-asks notify error: {e}")
     pri_by_key = {ev.key: (ev.payload or {}).get("push_priority") for ev in push_events}
     for row in results:
         row["priority"] = pri_by_key.get(row["key"])

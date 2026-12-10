@@ -1550,6 +1550,89 @@ class TestBudget(unittest.TestCase):
             {"updates": [], "asks": []},
         )
 
+    def test_annual_bill_auto_float(self):
+        from budget_bot.rules import (
+            apply_saas_reserve_updates_to_bills,
+            proposed_subscription_reserve_updates,
+        )
+
+        costco = {
+            "name": "Costco Executive",
+            "cadence": "annual",
+            "annual_cents": 13000,
+            "month": 12,
+            "day_of_month": 1,
+            "match": r"(?i)\bcostco\b(?!\s*gas)",
+        }
+        renters = {
+            "name": "CSAA Renters",
+            "cadence": "annual",
+            "annual_cents": 11573,
+            "amount_cents": 964,
+            "month": 2,
+            "day_of_month": 12,
+            "match": "CSAA",
+        }
+        csaa_auto = {
+            "name": "CSAA Insurance",
+            "amount_cents": 7009,
+            "day_of_month": 5,
+            "match": "CSAA",
+        }
+        nssi = {
+            "name": "NSSI personal property",
+            "cadence": "annual",
+            "annual_cents": 10200,
+            "month": 2,
+            "day_of_month": 12,
+            "match": "NATLSTDNTSERV",
+            "renews": False,
+        }
+
+        # Within 10% ($130 -> $140) silently updates annual_cents, ignoring $46 Costco trip.
+        txns = [
+            Transaction(id="c-groc", date="2026-12-01", amount_cents=4626, name="Costco", merchant_name="Costco"),
+            Transaction(id="c-exec", date="2026-12-01", amount_cents=14000, name="Costco", merchant_name="Costco"),
+        ]
+        res = proposed_subscription_reserve_updates([costco], txns, as_of=date(2026, 12, 9))
+        self.assertEqual(len(res["updates"]), 1)
+        self.assertEqual(res["updates"][0]["new_cents"], 14000)
+        self.assertEqual(res["asks"], [])
+        self.assertEqual(apply_saas_reserve_updates_to_bills([costco], res["updates"]), 1)
+        self.assertEqual(costco["annual_cents"], 14000)
+        self.assertNotIn("amount_cents", costco)
+
+        # Above 10% ($140 -> $175) asks instead of rewriting.
+        jump_txns = [
+            Transaction(id="c-jump", date="2027-12-01", amount_cents=17500, name="Costco", merchant_name="Costco"),
+        ]
+        jumped = proposed_subscription_reserve_updates([costco], jump_txns, as_of=date(2027, 12, 9))
+        self.assertEqual(jumped["updates"], [])
+        self.assertEqual(len(jumped["asks"]), 1)
+        self.assertEqual(jumped["asks"][0]["posted_cents"], 17500)
+
+        # Sibling monthly bill ($70.09) does not touch CSAA Renters ($115.73); in-band update syncs amount_cents too.
+        csaa_txns = [
+            Transaction(id="csaa-m", date="2027-02-05", amount_cents=7009, name="CSAA", merchant_name="CSAA"),
+            Transaction(id="csaa-r", date="2027-02-12", amount_cents=12500, name="CSAA", merchant_name="CSAA"),
+        ]
+        csaa_res = proposed_subscription_reserve_updates(
+            [renters, csaa_auto], csaa_txns, as_of=date(2027, 2, 20)
+        )
+        self.assertEqual([u["name"] for u in csaa_res["updates"]], ["CSAA Renters"])
+        self.assertEqual(apply_saas_reserve_updates_to_bills([renters, csaa_auto], csaa_res["updates"]), 1)
+        self.assertEqual(renters["annual_cents"], 12500)
+        self.assertEqual(renters["amount_cents"], 1042)
+
+        # Non-renewing annual bill (renews: false) is skipped.
+        nssi_txns = [
+            Transaction(id="nssi-1", date="2027-02-12", amount_cents=10800, name="NATLSTDNTSERV", merchant_name="NSSI"),
+        ]
+        self.assertEqual(
+            proposed_subscription_reserve_updates([nssi], nssi_txns, as_of=date(2027, 2, 20)),
+            {"updates": [], "asks": []},
+        )
+
     def test_days_off_pace(self):
         from budget_bot.rules import days_off_pace
 

@@ -233,6 +233,19 @@ def _match_for_merchant(merchant: str) -> str:
     return "|".join(out)
 
 
+def _has_legacy_match(rows: list[dict[str, Any]]) -> bool:
+    """Any non-Costco row still carrying an old re.escape() space-only match regex."""
+    for row in rows:
+        merchant = str(row.get("merchant") or "").strip()
+        if not merchant or is_costco_merchant(merchant):
+            continue
+        legacy = _legacy_match_for_merchant(merchant)
+        modern = _match_for_merchant(merchant)
+        if legacy and legacy != modern and row.get("match") == legacy:
+            return True
+    return False
+
+
 def _row_from_spec(spec: dict[str, Any], prev: dict[str, Any] | None) -> dict[str, Any]:
     merchant = str(spec.get("merchant") or "").strip()
     costco = is_costco_merchant(merchant)
@@ -334,6 +347,8 @@ def _stamp_from_table(
                 nxt["match"] = nxt.get("match") or COSTCO_MATCH
         else:
             nxt["confirm"] = False
+        if not costco and merchant and nxt.get("match") == _legacy_match_for_merchant(merchant):
+            nxt["match"] = _match_for_merchant(merchant)
 
         spec_nb = spec.get("not_before")
         if spec_nb:
@@ -510,7 +525,7 @@ def reconcile_buy_queue(
         return cfg
 
     if table_fp == prev_table and config_fp == prev_config:
-        if not _rows_unarmed(current):
+        if not _rows_unarmed(current) and not _has_legacy_match(current):
             return cfg
         stamped = _stamp_from_table(specs, current)
         replace_buy_queue(cfg, stamped)

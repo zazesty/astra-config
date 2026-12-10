@@ -76,6 +76,56 @@ sat_items = scout.select_daily_items(fake_online, empty_state, sat)
 check("Saturday has 0 calls / warm leads", all(i["kind"] == "online" for i in sat_items))
 check("Saturday hard cap <= 5 items", len(sat_items) == 5)
 
+# 2a. Minimum 2 distinct concrete actions & honest fallbacks when no/low ATS matches
+sun = scout.now_pt("2026-12-06")  # Sunday
+
+fri_no_ats = scout.select_daily_items([], empty_state, fri)
+fri_no_ats_ids = [i["id"] for i in fri_no_ats]
+check("weekday with 0 ATS matches returns >= 2 items", len(fri_no_ats) >= 2)
+check("weekday with 0 ATS matches has distinct IDs", len(set(fri_no_ats_ids)) == len(fri_no_ats_ids))
+check("weekday with 0 ATS matches includes due recruiter follow-up", any(i["kind"] == "warm" for i in fri_no_ats))
+check("weekday with 0 ATS matches has at most 1 warm/call lead", sum(1 for i in fri_no_ats if i["kind"] in ("warm", "call")) <= 1)
+check("weekday with 0 ATS matches <= 30 min", sum(i["est_min"] for i in fri_no_ats) <= 30)
+
+# Weekday when warm leads are skipped and 0 ATS matches: shop target + distinct fallback (no duplicate Penumbra)
+no_warm_state = {
+    "schema": "job-scout/v1",
+    "items": {
+        "warm-aerotek": {"status": "skipped", "acted_at": "2026-12-04T18:00:00Z"},
+        "warm-peopleready": {"status": "skipped", "acted_at": "2026-12-04T18:00:00Z"},
+    },
+    "last_sent_ids": [],
+}
+fri_shop_only = scout.select_daily_items([], no_warm_state, fri)
+fri_shop_ids = [i["id"] for i in fri_shop_only]
+check("weekday shop+fallback returns >= 2 distinct items", len(fri_shop_only) >= 2 and len(set(fri_shop_ids)) == len(fri_shop_ids))
+check("weekday shop-penumbra does not pair with fallback-penumbra-portal",
+      not ("shop-penumbra-alameda" in fri_shop_ids and "fallback-penumbra-portal" in fri_shop_ids))
+
+# Saturday and Sunday with 0 ATS matches -> >= 2 distinct concrete fallbacks, 0 warm/call leads
+sat_no_ats = scout.select_daily_items([], empty_state, sat)
+sun_no_ats = scout.select_daily_items([], empty_state, sun)
+check("Saturday with 0 ATS matches returns >= 2 distinct items", len(sat_no_ats) >= 2 and len({i["id"] for i in sat_no_ats}) == len(sat_no_ats))
+check("Saturday with 0 ATS matches has 0 warm/call leads", all(i["kind"] not in ("warm", "call") for i in sat_no_ats))
+check("Sunday with 0 ATS matches returns >= 2 distinct items", len(sun_no_ats) >= 2 and len({i["id"] for i in sun_no_ats}) == len(sun_no_ats))
+check("Sunday with 0 ATS matches has 0 warm/call leads", all(i["kind"] not in ("warm", "call") for i in sun_no_ats))
+
+# Saturday with 1 ATS match -> 1 online + 1 fallback = 2 distinct items
+sat_one_ats = scout.select_daily_items(fake_online[:1], empty_state, sat)
+check("Saturday with 1 ATS match tops up to >= 2 items", len(sat_one_ats) == 2 and sat_one_ats[0]["id"] == "job-0" and sat_one_ats[1]["kind"] == "fallback")
+
+# Floor holds even when all fallbacks were recently done/skipped
+exhausted_fb_state = {
+    "schema": "job-scout/v1",
+    "items": {
+        fb["id"]: {"status": "done", "acted_at": "2026-12-05T15:00:00Z"}
+        for fb in scout.DEFAULT_FALLBACK_ACTIONS
+    },
+    "last_sent_ids": [],
+}
+sun_exhausted = scout.select_daily_items([], exhausted_fb_state, sun)
+check("Sunday still returns >= 2 distinct items when fallbacks recently done", len(sun_exhausted) >= 2 and len({i["id"] for i in sun_exhausted}) == len(sun_exhausted))
+
 wed = scout.now_pt("2026-12-09")  # Wednesday
 check("Wednesday select_daily_items returns 0 items", scout.select_daily_items(fake_online, empty_state, wed) == [])
 _orig_fetch = scout.fetch_online_jobs

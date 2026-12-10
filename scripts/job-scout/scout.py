@@ -31,9 +31,11 @@ LOCK_PATH = STATE_DIR / "state.lock"
 ENV_FILE = Path(os.environ.get("NOTIFY_ENV", "/etc/grok-mcp.env"))
 
 MAX_ITEMS = 5
+MIN_ITEMS = 2
 MAX_MINUTES = 30
 STALE_DAYS = 14
 WARM_COOLDOWN_DAYS = 7
+FALLBACK_COOLDOWN_DAYS = 3
 
 # Public unauthenticated ATS JSON boards (East Bay medtech, precision mfg, hardware)
 GREENHOUSE_BOARDS = [
@@ -129,6 +131,54 @@ DEFAULT_SHOP_TARGETS = [
         "action": "Morning call (7:30-10:30 AM) to 1 local sheet metal shop: Laney Machine Tech student + forklift cert, seeking 1st-shift M-F laser/waterjet/press-brake helper or material handler.",
         "resume": "Machining",
         "est_min": 12,
+        "url": "",
+    },
+]
+
+# Honest fallbacks when automated ATS boards have <2 matches (valid any day; no calls/warm leads)
+DEFAULT_FALLBACK_ACTIONS = [
+    {
+        "id": "fallback-penumbra-portal",
+        "kind": "fallback",
+        "dedupe_key": "penumbra-alameda",
+        "title": "No ATS matches today — check Penumbra Alameda careers directly",
+        "company": "Penumbra (Alameda — Medtech)",
+        "action": "Automated ATS boards had no new East Bay matches. Check Penumbra's direct career portal for 1st-shift manufacturing, material handling, or machining support roles.",
+        "resume": "Manufacturing",
+        "est_min": 8,
+        "url": "https://www.penumbrainc.com/careers/",
+    },
+    {
+        "id": "fallback-abbott-portal",
+        "kind": "fallback",
+        "dedupe_key": "abbott-alameda",
+        "title": "No ATS matches today — check Abbott Alameda careers directly",
+        "company": "Abbott (Alameda — Medtech)",
+        "action": "Automated ATS boards had no new East Bay matches. Search Abbott Alameda for 1st-shift production support, material handler, or mold/tool maintenance openings.",
+        "resume": "Manufacturing",
+        "est_min": 8,
+        "url": "https://www.jobs.abbott/us/en/search-results?keywords=Alameda",
+    },
+    {
+        "id": "fallback-craigslist-eb",
+        "kind": "fallback",
+        "dedupe_key": "craigslist-eby",
+        "title": "Scan Craigslist East Bay skilled trades / mfg (1st-shift filter)",
+        "company": "East Bay Direct Job Shops",
+        "action": "Automated ATS boards were quiet. Scan East Bay Craigslist (mfg/trades) for Oakland/San Leandro/Hayward 1st-shift CNC helper, sheet metal, or mfg forklift posts (skip 3PL/defense/2nd shift).",
+        "resume": "Machining",
+        "est_min": 10,
+        "url": "https://sfbay.craigslist.org/search/eby/mnu",
+    },
+    {
+        "id": "fallback-shortlist-prep",
+        "kind": "fallback",
+        "dedupe_key": "shortlist-prep",
+        "title": "Queue 2 East Bay machine/mold shops for next weekday morning call",
+        "company": "Hayward / San Leandro / Oakland Shops",
+        "action": "Automated ATS boards had no new matches. Pick 2 local tool & die, injection molding, or sheet metal shops (7:30-10:30 AM call targets) and verify their phone/address for your next weekday call block.",
+        "resume": "Machining",
+        "est_min": 10,
         "url": "",
     },
 ]
@@ -452,26 +502,52 @@ def is_snoozed_and_waiting(rec: dict | None, now_dt: dt.datetime) -> bool:
     return now_dt.date().isoformat() < until
 
 
+def _item_dedupe_key(item: dict) -> str:
+    if item.get("dedupe_key"):
+        return item["dedupe_key"]
+    iid = item.get("id") or ""
+    if iid == "shop-penumbra-alameda":
+        return "penumbra-alameda"
+    if iid == "shop-abbott-alameda":
+        return "abbott-alameda"
+    return iid
+
+
 def select_daily_items(
     online_jobs: list[dict],
     state: dict,
     now_dt: dt.datetime,
     warm_leads=None,
     shop_targets=None,
+    fallback_actions=None,
 ):
-    """Pick <=5 items within <=30 min. No sends on Wed. No calls/warm leads on Sat/Sun. Never both Aerotek & PeopleReady same day."""
+    """Pick 2..5 distinct items within <=30 min. No sends on Wed. No calls/warm leads on Sat/Sun. Never both Aerotek & PeopleReady same day."""
     if is_wednesday(now_dt):
         return []
     warm_leads = DEFAULT_WARM_LEADS if warm_leads is None else warm_leads
     shop_targets = DEFAULT_SHOP_TARGETS if shop_targets is None else shop_targets
+    fallback_actions = DEFAULT_FALLBACK_ACTIONS if fallback_actions is None else fallback_actions
     tracked = state.get("items", {})
     weekend = is_weekend(now_dt)
 
     selected = []
+    seen_ids = set()
+    seen_keys = set()
     minutes = 0
 
     def can_add(item):
+        iid = item.get("id")
+        dkey = _item_dedupe_key(item)
+        if iid in seen_ids or dkey in seen_keys:
+            return False
         return len(selected) < MAX_ITEMS and (minutes + int(item.get("est_min", 5))) <= MAX_MINUTES
+
+    def add_item(item):
+        nonlocal minutes
+        selected.append(dict(item))
+        seen_ids.add(item["id"])
+        seen_keys.add(_item_dedupe_key(item))
+        minutes += int(item.get("est_min", 5))
 
     # 1. Weekdays only: pick AT MOST ONE warm lead OR shop call/walk-in (never both Aerotek & PeopleReady same day)
     if not weekend:
@@ -512,8 +588,7 @@ def select_daily_items(
                 break
 
         if picked_contact and can_add(picked_contact):
-            selected.append(picked_contact)
-            minutes += int(picked_contact.get("est_min", 10))
+            add_item(picked_contact)
 
     # 2. Fill remaining slots (up to 5 items / 30 min) with fresh online postings
     for job in online_jobs:
@@ -525,8 +600,48 @@ def select_daily_items(
         if is_snoozed_and_waiting(rec, now_dt):
             continue
         if can_add(job):
-            selected.append(dict(job))
-            minutes += int(job.get("est_min", 5))
+            add_item(job)
+
+    # 3. Guarantee at least MIN_ITEMS (2) distinct concrete actions with honest fallbacks when ATS matches are scarce
+    if len(selected) < MIN_ITEMS and fallback_actions:
+        fb_ranked = []
+        for idx, fb in enumerate(fallback_actions):
+            rec = tracked.get(fb["id"])
+            last_touch = (rec or {}).get("acted_at") or (rec or {}).get("last_shown_at")
+            days = _days_since(last_touch, now_dt)
+            fb_ranked.append((days, -idx, fb, rec))
+        fb_ranked.sort(key=lambda t: (t[0], t[1]), reverse=True)
+
+        # Pass 1: respect skipped, snoozed, and cooldown
+        for days, _, fb, rec in fb_ranked:
+            if len(selected) >= MIN_ITEMS:
+                break
+            if rec and rec.get("status") == "skipped":
+                continue
+            if is_snoozed_and_waiting(rec, now_dt):
+                continue
+            if rec and rec.get("status") != "snoozed" and days < FALLBACK_COOLDOWN_DAYS:
+                continue
+            if can_add(fb):
+                add_item(fb)
+
+        # Pass 2: if still < MIN_ITEMS, relax cooldown/skipped (still respect snooze_until first)
+        if len(selected) < MIN_ITEMS:
+            for _, _, fb, rec in fb_ranked:
+                if len(selected) >= MIN_ITEMS:
+                    break
+                if is_snoozed_and_waiting(rec, now_dt):
+                    continue
+                if can_add(fb):
+                    add_item(fb)
+
+        # Pass 3: absolute floor if all fallbacks were snoozed
+        if len(selected) < MIN_ITEMS:
+            for _, _, fb, _ in fb_ranked:
+                if len(selected) >= MIN_ITEMS:
+                    break
+                if can_add(fb):
+                    add_item(fb)
 
     return selected
 

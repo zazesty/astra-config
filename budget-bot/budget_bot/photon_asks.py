@@ -407,6 +407,35 @@ def resolve_photon_ask(
                 err = str(res.get("error") or "dismiss failed")
                 return {"ok": False, "error": "dismiss_failed", "message": f"Could not dismiss {name}: {err}"}
             msg = f"Dismissed {name}."
+    elif kind == "tax_year_ask":
+        from .reserve_asks import apply_tax_year_answer
+
+        chosen_year = int(meta.get("default_year") or 0) if norm_ans == "yes" else int(meta.get("alt_year") or 0)
+        res = apply_tax_year_answer(
+            item_id,
+            chosen_year,
+            date_str=str(meta.get("date") or ""),
+            amount_cents=int(meta.get("amount_cents") or 0),
+            institution=str(meta.get("institution") or ""),
+        )
+        if not res.get("ok"):
+            err = str(res.get("error") or "save failed")
+            return {"ok": False, "error": "tax_year_failed", "message": f"Could not tag {name}: {err}"}
+        msg = f"Tagged {name} to tax year {chosen_year}."
+    elif kind == "reserve_adjust":
+        from .reserve_asks import apply_reserve_adjust, snooze_reserve_adjust
+
+        if norm_ans == "yes":
+            new_cents = int(meta.get("new_cents") or 0)
+            res = apply_reserve_adjust(item_id, new_cents)
+            if not res.get("ok"):
+                err = str(res.get("error") or "update failed")
+                return {"ok": False, "error": "reserve_update_failed", "message": f"Could not update {name}: {err}"}
+            snooze_reserve_adjust(item_id, now=cur)
+            msg = f"Updated {name} reserve to ${new_cents / 100:.2f}/mo."
+        else:
+            snooze_reserve_adjust(item_id, now=cur)
+            msg = f"Kept {name} reserve as-is (snoozed 90d)."
     else:
         return {"ok": False, "error": "unknown_kind", "message": f"Unknown ask kind: {kind}"}
 

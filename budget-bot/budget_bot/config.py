@@ -101,6 +101,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # total is over this many cents. A ~$30 plan post on day 28–31 counts
     # in the next month. Prepaid balance is not a trigger.
     "xai_month_over_cents": 5000,
+    # CalFresh HH-of-1 Income Reporting Threshold (FY 2026-27 = $1,729/mo gross).
+    # Email-only alert (never Pushover) with county phone + BenefitsCal link.
+    "calfresh_irt_enabled": True,
+    "calfresh_irt_cents": 172_900,
+    "calfresh_irt_phone": "(866) 663-3225",
+    "calfresh_irt_url": "https://benefitscal.com",
     "poll_hint": "webhook + 15m backup",
     "notify_enabled": False,
     "mode": "fixture",  # fixture | live

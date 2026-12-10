@@ -1038,7 +1038,7 @@ def apply_saas_reserve_updates_to_bills(
     bills: list[dict[str, Any]] | None,
     updates: list[dict[str, Any]] | None,
 ) -> int:
-    """Set amount_cents on matching bill names. Returns how many bills changed."""
+    """Set amount_cents (or annual_cents for annual bills) on matching bill names."""
     if not bills or not updates:
         return 0
     by_name = {str(u.get("name") or ""): int(u["new_cents"]) for u in updates if u.get("name")}
@@ -1048,6 +1048,14 @@ def apply_saas_reserve_updates_to_bills(
         if name not in by_name:
             continue
         new = by_name[name]
+        if bill_is_annual(bill) and bill.get("annual_cents") is not None:
+            if int(bill.get("annual_cents") or 0) == new:
+                continue
+            bill["annual_cents"] = new
+            if "amount_cents" in bill:
+                bill["amount_cents"] = int(round(new / 12))
+            n += 1
+            continue
         if int(bill.get("amount_cents") or 0) == new:
             continue
         bill["amount_cents"] = new
@@ -1134,11 +1142,14 @@ def _named_subscription_posts(
     """Named spends in this due's window that could be the subscription price.
 
     Drops fee-sized crumbs, ~10× annual prepays, and a sibling bill's lump.
+    For annual bills, compares against `annual_cents` and requires at least
+    half the annual amount so smaller same-merchant purchases are ignored.
     """
-    monthly = bill_monthly_reserve_cents(bill)
-    if monthly <= 0:
+    is_annual = bill_is_annual(bill) and bill.get("annual_cents") is not None
+    expected = bill_cash_pull_cents(bill) if is_annual else bill_monthly_reserve_cents(bill)
+    if expected <= 0:
         return []
-    min_credit = min(monthly // 2 + 1, 3000)
+    min_credit = expected // 2 + 1 if is_annual else min(expected // 2 + 1, 3000)
     w0, w1 = _bill_window(
         bill,
         due_d,
@@ -1156,7 +1167,7 @@ def _named_subscription_posts(
             continue
         if not _txn_matches_bill_name(bill, txn):
             continue
-        if amount_looks_like_annual_prepay(posted, monthly):
+        if not is_annual and amount_looks_like_annual_prepay(posted, expected):
             continue
         if _post_is_sibling_bill(bill, txn, bills):
             continue
@@ -1193,10 +1204,16 @@ def proposed_subscription_reserve_updates(
             continue
         if bill.get("follow_amount") is False:
             continue
-        if bill_is_annual(bill) or bill.get("annual_cents") is not None:
-            continue
-        monthly = bill_monthly_reserve_cents(bill)
-        if monthly <= 0:
+        is_annual = bill_is_annual(bill) and bill.get("annual_cents") is not None
+        if is_annual:
+            if not bill_renews(bill):
+                continue
+            expected = bill_cash_pull_cents(bill)
+        else:
+            if bill_is_annual(bill) or bill.get("annual_cents") is not None:
+                continue
+            expected = bill_monthly_reserve_cents(bill)
+        if expected <= 0:
             continue
         start = reserve_follow_start(
             bill,
@@ -1220,7 +1237,7 @@ def proposed_subscription_reserve_updates(
             similar = [
                 txn
                 for txn in posts
-                if subscription_amount_similar(int(txn.amount_cents), monthly)
+                if subscription_amount_similar(int(txn.amount_cents), expected)
             ]
             if similar:
                 similar.sort(
@@ -1232,11 +1249,11 @@ def proposed_subscription_reserve_updates(
                 )
                 txn = similar[0]
                 posted = int(txn.amount_cents)
-                if abs(posted - monthly) > tol:
+                if abs(posted - expected) > tol:
                     updates.append(
                         {
                             "name": bill.get("name") or "",
-                            "old_cents": monthly,
+                            "old_cents": expected,
                             "new_cents": posted,
                             "txn_id": txn.id,
                             "date": txn.date[:10],
@@ -1244,13 +1261,13 @@ def proposed_subscription_reserve_updates(
                     )
                 break
             if len(posts) == 1 and subscription_amount_jumped(
-                int(posts[0].amount_cents), monthly
+                int(posts[0].amount_cents), expected
             ):
                 txn = posts[0]
                 asks.append(
                     {
                         "name": bill.get("name") or "",
-                        "old_cents": monthly,
+                        "old_cents": expected,
                         "posted_cents": int(txn.amount_cents),
                         "txn_id": txn.id,
                         "date": txn.date[:10],
@@ -2721,6 +2738,125 @@ def detect_xai_month(
                 "limit_cents": limit,
                 "month": period,
                 "push_priority": 1,
+            },
+        )
+    ]
+
+
+_CALFRESH_NON_INCOME_RE = re.compile(
+    r"(credit\s*voucher|pending\s*credit/return|withdrawal\s*adjustment|"
+    r"deposit\s*dividend|dividend\s*annual\s*percentage|refund|return\s*of\s*capital)",
+    re.IGNORECASE,
+)
+
+
+def _calfresh_countable_inflow(tx: Transaction) -> bool:
+    """True if a negative-amount ledger row looks like countable monthly income."""
+    if tx.amount_cents >= 0:
+        return False
+    if tx.transfer:
+        return False
+    from .tax import ruling_for
+
+    ruling = ruling_for(tx.id)
+    if ruling is not None:
+        return bool(ruling.counts_as_income)
+    # Unruled Plaid duplicate twins on soft-closed NorCal stay excluded.
+    if tx.excluded and tx.institution == "1st-northern-california-credit-union":
+        return False
+    name = (tx.name or tx.merchant_name or "").strip()
+    if looks_like_transfer(
+        name=tx.name or "",
+        merchant_name=tx.merchant_name,
+        category=tx.category or "",
+    ):
+        return False
+    if _CALFRESH_NON_INCOME_RE.search(name):
+        return False
+    return True
+
+
+def detect_calfresh_irt(
+    txns: list[Transaction],
+    cfg: dict[str, Any],
+    as_of: date | None = None,
+) -> list[AlertEvent]:
+    """Email-only alert when current-month countable inflows exceed CalFresh IRT.
+
+    Current calendar month only; deduped once per month via calfresh_irt|YYYY-MM.
+    """
+    tz = ZoneInfo(cfg.get("timezone") or "America/Los_Angeles")
+    if as_of is None:
+        as_of = datetime.now(tz).date()
+    if cfg.get("calfresh_irt_enabled", True) is False:
+        return []
+    raw_limit = cfg.get("calfresh_irt_cents", 172_900)
+    if raw_limit is None or raw_limit is False:
+        return []
+    limit = int(raw_limit)
+    if limit <= 0:
+        return []
+    exclude_pending = bool(cfg.get("exclude_pending", True))
+    period = f"{as_of.year:04d}-{as_of.month:02d}"
+    total = 0
+    rows: list[tuple[str, int, str]] = []
+    for tx in txns:
+        if exclude_pending and tx.pending:
+            continue
+        if not tx.date or not tx.date.startswith(period):
+            continue
+        if parse_ymd(tx.date) > as_of:
+            continue
+        if not _calfresh_countable_inflow(tx):
+            continue
+        amt = -int(tx.amount_cents)
+        total += amt
+        label = (tx.merchant_name or tx.name or "Deposit").strip()
+        rows.append((tx.date[:10], amt, label[:80]))
+    if total <= limit:
+        return []
+    rows.sort(key=lambda r: (r[0], -r[1]))
+    month_label = date(as_of.year, as_of.month, 1).strftime("%B %Y")
+    next_y = as_of.year + (1 if as_of.month == 12 else 0)
+    next_m = 1 if as_of.month == 12 else as_of.month + 1
+    deadline = date(next_y, next_m, 10).strftime("%B %d, %Y").replace(" 0", " ")
+    phone = str(cfg.get("calfresh_irt_phone") or "(866) 663-3225")
+    url = str(cfg.get("calfresh_irt_url") or "https://benefitscal.com")
+    subject = (
+        f"CalFresh IRT crossed in {month_label}: "
+        f"${total / 100:,.2f} (limit ${limit / 100:,.2f})"
+    )
+    lines = [
+        f"Your tracked inflows for {month_label} reached ${total / 100:,.2f}, "
+        f"which is over the California CalFresh HH-of-1 Income Reporting Threshold "
+        f"of ${limit / 100:,.2f}/month.",
+        "",
+        f"If countable gross income really crossed ${limit / 100:,.2f}, report by {deadline}:",
+        f"  - Call Contra Costa County EHSD: {phone} (Mon-Fri 8:00 AM - 5:00 PM)",
+        f"  - Or report online: {url} (Report a Change)",
+        "",
+        "Quick sanity check before calling: exclude financial aid (AB 42 / ACL 26-16), "
+        "refunds, transfers, and personal-item sales below cost.",
+        "",
+        f"Counted deposits in {month_label}:",
+    ]
+    for d, amt, lbl in rows:
+        lines.append(f"  - {d}: ${amt / 100:,.2f} — {lbl}")
+    body = "\n".join(lines) + "\n"
+    return [
+        AlertEvent(
+            kind="calfresh_irt",
+            subject=subject,
+            body=body,
+            key=f"calfresh_irt|{period}",
+            payload={
+                "amount_cents": total,
+                "limit_cents": limit,
+                "month": period,
+                "deadline": deadline,
+                "phone": phone,
+                "url": url,
+                "count": len(rows),
             },
         )
     ]

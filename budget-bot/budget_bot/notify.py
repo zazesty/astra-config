@@ -22,6 +22,8 @@ PUSH_KINDS = frozenset(
         "xai_month",
     }
 )
+# Kinds that route to email automatically under channel="auto" (never Pushover)
+EMAIL_KINDS = frozenset({"calfresh_irt"})
 SMS_KINDS = PUSH_KINDS
 
 
@@ -197,7 +199,7 @@ def _send_alert_locked(
         ch == "auto" and event.kind in PUSH_KINDS
     )
     use_sms = ch == "sms"
-    use_email = ch == "email"
+    use_email = ch == "email" or (ch == "auto" and event.kind in EMAIL_KINDS)
     use_photon = ch == "photon"
 
     if not use_push and not use_sms and not use_email and not use_photon:
