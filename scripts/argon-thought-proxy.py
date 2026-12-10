@@ -582,7 +582,16 @@ class Handler(BaseHTTPRequestHandler):
                 model = str(parsed.get("model") or "unknown")
                 stream_req = bool(parsed.get("stream"))
                 parsed, real, sentinel = patch_body(parsed)
-                if real or sentinel:
+                effort_injected = False
+                if (
+                    "hydrogen" in model.lower()
+                    and "reasoning_effort" not in parsed
+                    and "reasoning" not in parsed
+                ):
+                    parsed = dict(parsed)
+                    parsed["reasoning_effort"] = "low"
+                    effort_injected = True
+                if real or sentinel or effort_injected:
                     body = json.dumps(parsed, ensure_ascii=False).encode()
         headers = {}
         for key, value in self.headers.items():
