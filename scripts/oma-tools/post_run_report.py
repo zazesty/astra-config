@@ -74,20 +74,51 @@ def parse_log(log_path: Path) -> dict[str, Any]:
     return {"status": "hard_failure", "reason": "no SUMMARY line in nightly log"}
 
 
-def has_open_oma_todo() -> bool:
+def list_open_oma_todo_ids(author_only: bool = False) -> list[str]:
     if not TODOS_JSON.exists():
-        return False
+        return []
+    ids: list[str] = []
     try:
         data = json.loads(TODOS_JSON.read_text(encoding="utf-8"))
         items = data.get("items", data) if isinstance(data, dict) else data
         for item in items:
-            if isinstance(item, dict) and item.get("status") == "open":
-                title = str(item.get("title", "")).lower()
-                if "oma-nightly" in title or "oma nightly" in title:
-                    return True
+            if not isinstance(item, dict) or item.get("status") != "open":
+                continue
+            title = str(item.get("title", "")).lower()
+            if "oma-nightly" not in title and "oma nightly" not in title:
+                continue
+            if author_only and str(item.get("author", "")).strip().lower() != "oma-nightly":
+                continue
+            tid = str(item.get("id", "")).strip()
+            if tid:
+                ids.append(tid)
     except Exception:
         pass
-    return False
+    return ids
+
+
+def has_open_oma_todo() -> bool:
+    return bool(list_open_oma_todo_ids(author_only=False))
+
+
+def close_open_oma_todos(date_str: str, solved: int, dry_run: bool = False) -> list[str]:
+    """Auto-close open oma-nightly-authored failure/0-solved todos once a run solves proofs."""
+    ids = list_open_oma_todo_ids(author_only=True)
+    if not ids:
+        return []
+    results: list[str] = []
+    note = f"Auto-closed by oma-post-run: {date_str} run solved {solved} proof(s)."
+    for tid in ids:
+        cmd = [str(STANDING_TODOS), "done", tid, "--note", note]
+        if dry_run:
+            results.append(f"dry_run_close_todo:{tid}")
+            continue
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20, check=False)
+        if proc.returncode == 0:
+            results.append(f"closed_todo:{tid}")
+        else:
+            results.append(f"close_todo_error:{tid}:{proc.stderr.strip()[:120]}")
+    return results
 
 
 def add_standing_todo(title: str, next_action: str, priority: int, dry_run: bool = False) -> str:
@@ -159,6 +190,7 @@ def evaluate_and_report(date_str: str, dry_run: bool = False) -> dict[str, Any]:
         )
         actions.append(send_photon(msg, dry_run=dry_run))
     elif res["solved"] >= 1:
+        actions.extend(close_open_oma_todos(date_str, res["solved"], dry_run=dry_run))
         est_pts = res["solved"] * 32
         msg = (
             f"OMA nightly ({date_str}): +{res['solved']} proofs (est. ~{est_pts} pts) — "

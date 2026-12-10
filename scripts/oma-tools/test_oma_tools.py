@@ -277,6 +277,53 @@ class TestResilienceFixes(unittest.TestCase):
         self.assertEqual(res["pts"], 287)
         self.assertIn("kaizen=added formalizer filter", res["detail"])
 
+    def test_post_run_auto_closes_oma_nightly_todos_on_success(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            todos_file = td_path / "standing-todos.json"
+            todos_file.write_text(
+                json.dumps(
+                    {
+                        "items": [
+                            {
+                                "id": "rework-oma-nightly-targeting-0-solved-on-163c0a",
+                                "title": "Rework oma-nightly targeting (0 solved on 2026-12-08)",
+                                "status": "open",
+                                "author": "oma-nightly",
+                            },
+                            {
+                                "id": "manual-oma-nightly-roadmap-123456",
+                                "title": "Upgrade oma-nightly VM tier",
+                                "status": "open",
+                                "author": "Gemini",
+                            },
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            log_file = td_path / "2026-12-09.log"
+            log_file.write_text(
+                "SUMMARY: total_solved=170 total_pts=170 | prs=27 | kaizen=ok\n",
+                encoding="utf-8",
+            )
+            captured = []
+
+            def fake_run(cmd, **kwargs):
+                captured.append(list(cmd))
+                return orchestrate.subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+            with mock.patch.object(post_run_report, "TODOS_JSON", todos_file), \
+                 mock.patch.object(post_run_report, "LOG_DIR", td_path), \
+                 mock.patch.object(post_run_report, "fetch_leaderboard_rank", return_value="rank 10/500"), \
+                 mock.patch.object(post_run_report, "send_photon", return_value="photon_ok:ok"), \
+                 mock.patch.object(post_run_report.subprocess, "run", side_effect=fake_run):
+                out = post_run_report.evaluate_and_report("2026-12-09")
+
+        self.assertIn("closed_todo:rework-oma-nightly-targeting-0-solved-on-163c0a", out["actions"])
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0][1:3], ["done", "rework-oma-nightly-targeting-0-solved-on-163c0a"])
+
 
 if __name__ == "__main__":
     unittest.main()
