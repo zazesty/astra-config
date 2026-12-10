@@ -48,6 +48,13 @@ try:
 except Exception:
     grok = "unknown"
 
+try:
+    argon_proxy = subprocess.check_output(
+        ["systemctl", "is-active", "grok-argon-proxy.service"], text=True
+    ).strip()
+except Exception:
+    argon_proxy = "unknown"
+
 hermes = {
     "state_dir": str(hermes_state),
     "config_present": (hermes_state / "config.json").is_file(),
@@ -152,6 +159,7 @@ doc = {
     },
     "services": {
         "grok_mcp": grok,
+        "grok_argon_proxy": argon_proxy,
         "restart_alert_present": Path("/root/.grok-mcp-restart.alert").is_file(),
     },
     "resources": {
