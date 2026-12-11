@@ -28,6 +28,7 @@ PIN_CACHE = STATE_DIR / "openrouter-pins.json"
 PIN_PENDING = STATE_DIR / "openrouter-pins.pending.json"
 TELEMETRY_MD = HOME / ".local/state/astra/vps-telemetry.md"
 STANDING_TODOS_SH = Path("/root/astra-config/scripts/standing-todos.sh")
+JOB_SCOUT_STATE_DIR = HOME / ".local/state/job-scout"
 
 ALERT_FILES = (
     HOME / ".astra-drift.alert",
@@ -316,6 +317,84 @@ def section_timers_and_cull_candidates() -> str:
     return "\n".join(lines)
 
 
+def section_job_scout(state_dir: Path = JOB_SCOUT_STATE_DIR) -> str:
+    """Read-only 7d Job Scout yield + Done/Skip/Snooze signal (never reads config.json)."""
+    metrics_p = state_dir / "metrics.jsonl"
+    state_p = state_dir / "state.json"
+    lines: list[str] = []
+
+    rows = []
+    if metrics_p.is_file():
+        for raw in metrics_p.read_text(encoding="utf-8", errors="replace").splitlines()[-14:]:
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                rows.append(json.loads(raw))
+            except Exception:
+                continue
+    recent = rows[-7:]
+    if not recent:
+        lines.append("No metrics.jsonl runs recorded yet (will populate starting next daily run).")
+    else:
+        counts = [int(r.get("selected_count", 0)) for r in recent]
+        low_days = [r.get("date", "?") for r in recent if int(r.get("selected_count", 0)) < 2]
+        src_agg: dict[str, dict[str, int]] = {}
+        for r in recent:
+            for src, st in (r.get("sources") or {}).items():
+                a = src_agg.setdefault(src, {"ok": 0, "err": 0, "hits": 0})
+                a["ok"] += int(st.get("ok", 0))
+                a["err"] += int(st.get("err", 0))
+                a["hits"] += int(st.get("hits", 0))
+        avg_cnt = sum(counts) / len(counts)
+        lines.append(
+            f"- Last {len(recent)} runs: avg {avg_cnt:.1f} items/day (min {min(counts)}, max {max(counts)}); "
+            f"under-2-item days: {', '.join(low_days) if low_days else 'none'}"
+        )
+        if src_agg:
+            src_parts = [
+                f"{s}: {v['hits']} hits ({v['ok']} ok / {v['err']} err)"
+                for s, v in sorted(src_agg.items())
+            ]
+            lines.append("- Source yield (7d): " + "; ".join(src_parts))
+            broken = [s for s, v in sorted(src_agg.items()) if v["err"] > 0]
+            if broken:
+                lines.append(f"- Scraper errors detected: {', '.join(broken)} (investigate selectors/endpoints)")
+
+    if state_p.is_file():
+        try:
+            st = json.loads(state_p.read_text(encoding="utf-8"))
+            items = (st.get("items") or {}).values()
+            by_kind: dict[str, dict[str, int]] = {}
+            by_src: dict[str, dict[str, int]] = {}
+            for it in items:
+                status = it.get("status") or "pending"
+                k = it.get("kind") or "unknown"
+                bk = by_kind.setdefault(k, {"done": 0, "skipped": 0, "snoozed": 0, "pending": 0})
+                bk[status] = bk.get(status, 0) + 1
+                if it.get("source"):
+                    bs = by_src.setdefault(it["source"], {"done": 0, "skipped": 0, "snoozed": 0, "pending": 0})
+                    bs[status] = bs.get(status, 0) + 1
+            if by_kind:
+                k_parts = [
+                    f"{k}({v['done']}d/{v['skipped']}sk/{v['snoozed']}sn/{v['pending']}p)"
+                    for k, v in sorted(by_kind.items())
+                ]
+                lines.append("- Action outcomes by kind (done/skip/snooze/pending): " + ", ".join(k_parts))
+            if by_src:
+                s_parts = [
+                    f"{s}({v['done']}d/{v['skipped']}sk/{v['snoozed']}sn/{v['pending']}p)"
+                    for s, v in sorted(by_src.items())
+                ]
+                lines.append("- Online outcomes by source: " + ", ".join(s_parts))
+        except Exception as exc:
+            lines.append(f"- state.json parse error: {exc}")
+    else:
+        lines.append("- state.json not found.")
+
+    return "\n".join(lines)
+
+
 def run_self_test() -> int:
     prev = {
         "x-ai/grok-4.7": {
@@ -362,6 +441,22 @@ def run_self_test() -> int:
         ack_openrouter_pins(cache, pending)
         after_ack = observe_openrouter_pins(changed, cache, pending)
         assert after_ack == ["No changes in pinned OpenRouter models/pricing vs prior snapshot."], after_ack
+
+        # Verify Job Scout telemetry summary
+        js_dir = d / "job-scout"
+        js_dir.mkdir()
+        (js_dir / "metrics.jsonl").write_text(
+            json.dumps({
+                "date": "2026-12-11",
+                "selected_count": 5,
+                "sources": {"craigslist": {"ok": 3, "err": 0, "hits": 4}, "greenhouse": {"ok": 10, "err": 1, "hits": 0}},
+            }) + "\n"
+        )
+        (js_dir / "state.json").write_text(
+            json.dumps({"items": {"cl-1": {"kind": "online", "source": "craigslist", "status": "done"}}})
+        )
+        js_summary = section_job_scout(js_dir)
+        assert "avg 5.0 items/day" in js_summary and "craigslist: 4 hits" in js_summary and "greenhouse" in js_summary, js_summary
     print("weekly-kaizen-preflight self-test passed")
     return 0
 
@@ -398,6 +493,9 @@ def main() -> int:
         "",
         "## 7. Timers & Cull Review Candidates",
         section_timers_and_cull_candidates(),
+        "",
+        "## 8. Job Scout Health & Yield (7d)",
+        section_job_scout(),
     ]
     print("\n".join(sections))
     return 0

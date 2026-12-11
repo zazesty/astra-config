@@ -41,102 +41,111 @@ check("sheet metal press brake Oakland included -> Machining",
       (scout.classify_job("Sheet Metal Press Brake Operator", "Oakland, CA", "Bay Fab") or {}).get("resume") == "Machining")
 check("mfg forklift San Leandro included -> Manufacturing",
       (scout.classify_job("Manufacturing Forklift Operator", "San Leandro, CA", "BioCo") or {}).get("resume") == "Manufacturing")
+check("metal service center forklift Hayward INCLUDED -> Manufacturing",
+      (scout.classify_job("Warehouse Forklift Operator", "Hayward, CA", "Bay Metal Service Center") or {}).get("resume") == "Manufacturing")
+check("Fremont core city included",
+      (scout.classify_job("Material Handler / Forklift", "Fremont, CA", "MedTech OEM") or {}).get("score", 0) >= 55)
+fork_score = (scout.classify_job("Forklift / Material Handler", "Hayward, CA", "Bay Fab") or {}).get("score", 0)
+helper_score = (scout.classify_job("Machine Shop Helper", "Hayward, CA", "Bay Fab") or {}).get("score", 0)
+cnc_op_score = (scout.classify_job("CNC Operator", "Hayward, CA", "Bay Fab") or {}).get("score", 0)
+check("priority: forklift/material handling > shop helper > CNC operator",
+      fork_score > helper_score > cnc_op_score > 0)
 check("CMM / QC inspector excluded",
       scout.classify_job("CMM Quality Control Inspector", "Hayward, CA", "MedCo") is None)
 check("electro-mechanical assembly excluded",
       scout.classify_job("Electro-Mechanical Assembler", "Emeryville, CA", "RoboCo") is None)
-check("metal service center fallback excluded",
-      scout.classify_job("Warehouse Forklift Operator", "Hayward, CA", "Bay Metal Service Center") is None)
 check("defense excluded",
       scout.classify_job("CNC Machinist", "Oakland, CA", "Lockheed Martin Defense") is None)
+check("ITAR shop excluded",
+      scout.classify_job("CNC Machinist", "Fremont, CA", "Acme ITAR Registered Precision") is None)
+check("3PL excluded",
+      scout.classify_job("Forklift Operator", "Oakland, CA", "FastTrack 3PL Logistics") is None)
 check("2nd shift excluded",
       scout.classify_job("CNC Operator - 2nd Shift", "Hayward, CA", "MedCo") is None)
 check("non-East-Bay excluded",
       scout.classify_job("CNC Machinist", "Austin, TX", "MedCo") is None)
 
-# 2. Weekday vs Saturday rules & Aerotek/PeopleReady never same day
+# 1b. Craigslist static HTML parsing
+sample_cl_html = """
+<li class="cl-static-search-result" title="Forklift Operator / Material Handler - 1st Shift">
+  <a href="https://www.craigslist.org/view/d/hayward-forklift-operator/abc123">
+    <div class="title">Forklift Operator / Material Handler - 1st Shift</div>
+    <div class="location">hayward / castro valley</div>
+  </a>
+</li>
+<li class="cl-static-search-result" title="Production Apprentice - SWING SHIFT">
+  <a href="https://www.craigslist.org/view/d/san-leandro-swing/def456">
+    <div class="location">san leandro</div>
+  </a>
+</li>
+"""
+cl_parsed = scout.parse_craigslist_html(sample_cl_html, "Craigslist East Bay (Mfg)")
+check("Craigslist parser keeps 1st-shift Hayward forklift and drops swing shift",
+      len(cl_parsed) == 1 and cl_parsed[0]["source"] == "craigslist" and "Forklift" in cl_parsed[0]["title"])
+
+# 2. Weekday (2..7 items, <=60m, no 1/day call cap) vs Weekend (0 calls/warm)
 fake_online = [
-    {"id": f"job-{i}", "kind": "online", "title": f"CNC Helper {i}", "company": "MedCo (Alameda)",
-     "action": "Apply", "resume": "Machining", "est_min": 5, "url": f"https://example.com/{i}", "score": 50 - i}
-    for i in range(8)
+    {"id": f"job-{i}", "kind": "online", "source": "craigslist", "title": f"Forklift Helper {i}",
+     "company": "MedCo (Alameda)", "action": "Apply", "resume": "Manufacturing",
+     "est_min": 6, "url": f"https://example.com/{i}", "score": 60 - i}
+    for i in range(10)
 ]
-fri = scout.now_pt("2026-12-04")  # Friday
-sat = scout.now_pt("2026-12-05")  # Saturday
+test_cfg = {"contacts": {"peopleready_name": "Robert Frye", "peopleready_phone": "510-237-9470", "aerotek_phone": "510-214-1551"}}
+fri = scout.now_pt("2026-12-11")  # Friday (before Dec 17 walk-in reminder)
+sat = scout.now_pt("2026-12-12")  # Saturday
+sun = scout.now_pt("2026-12-13")  # Sunday
+thu17 = scout.now_pt("2026-12-17")  # Thursday Dec 17 (walk-in reminder active)
 empty_state = {"schema": "job-scout/v1", "items": {}, "last_sent_ids": []}
 
-fri_items = scout.select_daily_items(fake_online, empty_state, fri)
+fri_items = scout.select_daily_items(fake_online, empty_state, fri, cfg=test_cfg)
 fri_ids = [i["id"] for i in fri_items]
-check("weekday hard cap <= 5 items", len(fri_items) <= 5)
-check("weekday <= 30 min", sum(i["est_min"] for i in fri_items) <= 30)
-check("weekday includes at most 1 warm/call lead", sum(1 for i in fri_items if i["kind"] in ("warm", "call")) == 1)
-check("Aerotek and PeopleReady never same day",
-      not ("warm-aerotek" in fri_ids and "warm-peopleready" in fri_ids))
+check("weekday hard cap <= 7 items", 2 <= len(fri_items) <= 7)
+check("weekday <= 60 min", sum(i["est_min"] for i in fri_items) <= 60)
+check("weekday includes Aerotek lookup, PeopleReady screen, Express onboard (CEG waits for Frye screen)",
+      {"setup-aerotek-phone", "setup-peopleready-screen", "setup-express-onboard"}.issubset(set(fri_ids))
+      and "setup-ceg-onboard" not in fri_ids and "setup-peopleready-onboard" not in fri_ids)
+check("walk-in reminder NOT shown before Dec 17", "reminder-walkins-2026-12-17" not in fri_ids)
 
-sat_items = scout.select_daily_items(fake_online, empty_state, sat)
-check("Saturday has 0 calls / warm leads", all(i["kind"] == "online" for i in sat_items))
-check("Saturday hard cap <= 5 items", len(sat_items) == 5)
+thu17_items = scout.select_daily_items(fake_online, empty_state, thu17, cfg=test_cfg)
+check("walk-in reminder shown starting Dec 17",
+      any(i["id"] == "reminder-walkins-2026-12-17" for i in thu17_items))
 
-# 2a. Minimum 2 distinct concrete actions & honest fallbacks when no/low ATS matches
-sun = scout.now_pt("2026-12-06")  # Sunday
+sat_items = scout.select_daily_items(fake_online, empty_state, sat, cfg=test_cfg)
+check("Saturday has 0 phone calls / warm leads",
+      all(i["kind"] not in ("call", "warm") and not i.get("weekday_only") for i in sat_items))
+check("Saturday cap <= 7 items and <= 60 min",
+      2 <= len(sat_items) <= 7 and sum(i["est_min"] for i in sat_items) <= 60)
 
-fri_no_ats = scout.select_daily_items([], empty_state, fri)
-fri_no_ats_ids = [i["id"] for i in fri_no_ats]
-check("weekday with 0 ATS matches returns >= 2 items", len(fri_no_ats) >= 2)
-check("weekday with 0 ATS matches has distinct IDs", len(set(fri_no_ats_ids)) == len(fri_no_ats_ids))
-check("weekday with 0 ATS matches includes due recruiter follow-up", any(i["kind"] == "warm" for i in fri_no_ats))
-check("weekday with 0 ATS matches has at most 1 warm/call lead", sum(1 for i in fri_no_ats if i["kind"] in ("warm", "call")) <= 1)
-check("weekday with 0 ATS matches <= 30 min", sum(i["est_min"] for i in fri_no_ats) <= 30)
+# 2a. Weekday with 0 online matches fills multiple named calls (NO 1/day cap, NO vague fallbacks)
+fri_no_online = scout.select_daily_items([], empty_state, fri, setup_tasks=[], warm_leads=[], cfg=test_cfg)
+check("weekday with 0 online matches fills multiple named calls (no 1/day cap)",
+      len(fri_no_online) == 7 and sum(1 for i in fri_no_online if i["kind"] == "call") == 7)
+check("weekday with 0 online matches <= 60 min", sum(i["est_min"] for i in fri_no_online) <= 60)
+check("all shop call items have phone and verbatim script",
+      all(i.get("phone") and i.get("script") for i in fri_no_online if i["kind"] == "call"))
+check("no vague fallback items", all(i["kind"] != "fallback" for i in fri_no_online))
 
-# Weekday when warm leads are skipped and 0 ATS matches: shop target + distinct fallback (no duplicate Penumbra)
-no_warm_state = {
-    "schema": "job-scout/v1",
-    "items": {
-        "warm-aerotek": {"status": "skipped", "acted_at": "2026-12-04T18:00:00Z"},
-        "warm-peopleready": {"status": "skipped", "acted_at": "2026-12-04T18:00:00Z"},
-    },
-    "last_sent_ids": [],
-}
-fri_shop_only = scout.select_daily_items([], no_warm_state, fri)
-fri_shop_ids = [i["id"] for i in fri_shop_only]
-check("weekday shop+fallback returns >= 2 distinct items", len(fri_shop_only) >= 2 and len(set(fri_shop_ids)) == len(fri_shop_ids))
-check("weekday shop-penumbra does not pair with fallback-penumbra-portal",
-      not ("shop-penumbra-alameda" in fri_shop_ids and "fallback-penumbra-portal" in fri_shop_ids))
+wed = scout.now_pt("2026-12-16")  # Wednesday
+wed_items = scout.select_daily_items(fake_online, empty_state, wed, cfg=test_cfg)
+check("Wednesday behaves as normal weekday (2..7 items, <=60m)",
+      2 <= len(wed_items) <= 7 and sum(i["est_min"] for i in wed_items) <= 60)
 
-# Saturday and Sunday with 0 ATS matches -> >= 2 distinct concrete fallbacks, 0 warm/call leads
-sat_no_ats = scout.select_daily_items([], empty_state, sat)
-sun_no_ats = scout.select_daily_items([], empty_state, sun)
-check("Saturday with 0 ATS matches returns >= 2 distinct items", len(sat_no_ats) >= 2 and len({i["id"] for i in sat_no_ats}) == len(sat_no_ats))
-check("Saturday with 0 ATS matches has 0 warm/call leads", all(i["kind"] not in ("warm", "call") for i in sat_no_ats))
-check("Sunday with 0 ATS matches returns >= 2 distinct items", len(sun_no_ats) >= 2 and len({i["id"] for i in sun_no_ats}) == len(sun_no_ats))
-check("Sunday with 0 ATS matches has 0 warm/call leads", all(i["kind"] not in ("warm", "call") for i in sun_no_ats))
-
-# Saturday with 1 ATS match -> 1 online + 1 fallback = 2 distinct items
-sat_one_ats = scout.select_daily_items(fake_online[:1], empty_state, sat)
-check("Saturday with 1 ATS match tops up to >= 2 items", len(sat_one_ats) == 2 and sat_one_ats[0]["id"] == "job-0" and sat_one_ats[1]["kind"] == "fallback")
-
-# Floor holds even when all fallbacks were recently done/skipped
-exhausted_fb_state = {
-    "schema": "job-scout/v1",
-    "items": {
-        fb["id"]: {"status": "done", "acted_at": "2026-12-05T15:00:00Z"}
-        for fb in scout.DEFAULT_FALLBACK_ACTIONS
-    },
-    "last_sent_ids": [],
-}
-sun_exhausted = scout.select_daily_items([], exhausted_fb_state, sun)
-check("Sunday still returns >= 2 distinct items when fallbacks recently done", len(sun_exhausted) >= 2 and len({i["id"] for i in sun_exhausted}) == len(sun_exhausted))
-
-wed = scout.now_pt("2026-12-09")  # Wednesday
-check("Wednesday select_daily_items returns 0 items", scout.select_daily_items(fake_online, empty_state, wed) == [])
-_orig_fetch = scout.fetch_online_jobs
-_orig_send = scout.send_resend_email
-try:
-    scout.fetch_online_jobs = lambda _dt: (_ for _ in ()).throw(AssertionError("should not fetch on Wed"))
-    scout.send_resend_email = lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not send on Wed"))
-    check("Wednesday run_daily skips without fetching or sending", scout.run_daily(dry_run=False, override_date="2026-12-09") == 0)
-finally:
-    scout.fetch_online_jobs = _orig_fetch
-    scout.send_resend_email = _orig_send
+# 2a-bis. ~60% Pri A / ~40% Pri B mix, Pri C overflow-only
+mixed_online = (
+    [{"id": f"a-{i}", "kind": "online", "tier": "A", "title": f"Forklift {i}", "company": "Co",
+      "action": "Apply", "resume": "Manufacturing", "est_min": 6, "url": f"https://ex.com/a{i}", "score": 80 - i} for i in range(5)]
+    + [{"id": f"b-{i}", "kind": "online", "tier": "B", "title": f"Shop Helper {i}", "company": "Co",
+        "action": "Apply", "resume": "Machining", "est_min": 6, "url": f"https://ex.com/b{i}", "score": 70 - i} for i in range(5)]
+    + [{"id": f"c-{i}", "kind": "online", "tier": "C", "title": f"CNC Operator {i}", "company": "Co",
+        "action": "Apply", "resume": "Machining", "est_min": 6, "url": f"https://ex.com/c{i}", "score": 50 - i} for i in range(3)]
+)
+mixed_pick = scout.select_daily_items(mixed_online, empty_state, sat, setup_tasks=[], warm_leads=[], shop_targets=[])
+tier_counts = {t: sum(1 for i in mixed_pick if i.get("tier") == t) for t in ("A", "B", "C")}
+check("7-item A/B/C pool picks 4A + 3B + 0C (C overflow-only)",
+      tier_counts == {"A": 4, "B": 3, "C": 0})
+c_overflow_pick = scout.select_daily_items(mixed_online[:2] + mixed_online[5:6] + mixed_online[10:], empty_state, sat, setup_tasks=[], warm_leads=[], shop_targets=[])
+check("Pri C appears only as overflow when A+B < 7",
+      sum(1 for i in c_overflow_pick if i.get("tier") == "C") == 3 and len(c_overflow_pick) == 6)
 
 # 2b. Snooze eligibility rules (delayed until not-before date, subject to usual email rules)
 mon = scout.now_pt("2026-12-07")  # Monday
@@ -144,6 +153,9 @@ tue = scout.now_pt("2026-12-08")  # Tuesday
 snoozed_state = {
     "schema": "job-scout/v1",
     "items": {
+        "setup-aerotek-phone": {"status": "done", "acted_at": "2026-12-01T18:00:00Z"},
+        "setup-peopleready-screen": {"status": "done", "acted_at": "2026-12-01T18:00:00Z"},
+        "setup-express-onboard": {"status": "done", "acted_at": "2026-12-01T18:00:00Z"},
         "warm-aerotek": {"status": "snoozed", "snooze_until": "2026-12-08", "acted_at": "2026-12-04T18:00:00Z"},
         "job-0": {"status": "snoozed", "snooze_until": "2026-12-08", "acted_at": "2026-12-04T18:00:00Z"},
     },
@@ -155,34 +167,41 @@ check("snoozed warm-aerotek excluded before snooze_until", "warm-aerotek" not in
 check("snoozed job-0 excluded before snooze_until", "job-0" not in mon_ids)
 
 # On Tuesday (2026-12-08), snooze_until is reached; both become eligible
-# Make warm-peopleready skipped so warm-aerotek is the top warm candidate
 snoozed_state_tue = {
     "schema": "job-scout/v1",
     "items": {
+        "setup-aerotek-phone": {"status": "done", "acted_at": "2026-12-01T18:00:00Z"},
+        "setup-peopleready-screen": {"status": "done", "acted_at": "2026-12-01T18:00:00Z"},
+        "setup-express-onboard": {"status": "done", "acted_at": "2026-12-01T18:00:00Z"},
         "warm-aerotek": {"status": "snoozed", "snooze_until": "2026-12-08", "acted_at": "2026-12-04T18:00:00Z"},
-        "warm-peopleready": {"status": "skipped", "acted_at": "2026-12-04T18:00:00Z"},
         "job-0": {"status": "snoozed", "snooze_until": "2026-12-08", "acted_at": "2026-12-04T18:00:00Z"},
     },
     "last_sent_ids": [],
 }
-tue_items = scout.select_daily_items(fake_online, snoozed_state_tue, tue)
+tue_items = scout.select_daily_items(fake_online, snoozed_state_tue, tue, cfg=test_cfg)
 tue_ids = [i["id"] for i in tue_items]
 check("snoozed warm-aerotek eligible on snooze_until", "warm-aerotek" in tue_ids)
 check("snoozed job-0 eligible on snooze_until", "job-0" in tue_ids)
 
-# Even if snooze_until is reached on Wednesday, Wednesday no-send still applies
+# Snooze reaching snooze_until on Wednesday makes the item eligible
 snoozed_wed_state = {
     "schema": "job-scout/v1",
     "items": {
-        "warm-aerotek": {"status": "snoozed", "snooze_until": "2026-12-09", "acted_at": "2026-12-04T18:00:00Z"},
+        "setup-aerotek-phone": {"status": "done", "acted_at": "2026-12-01T18:00:00Z"},
+        "setup-peopleready-screen": {"status": "done", "acted_at": "2026-12-01T18:00:00Z"},
+        "setup-express-onboard": {"status": "done", "acted_at": "2026-12-01T18:00:00Z"},
+        "warm-aerotek": {"status": "snoozed", "snooze_until": "2026-12-16", "acted_at": "2026-12-04T18:00:00Z"},
     },
     "last_sent_ids": [],
 }
-check("Wednesday no-send overrides snooze_until", scout.select_daily_items(fake_online, snoozed_wed_state, wed) == [])
+wed_snoozed_ids = [i["id"] for i in scout.select_daily_items(fake_online, snoozed_wed_state, wed, cfg=test_cfg)]
+check("Wednesday snooze_until makes warm-aerotek eligible", "warm-aerotek" in wed_snoozed_ids)
 
-# 3. Email rendering: no status/progress report, has one-click Done/Snooze/Skip links
+# 3. Email rendering: no status/progress report, has tel: links, verbatim script, Done/Snooze/Skip links
 cfg = scout.load_or_init_config()
 subj, html_body, text_body = scout.render_email(fri_items, cfg, fri)
+check("email has clickable tel: link", 'href="tel:5102379470"' in html_body)
+check("email has verbatim Say: script", "<strong>Say:</strong>" in html_body and 'Say: "' in text_body)
 check("email has Done links", ">Done</a>" in html_body and "/act?" in html_body)
 check("email has Snooze links", ">Snooze</a>" in html_body and "/snooze?" in html_body)
 check("email has Skip links", ">Skip</a>" in html_body)
@@ -279,6 +298,63 @@ try:
         check("undo from snoozed returns 200", r.status == 200)
     st_undone = scout.load_state()["items"][target_id]
     check("undo cleared snooze_until", st_undone.get("status") == "pending" and "snooze_until" not in st_undone)
+
+    # 6. Notes form GET/POST (pen & paper -> Log answers -> check back tomorrow or Skip)
+    pr_id = "setup-peopleready-screen"
+    check("email reminds pen and paper + Log answers link",
+          "pen and paper" in html_body.lower() and ">Log answers</a>" in html_body and "/notes?" in html_body)
+    with urllib.request.urlopen(scout.notes_url(local_cfg, pr_id)) as r:
+        nbody = r.read().decode()
+        check("notes GET renders textarea and outcome radios",
+              r.status == 200 and 'name="notes"' in nbody and 'value="keep_open"' in nbody)
+
+    notes_sig = scout.sign_token(cfg["hmac_secret"], f"{pr_id}:notes")
+    keep_data = urllib.parse.urlencode({
+        "id": pr_id, "sig": notes_sig, "notes": "Left voicemail; said call back 10am", "outcome": "keep_open"
+    }).encode()
+    with urllib.request.urlopen(urllib.request.Request(f"{base}{cfg['funnel_path']}/notes", data=keep_data, method="POST")) as r:
+        kbody = r.read().decode()
+        check("notes POST keep_open returns 200 + banner", r.status == 200 and "check back tomorrow" in kbody)
+    pr_st = scout.load_state()["items"][pr_id]
+    check("notes saved and item stays pending",
+          pr_st.get("status") == "pending" and "Left voicemail" in (pr_st.get("notes") or ""))
+
+    # Saved notes carry into next day's email
+    next_items = scout.select_daily_items([], scout.load_state(), fri, cfg=test_cfg)
+    _, next_html, _ = scout.render_email(next_items, cfg, fri)
+    check("saved notes surface in next day's email", "Left voicemail" in next_html)
+
+    skip_data = urllib.parse.urlencode({
+        "id": pr_id, "sig": notes_sig, "notes": "Only day-labor JobStack shifts", "outcome": "skip"
+    }).encode()
+    with urllib.request.urlopen(urllib.request.Request(f"{base}{cfg['funnel_path']}/notes", data=skip_data, method="POST")) as r:
+        check("notes POST skip returns 200", r.status == 200)
+    pr_st2 = scout.load_state()["items"][pr_id]
+    check("notes POST skip marks item skipped with notes",
+          pr_st2.get("status") == "skipped" and "Only day-labor" in (pr_st2.get("notes") or ""))
+
+    # 7. AI auto-evaluate (ABORT -> promotes CEG; PASS -> activates PeopleReady onboard & hides CEG)
+    _orig_eval = scout.evaluate_peopleready_answers
+    try:
+        scout.evaluate_peopleready_answers = lambda _n: {"verdict": "ABORT", "reason": "Day-labor only"}
+        auto_abort = urllib.parse.urlencode({"id": pr_id, "sig": notes_sig, "notes": "just sign up on JobStack", "outcome": "auto"}).encode()
+        with urllib.request.urlopen(urllib.request.Request(f"{base}{cfg['funnel_path']}/notes", data=auto_abort, method="POST")) as r:
+            abody = r.read().decode()
+            check("AI ABORT banner promotes CEG", r.status == 200 and "Certified Employment Group" in abody)
+        after_abort_ids = [i["id"] for i in scout.select_daily_items([], scout.load_state(), fri, cfg=test_cfg)]
+        check("AI ABORT promotes setup-ceg-onboard and hides setup-peopleready-onboard",
+              "setup-ceg-onboard" in after_abort_ids and "setup-peopleready-onboard" not in after_abort_ids)
+
+        scout.evaluate_peopleready_answers = lambda _n: {"verdict": "PASS", "reason": "Confirmed steady M-F metal shop forklift 6am-2:30pm"}
+        auto_pass = urllib.parse.urlencode({"id": pr_id, "sig": notes_sig, "notes": "steady 6am-2:30pm Hayward metal shop $26/hr temp-to-hire", "outcome": "auto"}).encode()
+        with urllib.request.urlopen(urllib.request.Request(f"{base}{cfg['funnel_path']}/notes", data=auto_pass, method="POST")) as r:
+            pbody = r.read().decode()
+            check("AI PASS banner activates PeopleReady", r.status == 200 and "PASS" in pbody)
+        after_pass_ids = [i["id"] for i in scout.select_daily_items([], scout.load_state(), fri, cfg=test_cfg)]
+        check("AI PASS activates setup-peopleready-onboard and keeps CEG hidden",
+              "setup-peopleready-onboard" in after_pass_ids and "setup-ceg-onboard" not in after_pass_ids)
+    finally:
+        scout.evaluate_peopleready_answers = _orig_eval
 finally:
     httpd.shutdown()
 

@@ -53,7 +53,15 @@ def render_checklist_page(cfg: dict, state: dict, banner: str = "", undo_url: st
             d_u = html.escape(scout.action_url(cfg, iid, "done"))
             z_u = html.escape(scout.snooze_url(cfg, iid))
             s_u = html.escape(scout.action_url(cfg, iid, "skip"))
+            n_btn = ""
+            if it.get("notes_form"):
+                n_u = html.escape(scout.notes_url(cfg, iid))
+                n_btn = (
+                    f'<a href="{n_u}" style="display:inline-block;padding:6px 14px;background:#1a73e8;color:#fff;'
+                    f'text-decoration:none;border-radius:4px;margin-right:8px;">Log answers</a>'
+                )
             btns = (
+                f'{n_btn}'
                 f'<a href="{d_u}" style="display:inline-block;padding:6px 14px;background:#188038;color:#fff;'
                 f'text-decoration:none;border-radius:4px;margin-right:8px;">Done</a>'
                 f'<a href="{z_u}" style="display:inline-block;padding:6px 14px;background:#fef7e0;color:#b06000;'
@@ -114,6 +122,52 @@ def render_snooze_page(cfg: dict, iid: str, it: dict, sig: str, error: str = "")
            style="padding:8px 10px;font-size:15px;border:1px solid #dadce0;border-radius:4px;margin-bottom:14px;">
     <div>
       <button type="submit" style="padding:8px 16px;background:#b06000;color:#fff;border:none;border-radius:4px;font-size:14px;cursor:pointer;margin-right:10px;">Snooze</button>
+      <a href="{chk_u}" style="color:#555;font-size:14px;text-decoration:none;">Cancel</a>
+    </div>
+  </form>
+</body></html>"""
+
+
+def render_notes_page(cfg: dict, iid: str, it: dict, sig: str, error: str = "") -> str:
+    title_e = html.escape(it.get("title", iid))
+    comp_e = html.escape(it.get("company", ""))
+    script_e = html.escape(it.get("script") or "")
+    existing_e = html.escape(it.get("notes") or "")
+    chk_u = html.escape(scout.checklist_url(cfg))
+    err_html = (
+        f'<div style="padding:10px 14px;background:#fce8e6;color:#c5221f;border-radius:6px;margin-bottom:16px;">'
+        f'{html.escape(error)}</div>'
+        if error
+        else ""
+    )
+    script_box = (
+        f'<div style="font-size:13px;background:#f8f9fa;border-left:3px solid #1a73e8;padding:8px 10px;margin:0 0 14px 0;">'
+        f'<strong>Questions:</strong> {script_e}</div>'
+        if script_e
+        else ""
+    )
+    return f"""<!doctype html>
+<html><head><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Log Answers</title></head>
+<body style="font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;max-width:560px;margin:0 auto;padding:18px;color:#202124;">
+  {err_html}
+  <h3 style="margin-top:0;">Log Answers &amp; Status</h3>
+  <p style="margin:0 0 12px 0;"><strong>{title_e}</strong> <span style="color:#555;">— {comp_e}</span></p>
+  {script_box}
+  <form method="POST">
+    <input type="hidden" name="id" value="{html.escape(iid)}">
+    <input type="hidden" name="sig" value="{html.escape(sig)}">
+    <label for="notes" style="display:block;font-size:14px;font-weight:600;margin-bottom:6px;">What did he say? (roles/facility, steady M–F vs JobStack day-labor, pay &amp; end time)</label>
+    <textarea id="notes" name="notes" rows="5" placeholder="Paste or type notes from your call..."
+              style="width:100%;box-sizing:border-box;padding:8px 10px;font-size:14px;border:1px solid #dadce0;border-radius:4px;margin-bottom:12px;">{existing_e}</textarea>
+    <div style="font-size:14px;margin-bottom:14px;">
+      <label style="display:block;margin-bottom:6px;"><strong><input type="radio" name="outcome" value="auto" checked> Let AI evaluate &amp; decide (PASS → PeopleReady; else ABORT → promote CEG)</strong></label>
+      <label style="display:block;margin-bottom:6px;color:#555;"><input type="radio" name="outcome" value="keep_open"> Manual: save notes &amp; keep open (check back tomorrow)</label>
+      <label style="display:block;margin-bottom:6px;color:#555;"><input type="radio" name="outcome" value="done"> Manual: PASS PeopleReady</label>
+      <label style="display:block;color:#555;"><input type="radio" name="outcome" value="skip"> Manual: ABORT PeopleReady &amp; promote CEG</label>
+    </div>
+    <div>
+      <button type="submit" style="padding:8px 16px;background:#1a73e8;color:#fff;border:none;border-radius:4px;font-size:14px;cursor:pointer;margin-right:10px;">Submit &amp; Decide</button>
       <a href="{chk_u}" style="color:#555;font-size:14px;text-decoration:none;">Cancel</a>
     </div>
   </form>
@@ -226,6 +280,27 @@ def make_handler(cfg: dict):
                 self._send(200, render_snooze_page(cfg, iid, it, sig))
                 return
 
+            if rel == "/notes":
+                iid = (qs.get("id") or [""])[0]
+                sig = (qs.get("sig") or [""])[0]
+                if not iid:
+                    self._send(400, "Bad request", "text/plain")
+                    return
+                if not scout.verify_token(cfg["hmac_secret"], f"{iid}:notes", sig):
+                    self._send(403, "Forbidden", "text/plain")
+                    return
+                if is_prefetch(self.headers):
+                    self._send(204, "", "text/plain")
+                    return
+                with scout.state_lock():
+                    state = scout.load_state()
+                    it = state.get("items", {}).get(iid)
+                if not it:
+                    self._send(404, "Item not found", "text/plain")
+                    return
+                self._send(200, render_notes_page(cfg, iid, it, sig))
+                return
+
             self._send(404, "Not found", "text/plain")
 
         def do_POST(self):
@@ -234,7 +309,7 @@ def make_handler(cfg: dict):
             qs = urllib.parse.parse_qs(parsed.query)
             rel = path[len(mount):] if path.startswith(mount) else path
 
-            if rel != "/snooze":
+            if rel not in ("/snooze", "/notes"):
                 self._send(404, "Not found", "text/plain")
                 return
 
@@ -243,11 +318,59 @@ def make_handler(cfg: dict):
             except ValueError:
                 self._send(400, "Bad request", "text/plain")
                 return
-            if length < 0 or length > 4096:
+            if length < 0 or length > 8192:
                 self._send(400, "Bad request", "text/plain")
                 return
             raw = self.rfile.read(length).decode("utf-8", errors="replace")
             form = urllib.parse.parse_qs(raw)
+
+            if rel == "/notes":
+                iid = (form.get("id") or qs.get("id") or [""])[0]
+                sig = (form.get("sig") or qs.get("sig") or [""])[0]
+                notes = (form.get("notes") or [""])[0].strip()[:4000]
+                outcome = (form.get("outcome") or ["auto"])[0]
+                if not iid or outcome not in ("auto", "keep_open", "done", "skip"):
+                    self._send(400, "Bad request", "text/plain")
+                    return
+                if not scout.verify_token(cfg["hmac_secret"], f"{iid}:notes", sig):
+                    self._send(403, "Forbidden", "text/plain")
+                    return
+                eval_res = None
+                if outcome == "auto":
+                    eval_res = scout.evaluate_peopleready_answers(notes)
+                    v = eval_res.get("verdict")
+                    outcome = "done" if v == "PASS" else ("skip" if v == "ABORT" else "keep_open")
+
+                with scout.state_lock():
+                    state = scout.load_state()
+                    it = state.get("items", {}).get(iid)
+                    if not it:
+                        self._send(404, "Item not found", "text/plain")
+                        return
+                    ts = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    it["notes"] = notes
+                    it["notes_updated_at"] = ts
+                    if eval_res:
+                        it["ai_verdict"] = eval_res.get("verdict")
+                        it["ai_reason"] = eval_res.get("reason")
+                    reason_txt = f" — {eval_res['reason']}" if eval_res and eval_res.get("reason") else ""
+                    if outcome == "done":
+                        it["status"] = "done"
+                        it["acted_at"] = ts
+                        it.pop("snooze_until", None)
+                        banner = f"PASS → Go with PeopleReady (JobStack + I-9 queued tomorrow){reason_txt}"
+                    elif outcome == "skip":
+                        it["status"] = "skipped"
+                        it["acted_at"] = ts
+                        it.pop("snooze_until", None)
+                        banner = f"ABORT PeopleReady → Certified Employment Group (Emeryville 510-420-3747) promoted as Staffer #2{reason_txt}"
+                    else:
+                        it["status"] = "pending"
+                        banner = f"Saved notes (will check back tomorrow){reason_txt}"
+                    scout.save_state(state)
+                undo_u = scout.action_url(cfg, iid, "undo") if outcome != "keep_open" else ""
+                self._send(200, render_checklist_page(cfg, state, banner=banner, undo_url=undo_u))
+                return
 
             iid = (form.get("id") or qs.get("id") or [""])[0]
             sig = (form.get("sig") or qs.get("sig") or [""])[0]
