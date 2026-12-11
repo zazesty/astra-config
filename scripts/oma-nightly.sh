@@ -3,11 +3,11 @@
 #
 # Schedule: 00:30 PT daily (02:30 CT in northcentralus / 08:30 UTC — off-peak for
 # both Azure northcentralus and global GitHub traffic).
-# Timing budget (2026-12-08, Pure Neon Medium + Self-Healing Sync + Self-Kaizen):
+# Timing budget (2026-12-11, Pure Neon Medium + Self-Healing Sync + Self-Kaizen):
 #   - Pre-flight: self-healing shallow sync of upstream/main (auto-reclone if bloated/stuck)
-#   - 1h12m (1.2h) active problem-solving (00:30 -> 01:42 PT) with full toolkit & adaptive scouting
-#   - ~23m wrap-up + mandatory 1-item Kaizen commit to ~/oma-kaizen/ (--print-timeout 1h35m)
-#   - 1h50m outer timeout (110m -> 02:20 PT) + EXIT trap deallocates lean-dev
+#   - 1h30m (1.5h) active problem-solving (00:30 -> 02:00 PT) with full toolkit & adaptive scouting
+#   - ~25m wrap-up + mandatory 1-item Kaizen commit to ~/oma-kaizen/ (--print-timeout 1h55m)
+#   - 2h10m outer timeout (130m -> 02:40 PT) + EXIT trap deallocates lean-dev
 #   - 04:30 PT Azure auto-shutdown (shutdown-computevm-lean-dev) as dead-man's switch
 #
 # Output: local log only (~/.local/state/oma-nightly/YYYY-MM-DD.log). No email / Pushover.
@@ -154,7 +154,7 @@ echo "[sync] HEAD=$(git log -1 --format='%h %ci %s') git_size=$(du -sh .git | aw
 SYNC_EOF
 
 START_EPOCH=$(date +%s)
-WRAP_EPOCH=$((START_EPOCH + 4320)) # +1.2h (72m) active problem-solving
+WRAP_EPOCH=$((START_EPOCH + 5400)) # +1.5h (90m) active problem-solving
 WRAP_TIME=$(date -d "@$WRAP_EPOCH" "+%H:%M %Z")
 TODAY=$(date +%F)
 
@@ -183,12 +183,12 @@ You are running an autonomous nightly high-yield OMA session on Gemini 4 Neon Me
    \`SUMMARY: total_solved=<N> total_pts=<P> | prs=<K> | kaizen=<1-line summary of tonight's kaizen commit>\`
 EOF
 
-echo "[$(date -Is)] Launching agy (gemini-4-neon-medium, wrap-up+kaizen cue at $WRAP_TIME, print-timeout 1h35m)..."
+echo "[$(date -Is)] Launching agy (gemini-4-neon-medium, wrap-up+kaizen cue at $WRAP_TIME, print-timeout 1h55m)..."
 set +e
-timeout 110m /root/astra-config/scripts/agy-wrapper.sh \
+timeout 130m /root/astra-config/scripts/agy-wrapper.sh \
     -p "$PROMPT" \
     --model gemini-4-neon-medium \
-    --print-timeout 1h35m \
+    --print-timeout 1h55m \
     --output-format text
 AGY_RC=$?
 set -e

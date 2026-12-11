@@ -7,6 +7,6 @@ Wants=network-online.target
 Type=oneshot
 User=root
 WorkingDirectory=/root
-ExecStart=/usr/bin/python3 /root/astra-config/scripts/oma-weekly-report.py --since 2026-12-04
+ExecStart=/usr/bin/python3 /root/astra-config/scripts/oma-weekly-report.py --since 2026-12-13 --calibration-min-free 15
 StandardOutput=journal
 StandardError=journal

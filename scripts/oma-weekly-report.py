@@ -88,7 +88,7 @@ def fetch_github_prs():
     return prs, None
 
 
-def build_report(since_date):
+def build_report(since_date, calibration_min_free=None):
     log_paths = sorted(glob.glob(os.path.join(LOG_DIR, "*.log")))
     runs = [parse_log(p) for p in log_paths if os.path.basename(p).replace(".log", "") >= since_date]
 
@@ -141,6 +141,14 @@ def build_report(since_date):
             if len(new_prs) > 15:
                 lines.append(f"  ... and {len(new_prs) - 15} more")
 
+    if calibration_min_free is not None:
+        lines.append("")
+        lines.append("This is a one-time email for calibration purposes.")
+        lines.append(
+            f"Please confirm your weekly usage has at least {calibration_min_free}% free "
+            "- if so, do nothing; else decrease oma-nightly run durations."
+        )
+
     subject = "Azure lean-dev / OMA weekly summary"
     if timeout_failures or (runs and not real_runs):
         subject += " [ACTION NEEDED: nightly runs failed]"
@@ -154,9 +162,15 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true", help="Print email instead of sending")
     ap.add_argument("--since", default="2026-12-04", help="Start date YYYY-MM-DD (inclusive)")
+    ap.add_argument(
+        "--calibration-min-free",
+        type=int,
+        default=None,
+        help="Append one-time calibration reminder checking for at least N%% weekly quota free",
+    )
     args = ap.parse_args()
 
-    subject, body = build_report(args.since)
+    subject, body = build_report(args.since, calibration_min_free=args.calibration_min_free)
     if args.dry_run:
         print(f"SUBJECT: {subject}\n")
         print(body)
