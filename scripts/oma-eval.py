@@ -780,7 +780,7 @@ def notify_completion():
             with metrics.open() as stream:
                 last = deque(stream, maxlen=2)
             if last:
-                record = json.loads(last[0])
+                record = json.loads(last[-1])
                 if not record.get("invocation") or record["invocation"] == invocation:
                     summary = record
                     if len(last) == 2:

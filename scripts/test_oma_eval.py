@@ -1,12 +1,14 @@
 """Regression tests for evidence, retries and publication in the evaluator."""
 import importlib.util
 import json
+import os
+import sys
 import tempfile
 import unittest
 from email.message import Message
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
 
@@ -147,6 +149,34 @@ class EvaluatorTests(unittest.TestCase):
                     self.assertEqual(json.loads(ledger.read_text())["mo-2"]["label_confirmed"], bool(labels))
                 else:
                     self.assertEqual(result["verified_draft"], FINDING)
+
+    def test_completion_uses_current_invocation_and_compares_previous_run(self):
+        previous = {"reviewed": 18, "elapsed_seconds": 3169}
+        current = {
+            "invocation": "test-rerun", "reviewed": 20, "elapsed_seconds": 3114,
+            "substantive": 8, "failures": [], "batch_usage": [], "rate_limits": [],
+            "candidate_results": {}, "publication": [{"status": "review_label_permission_missing"}],
+        }
+        sender = Mock(return_value=(True, "test"))
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            (state / "metrics.jsonl").write_text(json.dumps(previous) + "\n" + json.dumps(current) + "\n")
+            service_start = str(int((evaluator.time.monotonic() - 60) * 1_000_000))
+            with (
+                patch.object(evaluator, "STATE", state),
+                patch.object(evaluator.subprocess, "check_output", return_value=service_start),
+                patch.dict(sys.modules, {"budget_bot.photon_asks": SimpleNamespace(send_photon_text=sender)}),
+                patch.dict(os.environ, {"INVOCATION_ID": "test-rerun", "SERVICE_RESULT": "success"}),
+            ):
+                evaluator.notify_completion()
+                evaluator.notify_completion()
+            self.assertEqual((state / "last-photon-invocation").read_text(), "test-rerun")
+        sender.assert_called_once()
+        message = sender.call_args.args[0]
+        self.assertIn("20 reviewed", message)
+        self.assertIn("Previous run: 18 reviews", message)
+        self.assertIn("0 label-confirmed filings", message)
+        self.assertIn("review label permission missing", message)
 
 
 if __name__ == "__main__":
