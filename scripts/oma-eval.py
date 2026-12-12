@@ -5,12 +5,15 @@ import base64
 import hashlib
 from functools import cache
 import datetime
+from collections import deque
 import json
+import os
 import itertools
 import re
 import runpy
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 from urllib.error import HTTPError, URLError
@@ -20,7 +23,7 @@ from urllib.request import Request, urlopen
 REPO = "lefttosolve2/open-math-agents"
 API = f"https://api.github.com/repos/{REPO}"
 REVIEWER = "zazesty"
-STATE = Path("/var/lib/oma-eval")
+STATE = Path(os.environ.get("STATE_DIRECTORY", "/var/lib/oma-eval"))
 REVISIT_SECONDS = 7 * 24 * 3600
 WRAP_SECONDS = 360
 
@@ -43,8 +46,18 @@ def fetch(url, payload=None):
         headers["Content-Type"] = "application/json"
         data = json.dumps(payload).encode()
     request = Request(url, data=data, headers=headers)
-    with urlopen(request, timeout=15) as response:
-        return response.read().decode()
+    for attempt in range(2):
+        try:
+            with urlopen(request, timeout=12) as response:
+                return response.read().decode()
+        except HTTPError as error:
+            if payload is not None or attempt or error.code not in {500, 502, 503, 504}:
+                raise
+            time.sleep(1)
+        except (URLError, TimeoutError):
+            if payload is not None or attempt:
+                raise
+            time.sleep(1)
 
 
 def get_json(url):
@@ -338,6 +351,7 @@ def publish_finding(finding, available, ledger, posted):
 def run_review(args):
     started = time.monotonic()
     deadline = started + args.seconds
+    reserve = 120 if args.no_publish else WRAP_SECONDS
     reports, pending = gather()
     evidence = reviewer_evidence()
     if args.queue_only:
@@ -358,7 +372,7 @@ def run_review(args):
     with tempfile.TemporaryDirectory(prefix="run-", dir=STATE) as temporary:
         directory = Path(temporary)
         for pair in pairs:
-            if deadline - time.monotonic() < WRAP_SECONDS + 230:
+            if deadline - time.monotonic() < reserve + 140:
                 break
             candidates = []
             keys = []
@@ -382,7 +396,7 @@ def run_review(args):
                 if not candidates:
                     continue
                 queue = json.dumps({"reviewer_evidence": evidence, "candidates": candidates})
-                seconds = min(480, int(deadline - time.monotonic() - WRAP_SECONDS))
+                seconds = min(480, int(deadline - time.monotonic() - reserve))
                 if seconds < 120:
                     break
                 brief, metrics = run_codex(review_prompt(queue, "" if args.benchmark else previous_kaizen, seconds), directory, seconds, args.model, args.effort)
@@ -439,14 +453,66 @@ def run_review(args):
         if briefs or not failures:
             write_atomic(STATE / "latest.md", report)
         with (STATE / "metrics.jsonl").open("a") as metrics:
-            metrics.write(json.dumps({"run": date, **summary}) + "\n")
+            metrics.write(json.dumps({"run": date, "invocation": os.environ.get("INVOCATION_ID"), **summary}) + "\n")
         print(json.dumps(summary), flush=True)
         if failures and not briefs:
             raise RuntimeError("No review batches completed; see the wrap-up and journal")
 
 
+def completion_message(result, summary):
+    if not summary:
+        return f"Left to Solve evaluator ended ({result}). No run summary was saved."
+    if "startup_failure" in summary:
+        return "Left to Solve evaluator stopped during queue setup. No candidates were reviewed."
+    problems = len(summary["failures"]) + sum(
+        key in summary for key in ("publication_error", "wrap_failure")
+    )
+    publication = summary.get("publication")
+    reports = publication if isinstance(publication, list) else [publication]
+    posted = sum(isinstance(item, dict) and item.get("status") == "filed" for item in reports)
+    problems += sum(isinstance(item, dict) and item.get("status") == "publication_check_failed"
+                    for item in reports)
+    status = "finished" if result == "success" else f"ended ({result})"
+    return (f"Left to Solve evaluator {status}. Reviewed {summary['reviewed']}, "
+            f"filed {posted}, skipped {summary['skipped']}, errors {problems}. "
+            "Kaizen and metrics are in the run brief.")
+
+
+def notify_completion():
+    invocation = os.environ.get("INVOCATION_ID", "")
+    notified = STATE / "last-photon-invocation"
+    if invocation and notified.exists() and notified.read_text() == invocation:
+        return
+    start = subprocess.check_output(
+        ["systemctl", "show", "oma-eval.service", "-p", "ExecMainStartTimestampMonotonic", "--value"],
+        text=True, timeout=5,
+    ).strip()
+    metrics = STATE / "metrics.jsonl"
+    summary = None
+    if start.isdecimal() and int(start) > 0 and metrics.exists():
+        start_epoch = time.time() - time.monotonic() + int(start) / 1_000_000
+        if metrics.stat().st_mtime >= start_epoch - 1:
+            with metrics.open() as stream:
+                last = deque(stream, maxlen=1)
+            if last:
+                record = json.loads(last[0])
+                if not record.get("invocation") or record["invocation"] == invocation:
+                    summary = record
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "budget-bot"))
+    from budget_bot.photon_asks import send_photon_text
+
+    result = os.environ.get("SERVICE_RESULT", "unknown")
+    ok, detail = send_photon_text(completion_message(result, summary))
+    if not ok:
+        raise RuntimeError(f"Photon update failed: {detail}")
+    if invocation:
+        write_atomic(notified, invocation)
+    print("Photon completion update sent", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--notify-completion", action="store_true")
     parser.add_argument("--queue-only", action="store_true")
     parser.add_argument("--benchmark", action="store_true")
     parser.add_argument("--no-publish", action="store_true")
@@ -454,13 +520,17 @@ def main():
     parser.add_argument("--model", default="gpt-6.2-sol")
     parser.add_argument("--effort", choices=["default", "low", "medium", "high"], default="medium")
     args = parser.parse_args()
+    if args.notify_completion:
+        notify_completion()
+        return
     try:
         run_review(args)
     except (URLError, TimeoutError) as error:
         if not (args.benchmark or args.queue_only):
             now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H%M%SZ")
             with (STATE / "metrics.jsonl").open("a") as metrics:
-                metrics.write(json.dumps({"run": now, "startup_failure": str(error)}) + "\n")
+                metrics.write(json.dumps({"run": now, "invocation": os.environ.get("INVOCATION_ID"),
+                                          "startup_failure": str(error)}) + "\n")
             write_atomic(STATE / f"{now}.md",
                          "# Kaizen wrap-up\n\nUpstream queue acquisition failed. Confirm API "
                          "availability and compare the next run's acquisition time.\n")

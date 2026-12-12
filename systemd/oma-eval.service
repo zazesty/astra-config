@@ -10,6 +10,7 @@ StateDirectoryMode=0700
 UMask=0077
 WorkingDirectory=/var/lib/oma-eval
 ExecStart=/usr/bin/python3 /root/astra-config/scripts/oma-eval.py
+ExecStopPost=-/usr/bin/python3 /root/astra-config/scripts/oma-eval.py --notify-completion
 TimeoutStartSec=62min
 CPUAccounting=yes
 MemoryAccounting=yes
