@@ -1,0 +1,9 @@
+[Unit]
+Description=Thursday ChatGPT Plus weekly usage calibration
+
+[Timer]
+OnCalendar=Thu *-*-* 16:00:00 America/Los_Angeles
+Persistent=true
+
+[Install]
+WantedBy=timers.target

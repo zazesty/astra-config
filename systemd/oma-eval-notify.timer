@@ -1,0 +1,9 @@
+[Unit]
+Description=Send Left to Solve verifier Photon recap at 09:00 PT
+
+[Timer]
+OnCalendar=*-*-* 09:00:00 America/Los_Angeles
+Persistent=true
+
+[Install]
+WantedBy=timers.target

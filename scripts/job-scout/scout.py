@@ -93,23 +93,38 @@ def build_setup_tasks(cfg: dict | None = None) -> list[dict]:
     contacts = (cfg or {}).get("contacts") or {}
     pr_name = contacts.get("peopleready_name") or "PeopleReady contact"
     pr_phone = contacts.get("peopleready_phone") or ""
+    aero_name = contacts.get("aerotek_name") or ""
     aero_phone = contacts.get("aerotek_phone") or "510-214-1551"
+    has_aero_contact = bool(aero_name) and not aero_name.lower().startswith("aerotek ")
+    aero_first = aero_name.split()[0] if has_aero_contact else ""
 
     tasks = [
         {
             "id": "setup-aerotek-phone",
             "kind": "setup",
             "weekday_only": False,
-            "title": "Find Aerotek recruiter's direct phone # & follow up",
+            "title": (
+                f"Follow up with {aero_name} (Aerotek)"
+                if has_aero_contact
+                else "Find Aerotek recruiter's direct phone # & follow up"
+            ),
             "company": "Aerotek (Already Onboarded)",
             "phone": aero_phone,
-            "call_window": "8:00 AM–4:30 PM M–F (or check email/texts anytime)",
+            "call_window": (
+                "8:00 AM–4:30 PM M–F"
+                if has_aero_contact
+                else "8:00 AM–4:30 PM M–F (or check email/texts anytime)"
+            ),
             "action": (
-                "Search your email/texts from Unspun onboarding for your recruiter's direct #. "
-                f"Fallback: call Aerotek East Bay (Emeryville) at {aero_phone} and ask to be routed to your recruiter."
+                f"Call or text {aero_name} at {aero_phone} to follow up on 1st-shift M–F mfg forklift, metal service center, or shop-helper roles."
+                if has_aero_contact
+                else (
+                    "Search your email/texts from Unspun onboarding for your recruiter's direct #. "
+                    f"Fallback: call Aerotek East Bay (Emeryville) at {aero_phone} and ask to be routed to your recruiter."
+                )
             ),
             "script": (
-                "Hi, I'm already onboarded with Aerotek in the East Bay. I have my forklift cert, "
+                f"Hi{(' ' + aero_first) if aero_first else ''}, I'm already onboarded with Aerotek in the East Bay. I have my forklift cert, "
                 "4 years shipping/receiving, and I'm in Laney Machine Tech. "
                 f"{AVAIL_BLURB} Do you have steady 1st-shift manufacturing forklift, metal service center, "
                 "or shop-helper roles (no pure 3PL or defense)?"
@@ -119,34 +134,10 @@ def build_setup_tasks(cfg: dict | None = None) -> list[dict]:
             "url": "",
         },
         {
-            "id": "setup-peopleready-screen",
-            "kind": "setup",
-            "weekday_only": True,
-            "notes_form": True,
-            "title": f"Shit-test call: {pr_name} (PeopleReady) before onboarding",
-            "company": "PeopleReady (East Bay)",
-            "phone": pr_phone,
-            "call_window": "8:00–11:00 AM M–F",
-            "action": (
-                "Grab a pen and paper first, then call Robert Frye. "
-                "Write down his answers, then click 'Log answers' below to record them (this stays open to check back in until you mark Done or Skip). "
-                "Red flag = vague 'just sign up on JobStack' or day-by-day gigs -> Skip and use CEG instead."
-            ),
-            "script": (
-                f"Hi {pr_name.split()[0]}, this is Zavdi — you gave me your card. Before I do JobStack onboarding, "
-                "3 quick questions: (1) What specific 1st-shift M–F manufacturing forklift or shop-helper roles do you have open right now or filled in the last 30 days, and at what kind of facility? "
-                "(2) Are those multi-month / temp-to-hire M–F assignments, or day-by-day JobStack shifts? "
-                f"(3) What's the rough pay range and end time — would I be off in time for a 6 PM class in Oakland? ({AVAIL_BLURB})"
-            ),
-            "resume": "Manufacturing",
-            "est_min": 5,
-            "url": "",
-        },
-        {
             "id": "setup-express-onboard",
             "kind": "setup",
             "weekday_only": False,
-            "title": "Onboard with Express Employment Professionals (Staffer #1 beyond Aerotek)",
+            "title": "Onboard with Express Employment Professionals (Staffer #2)",
             "company": "Express Employment Professionals (Fremont / East Bay)",
             "phone": "510-358-2353",
             "call_window": "Apply online anytime; call 8:00 AM–4:30 PM M–F",
@@ -165,33 +156,14 @@ def build_setup_tasks(cfg: dict | None = None) -> list[dict]:
             "url": "https://www.expresspros.com/FremontCA",
         },
         {
-            "id": "setup-peopleready-onboard",
-            "kind": "setup",
-            "requires_done": "setup-peopleready-screen",
-            "weekday_only": False,
-            "title": f"Complete PeopleReady onboarding (JobStack + I-9 with {pr_name})",
-            "company": "PeopleReady (Staffer #2 beyond Aerotek)",
-            "phone": pr_phone,
-            "call_window": "App anytime; branch I-9 M–F",
-            "action": (
-                "Frye passed the screen! Step 1: Download JobStack for Work app, fill out profile + I-9 Section 1. "
-                "Step 2: Go to branch with physical IDs (DL + SS card, or Passport) for I-9 Section 2 and confirm steady 1st-shift M–F mfg placement."
-            ),
-            "resume": "Manufacturing",
-            "est_min": 20,
-            "url": "",
-        },
-        {
             "id": "setup-ceg-onboard",
             "kind": "setup",
-            "requires_skipped": "setup-peopleready-screen",
             "weekday_only": False,
-            "title": "Onboard with Certified Employment Group (Emeryville — Staffer #2 beyond Aerotek)",
+            "title": "Onboard with Certified Employment Group (Emeryville — Staffer #3)",
             "company": "Certified Employment Group (Emeryville HQ)",
             "phone": "510-420-3747",
             "call_window": "Apply online anytime; call 8:30 AM–4:30 PM M–F",
             "action": (
-                "PeopleReady aborted — CEG promoted as Staffer #2. "
                 "Step 1: Apply at certifiedemployment.com. Step 2: Call (510) 420-3747 (Emeryville HQ, 2000 Powell St) "
                 "to connect with an industrial/manufacturing recruiter."
             ),
@@ -203,6 +175,47 @@ def build_setup_tasks(cfg: dict | None = None) -> list[dict]:
             "resume": "Manufacturing",
             "est_min": 12,
             "url": "https://www.certifiedemployment.com",
+        },
+        {
+            "id": "setup-peopleready-screen",
+            "kind": "setup",
+            "weekday_only": True,
+            "notes_form": True,
+            "title": f"Shit-test call: {pr_name} (PeopleReady — optional Staffer #4)",
+            "company": "PeopleReady (East Bay)",
+            "phone": pr_phone,
+            "call_window": "8:00 AM–4:30 PM M–F (mornings best)",
+            "action": (
+                "Grab a pen and paper first, then call Robert Frye. "
+                "Write down his answers, then click 'Log answers' below to record them (this stays open to check back in until you mark Done or Skip). "
+                "Red flag = vague 'just sign up on JobStack' or day-by-day gigs -> Skip."
+            ),
+            "script": (
+                f"Hi {pr_name.split()[0]}, this is Zavdi — you gave me your card. Before I do JobStack onboarding, "
+                "3 quick questions: (1) What specific 1st-shift M–F manufacturing forklift or shop-helper roles do you have open right now or filled in the last 30 days, and at what kind of facility? "
+                "(2) Are those multi-month / temp-to-hire M–F assignments, or day-by-day JobStack shifts? "
+                f"(3) What's the rough pay range and end time — would I be off in time for a 6 PM class in Oakland? ({AVAIL_BLURB})"
+            ),
+            "resume": "Manufacturing",
+            "est_min": 5,
+            "url": "",
+        },
+        {
+            "id": "setup-peopleready-onboard",
+            "kind": "setup",
+            "requires_done": "setup-peopleready-screen",
+            "weekday_only": False,
+            "title": f"Complete PeopleReady onboarding (JobStack + I-9 with {pr_name})",
+            "company": "PeopleReady (Optional Staffer #4)",
+            "phone": pr_phone,
+            "call_window": "App anytime; branch I-9 M–F",
+            "action": (
+                "Frye passed the screen! Step 1: Download JobStack for Work app, fill out profile + I-9 Section 1. "
+                "Step 2: Go to branch with physical IDs (DL + SS card, or Passport) for I-9 Section 2 and confirm steady 1st-shift M–F mfg placement."
+            ),
+            "resume": "Manufacturing",
+            "est_min": 20,
+            "url": "",
         },
         {
             "id": "reminder-walkins-2026-12-17",
@@ -226,20 +239,27 @@ def build_setup_tasks(cfg: dict | None = None) -> list[dict]:
 def build_warm_leads(cfg: dict | None = None) -> list[dict]:
     """Recurring 7-day staffer follow-ups (active only after their setup task is marked Done)."""
     contacts = (cfg or {}).get("contacts") or {}
+    aero_name = contacts.get("aerotek_name") or ""
     aero_phone = contacts.get("aerotek_phone") or "510-214-1551"
+    has_aero_contact = bool(aero_name) and not aero_name.lower().startswith("aerotek ")
+    aero_first = aero_name.split()[0] if has_aero_contact else ""
     return [
         {
             "id": "warm-aerotek",
             "kind": "warm",
             "requires_done": "setup-aerotek-phone",
             "weekday_only": True,
-            "title": "Weekly check-in with Aerotek recruiter",
+            "title": (
+                f"Weekly check-in with {aero_name} (Aerotek)"
+                if has_aero_contact
+                else "Weekly check-in with Aerotek recruiter"
+            ),
             "company": "Aerotek (East Bay)",
             "phone": aero_phone,
             "call_window": "8:30–11:00 AM M–F",
             "action": "Quick weekly check-in for new 1st-shift M–F mfg forklift, metal service center, or shop-helper reqs.",
             "script": (
-                "Hi, checking in for the week — any new 1st-shift M–F manufacturing forklift, "
+                f"Hi{(' ' + aero_first) if aero_first else ''}, checking in for the week — any new 1st-shift M–F manufacturing forklift, "
                 f"material handling, or shop-helper openings? {AVAIL_BLURB} (No pure 3PL or defense.)"
             ),
             "resume": "Manufacturing",
@@ -575,6 +595,24 @@ BAD_SHIFT_RE = re.compile(
     r"\b(2nd\s*shift|second\s*shift|3rd\s*shift|third\s*shift|night\s*shift|graveyard|swing\s*shift|weekend\s*shift|part[\s-]*time)\b",
     re.I,
 )
+# Schedules ending at 5:30 PM or later conflict with 6:00 PM Laney class in Oakland
+LATE_END_RE = re.compile(
+    r"(?:[-–—]|\bto\b|\buntil\b)\s*(?:5:[3-5]\d|[6-9](?::\d{2})?|1[0-1](?::\d{2})?)\s*p\.?m\.?\b",
+    re.I,
+)
+# Machining/laser roles requiring 3+ years experience are out of reach for entry Machine Tech student
+HIGH_EXP_RE = re.compile(
+    r"\b(?:[3-9]|1\d)\+?\s*(?:-\s*\d+\s*)?(?:years?|yrs?)\b",
+    re.I,
+)
+# Positive manufacturing/shop/forklift context required when filtering generic warehouse S&R bodies
+MFG_CONTEXT_RE = re.compile(
+    r"\b("
+    r"manufactur\w*|machin\w*|metal|sheet\s*metal|fabricat\w*|cnc\b|forklift|pallet\s*jack|"
+    r"shop\s*floor|raw\s*material|production|medtech|medical|biotech|iso\s*13485|gmp\b|aerospace|semiconductor|hardware|factory|steel|aluminum"
+    r")\b",
+    re.I,
+)
 MEDTECH_RE = re.compile(
     r"\b(medtech|medical|biotech|iso\s*13485|gmp|clinical|surgical|diagnostic|healthcare|therapeutics|genomics|bioscience|optical)\b",
     re.I,
@@ -692,6 +730,8 @@ def classify_job(title: str, location: str, company: str, body: str = ""):
         return None
     if BAD_SHIFT_RE.search(title) or BAD_SHIFT_RE.search(body[:800]):
         return None
+    if LATE_END_RE.search(title) or (body and LATE_END_RE.search(body[:1200])):
+        return None
 
     in_core = bool(CORE_CITIES_RE.search(location))
     in_nearby = bool(NEARBY_EB_RE.search(location))
@@ -702,6 +742,16 @@ def classify_job(title: str, location: str, company: str, body: str = ""):
     is_machining = bool(MACHINING_ROLE_RE.search(title))
     if not (is_mfg_handling or is_machining):
         return None
+
+    # Drop veteran-only machining/laser postings (3+ yrs required)
+    if is_machining and not is_mfg_handling and HIGH_EXP_RE.search(f"{title} {body}"):
+        return None
+
+    # Drop plain warehouse S&H / kitting postings with no manufacturing/metal/forklift context in body
+    if body and is_mfg_handling and not is_machining:
+        if "labor/forklift" in company.lower() or "warehouse" in title.lower():
+            if not MFG_CONTEXT_RE.search(f"{title} {body}"):
+                return None
 
     score = 30 if in_core else 10
     if MEDTECH_RE.search(blob):
@@ -751,7 +801,18 @@ def _http_text(url: str, timeout: int = 12) -> str:
         return r.read().decode("utf-8", errors="ignore")
 
 
-def parse_craigslist_html(body: str, source_label: str) -> list[dict]:
+def extract_craigslist_body(post_html: str) -> str:
+    """Extract plain text from Craigslist <section id='postingbody'>."""
+    m = re.search(r'<section\s+id="postingbody"[^>]*>(.*?)</section>', post_html, re.S | re.I)
+    if not m:
+        return ""
+    txt = re.sub(r"<[^>]+>", " ", m.group(1))
+    txt = html.unescape(txt)
+    txt = re.sub(r"QR Code Link to This Post", "", txt, flags=re.I)
+    return re.sub(r"\s+", " ", txt).strip()
+
+
+def parse_craigslist_html(body: str, source_label: str, fetch_body=None) -> list[dict]:
     """Parse static Craigslist search HTML (<li class='cl-static-search-result'>) and filter."""
     results = []
     blocks = re.findall(
@@ -772,6 +833,15 @@ def parse_craigslist_html(body: str, source_label: str) -> list[dict]:
         res = classify_job(title, slug_loc, source_label)
         if not res:
             continue
+        if fetch_body is not None:
+            try:
+                post_body = fetch_body(url) or ""
+            except Exception:
+                post_body = ""
+            if post_body:
+                res = classify_job(title, slug_loc, source_label, body=post_body)
+                if not res:
+                    continue
         jid = "cl-" + hashlib.sha1(url.encode()).hexdigest()[:12]
         loc_disp = loc or "East Bay"
         results.append({
@@ -915,11 +985,14 @@ def fetch_online_jobs(now_dt: dt.datetime, source_stats: dict | None = None):
             stats["ashby"]["err"] += 1
             continue
 
+    def _fetch_cl_body(post_url: str) -> str:
+        return extract_craigslist_body(_http_text(post_url, timeout=8))
+
     for board, label in CRAIGSLIST_BOARDS:
         try:
             body = _http_text(f"https://sfbay.craigslist.org/search/{board}")
             stats["craigslist"]["ok"] += 1
-            for item in parse_craigslist_html(body, label):
+            for item in parse_craigslist_html(body, label, fetch_body=_fetch_cl_body):
                 _add(item, "craigslist")
         except Exception:
             stats["craigslist"]["err"] += 1

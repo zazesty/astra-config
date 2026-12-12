@@ -1,14 +1,18 @@
 """Regression tests for evidence, retries and publication in the evaluator."""
 import importlib.util
+import datetime as dt
+import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from email.message import Message
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 from urllib.error import HTTPError
 
 
@@ -17,11 +21,14 @@ evaluator = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(evaluator)
 ISSUE = {"id": "issue:1", "number": 1, "problem": "mo-1", "proof_merges": []}
 PROOF = {"id": "proof:mo-2", "problem": "mo-2", "pr_url": f"https://github.com/{evaluator.REPO}/pull/2"}
+MERGED_PROOF = {**PROOF, "proof_merges": [{"pr": PROOF["pr_url"], "merged_at": "2026-12-01", "labels": []}]}
 PACKET = {"statement": {"url": "https://example.org/lean", "excerpt": "Lean source"}, "source_links": []}
 FINDING = {
     "problem": "mo-2",
     "title": "Missing hypothesis",
     "source_url": "https://example.org/question",
+    "source_locator": "Theorem 1",
+    "source_quote": "For every nonempty finite group the claimed expansion holds.",
     "lean_url": f"https://raw.githubusercontent.com/{evaluator.REPO}/{'a' * 40}/statements/mo-2.lean",
     "lean_quote": "theorem main : True := trivial",
     "evidence": "The quantified claim omits the source hypothesis described in https://example.org/question.",
@@ -29,6 +36,259 @@ FINDING = {
 
 
 class EvaluatorTests(unittest.TestCase):
+    def setUp(self):
+        missing_mirror = tempfile.TemporaryDirectory()
+        self.addCleanup(missing_mirror.cleanup)
+        env = patch.dict(os.environ, {"OMA_EVAL_GIT_MIRROR": str(Path(missing_mirror.name) / "missing.git")})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_duplicate_proof_is_skipped_before_hydration_and_existing_issue_is_reviewed(self):
+        args = SimpleNamespace(seconds=600, queue_only=False, no_publish=True,
+                               benchmark=False, model="test", effort="medium")
+        review = {"id": ISSUE["id"], "disposition": "evidence_supported", "brief": "Evidence.",
+                  "next_action": "evidence_added", "draft": None}
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(evaluator, "STATE", Path(directory)),
+            patch.object(evaluator, "gather", return_value=([ISSUE], [PROOF])),
+            patch.object(evaluator, "reviewer_evidence", return_value={}),
+            patch.object(evaluator, "search_review_issues",
+                         return_value={"incomplete_results": False, "total_count": 1}) as search,
+            patch.object(evaluator, "hydrate", return_value=ISSUE.copy()) as hydrate,
+            patch.object(evaluator, "evidence_packet", return_value=PACKET),
+            patch.object(evaluator, "run_codex", side_effect=[
+                (json.dumps({"reviews": [review]}), {}), ("Kaizen.", {}),
+            ]) as codex,
+        ):
+            evaluator.run_review(args)
+            result = json.loads((Path(directory) / "metrics.jsonl").read_text())
+        search.assert_called_once_with(PROOF["problem"])
+        hydrate.assert_called_once_with(ISSUE)
+        self.assertNotIn(PROOF["id"], codex.call_args_list[0].args[0])
+        self.assertEqual(result["candidate_results"][PROOF["id"]], "existing_review")
+        self.assertEqual(result["pending_proofs_with_existing_reviews"], 1)
+
+    def test_incomplete_issue_search_does_not_clear_pending_proof(self):
+        with patch.object(evaluator, "search_review_issues",
+                          return_value={"incomplete_results": True, "total_count": 0}) as lookup:
+            self.assertEqual(evaluator.pending_review_status("mo-2", set()), "duplicate_check_incomplete")
+            self.assertEqual(evaluator.pending_review_status("mo-2", {"mo-2"}), "existing_review")
+        lookup.assert_called_once_with("mo-2")
+
+    def test_full_local_history_checks_original_and_replacement_authors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory) / "upstream"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+            def git(*args):
+                return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+            git("remote", "add", "origin", "https://github.com/lefttosolve2/open-math-agents.git")
+            (repo / "proofs").mkdir()
+            path = repo / "proofs" / "mo-2.lean"
+            commits = []
+            for line in ("original", "replacement"):
+                path.write_text(line)
+                git("add", ".")
+                git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.org", "commit", "-qm", line)
+                commits.insert(0, git("rev-parse", "HEAD"))
+            local = evaluator.ProofHistory(repo / ".git", refresh=False)
+            self.assertEqual(local.status, "ready")
+            self.assertEqual(local.commits("proofs/mo-2.lean"), commits)
+            self.assertEqual(local.blob(commits[1], "proofs/mo-2.lean"), "original")
+            row = dict(PROOF, proof_prs=[PROOF["pr_url"]], proof_merges=[],
+                       independence="verified", reporter="original-author")
+            actors = [{"author": {"login": "new-author"}}, {"author": {"login": "original-author"}}]
+            with (patch.object(evaluator, "proof_history", local),
+                  patch.object(evaluator, "get_json", side_effect=actors) as get):
+                self.assertFalse(evaluator.apply_proof_authorship(row))
+            self.assertEqual([call.args[0].rsplit("/", 1)[-1] for call in get.call_args_list], commits)
+            self.assertEqual(row["proof_authors"], ["new-author", "original-author"])
+            shallow = Path(directory) / "shallow.git"
+            subprocess.run(["git", "clone", "-q", "--bare", "--depth=1", repo.as_uri(), str(shallow)], check=True)
+            self.assertEqual(evaluator.ProofHistory(shallow, refresh=False).status, "shallow")
+
+    def test_tally_uses_latest_exact_vote_and_marks_newer_commands(self):
+        comments = [
+            {"user": {"login": "a", "type": "User"}, "body": "/confirm something", "updated_at": "1"},
+            {"user": {"login": "github-actions[bot]", "type": "Bot"}, "updated_at": "2",
+             "body": "<!-- review-report-tally -->\n- Confirmations: 1/2"},
+            {"user": {"login": "a", "type": "User"}, "body": "> /confirm\n/object.", "updated_at": "3"},
+            {"user": {"login": "b", "type": "User"}, "body": "/confirm-later", "updated_at": "3"},
+        ]
+        result = evaluator.collect_vote_evidence(comments)
+        self.assertEqual(result["commands"], [{"user": "a", "command": "object", "at": "3"}])
+        self.assertEqual(result["bot_tally"]["newer_commands"], 1)
+        self.assertEqual(result["bot_tally"]["counted"], 1)
+        self.assertEqual(result["bot_tally"]["newer_activity"], 2)
+
+    def test_readiness_uses_lighter_objection_rule_and_ignores_reporter_vote(self):
+        now = dt.datetime(2026, 12, 11, tzinfo=dt.timezone.utc)
+        account = {"type": "User", "created_at": "2024-01-01T00:00:00Z"}
+        def load(url):
+            if "/users/" in url:
+                return account
+            if "/collaborators/" in url:
+                return {"permission": "read"}
+            if "author%3Aobjector" in url:
+                return {"items": [{"pull_request": {"merged_at": "2026-12-01T00:00:00Z"}}],
+                        "total_count": 1, "incomplete_results": False}
+            raise AssertionError(url)
+        checker = evaluator.ReviewReadiness(
+            evaluator.REPO, evaluator.REVIEWER, load,
+            lambda path: "{}" if path.endswith(".json") else "trusted\n",
+            {"qualifies_via_merge_history": True}, now=now,
+        )
+        row = dict(ISSUE, body=f"### Finding\n\n{evaluator.MISMATCH}", independence="verified",
+                   reporter="reporter", created_at="2026-12-10T00:00:00Z", catalogued=True)
+        row["vote_evidence"] = evaluator.collect_vote_evidence([
+            {"body": "/confirm", "user": {"login": "reporter", "type": "User"}},
+            {"body": "/confirm", "user": {"login": "trusted", "type": "User"}},
+            {"body": "/object", "user": {"login": "objector", "type": "User"}},
+        ])
+        blocked = checker.assess(row)
+        self.assertEqual(blocked["status"], "objected")
+        self.assertEqual(blocked["confirmations"], ["trusted"])
+        self.assertFalse(checker.eligible("objector", strict=True))
+        row["vote_evidence"]["commands"][-1]["command"] = "confirm"
+        self.assertEqual(checker.assess(row)["status"], "confirmable")
+
+    def test_readiness_routes_novelty_and_maintainer_cases(self):
+        now = dt.datetime(2026, 12, 11, tzinfo=dt.timezone.utc)
+        checker = evaluator.ReviewReadiness(
+            evaluator.REPO, evaluator.REVIEWER, lambda url: {"type": "User"},
+            lambda path: '{"known":{"mo-3":{}}}' if path.endswith(".json") else "first\nsecond\n",
+            {"qualifies_via_merge_history": True}, now=now,
+        )
+        row = dict(ISSUE, body="### Finding\n\nFaithful and genuinely new", independence="verified",
+                   reporter="reporter", created_at="2026-12-10T00:00:00Z", catalogued=True,
+                   proof_exists_on_main=True, proof_authors=["first"])
+        row["vote_evidence"] = evaluator.collect_vote_evidence([
+            {"body": "/confirm", "user": {"login": "first", "type": "User"}},
+            {"body": "/confirm", "user": {"login": "second", "type": "User"}},
+            {"body": "/confirm", "user": {"login": evaluator.REVIEWER, "type": "User"}},
+        ])
+        novelty = checker.assess(row)
+        self.assertEqual(novelty["status"], "awaiting_maintainer_signoff")
+        self.assertNotIn("first", novelty["confirmations"])
+        self.assertEqual(checker.assess({**row, "created_at": "2026-12-10T23:00:00Z"}
+                                         )["status"], "waiting_minimum_age")
+        self.assertEqual(checker.assess({**row, "problem": "mo-3"})["reason"], "existing_maintainer_finding")
+        self.assertEqual(checker.assess({**row, "body": "### Finding\n\nFalse reduction step"})["reason"],
+                         "false_step")
+        self.assertEqual(checker.assess({**row, "labels": ["review-hold"]})["status"], "held")
+
+    def test_readiness_blocks_an_unresolved_objection(self):
+        checker = evaluator.ReviewReadiness(
+            evaluator.REPO, evaluator.REVIEWER, lambda url: {"type": "User", "created_at": "2024-01-01T00:00:00Z"},
+            lambda path: "{}" if path.endswith(".json") else "",
+            {"qualifies_via_merge_history": True},
+        )
+        row = dict(ISSUE, body=f"### Finding\n\n{evaluator.MISMATCH}", independence="verified",
+                   reporter="reporter", created_at="2026-12-10T00:00:00Z", catalogued=True)
+        row["vote_evidence"] = {"commands": [{"user": "unknown", "command": "object"}], "bot_tally": None}
+        self.assertEqual(checker.assess(row)["status"], "objection_eligibility_unknown")
+
+    def test_parallel_batches_checkpoint_distinct_review_results(self):
+        other_issue = dict(ISSUE, id="issue:3", number=3)
+        barrier = threading.Barrier(2)
+        args = SimpleNamespace(seconds=600, queue_only=False, no_publish=True, workers=2, batch_size=1,
+                               benchmark=False, model="test", effort="medium")
+
+        def codex(prompt, *_args, schema=None):
+            if schema is None:
+                return "Kaizen.", {}
+            barrier.wait(timeout=5)
+            identifier = ISSUE["id"] if '"id": "issue:1"' in prompt else other_issue["id"]
+            return json.dumps({"reviews": [dict(id=identifier, disposition="evidence_supported",
+                                                draft=None, next_action="human_action_needed",
+                                                brief="Evidence.")]}), {}
+
+        with (tempfile.TemporaryDirectory() as directory,
+              patch.object(evaluator, "STATE", Path(directory)),
+              patch.object(evaluator, "gather", return_value=([ISSUE, other_issue], [])),
+              patch.object(evaluator, "reviewer_evidence", return_value={}),
+              patch.object(evaluator, "hydrate", side_effect=lambda row: dict(row, independence="verified")),
+              patch.object(evaluator.ReviewReadiness, "assess", side_effect=lambda row: {
+                  "status": "confirmable" if row["id"] == ISSUE["id"] else "objected",
+              }),
+              patch.object(evaluator, "evidence_packet", return_value=PACKET),
+              patch.object(evaluator, "run_codex", side_effect=codex)):
+            evaluator.run_review(args)
+            results = json.loads((Path(directory) / "metrics.jsonl").read_text())
+        self.assertEqual(results["authorship_verified"], 2)
+        self.assertEqual(results["actionable"], {"human_review": 1})
+        self.assertEqual(results["review_readiness"][other_issue["id"]]["status"], "objected")
+        self.assertEqual(results["failures"], [])
+
+    def test_github_reads_revalidate_and_serve_cache_during_cooldown(self):
+        headers = Message()
+        headers["ETag"] = '"original"'
+        response = MagicMock()
+        response.__enter__.return_value = SimpleNamespace(
+            status=200, headers=headers, read=lambda: b'{"example": true}'
+        )
+        unchanged = HTTPError("", 304, "", Message(), None)
+        throttle = HTTPError("", 429, "", Message(), io.BytesIO(b""))
+        url = f"{evaluator.API}/pulls/2"
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(evaluator, "STATE", Path(directory)),
+            patch.object(evaluator, "github_token", return_value="fake"),
+            patch.object(evaluator, "urlopen", side_effect=[response, unchanged, throttle]) as request,
+        ):
+            evaluator.GitHubReads().fetch(url, None)
+            client = evaluator.GitHubReads()
+            self.assertEqual(json.loads(client.fetch(url, None)), {"example": True})
+            self.assertEqual(request.call_args.args[0].get_header("If-none-match"), '"original"')
+            with self.assertRaises(HTTPError):
+                client.fetch(f"{evaluator.API}/pulls/3", None)
+            self.assertEqual(client.fetch(url, None), '{"example": true}')
+            with self.assertRaises(evaluator.FetchPaused):
+                client.fetch(f"{evaluator.API}/pulls/4", None)
+            self.assertEqual(request.call_count, 3)
+
+    def test_history_outage_preserves_pinned_evidence_for_local_review(self):
+        canonical = PROOF["pr_url"]
+        proof = dict(PROOF, pr_url=f"{canonical}#proofs/file.lean", proof_prs=[canonical, f"{canonical}#files"])
+        pr = {"user": {"login": "someone-else"}, "merged_at": "2026-12-01", "merge_commit_sha": "a" * 40}
+        with patch.object(evaluator, "get_json", side_effect=[pr, HTTPError("", 500, "", {}, None)]) as read:
+            hydrated = evaluator.hydrate(proof)
+        self.assertEqual(read.call_count, 2)
+        self.assertEqual(hydrated["proof_merges"][0]["pr"], canonical)
+        self.assertEqual(hydrated["independence"], "history_unavailable")
+
+    def test_partial_review_keeps_valid_candidate(self):
+        good = dict(id=ISSUE["id"], disposition="evidence_supported", next_action="evidence_added",
+                    brief="Evidence.", draft=None)
+        bad = dict(id=PROOF["id"], disposition="new_mismatch", draft=None)
+        output = json.dumps({"reviews": [good, bad]})
+        self.assertEqual(evaluator.parse_reviews(output, [ISSUE, PROOF], allow_partial=True),
+                         {ISSUE["id"]: good})
+
+    def test_pinned_file_uses_bounded_ipv4_request_and_preserves_http_status(self):
+        url = FINDING["lean_url"]
+        with patch.object(evaluator.subprocess, "run", return_value=SimpleNamespace(
+            returncode=0, stdout="theorem main : True := trivial\n\n200",
+        )) as run:
+            self.assertEqual(evaluator.fetch_pinned_file(url), "theorem main : True := trivial\n")
+            self.assertIn("--ipv4", run.call_args.args[0])
+            self.assertEqual(run.call_args.kwargs["timeout"], 12)
+        with patch.object(evaluator.subprocess, "run", return_value=SimpleNamespace(
+            returncode=0, stdout="404: Not Found\n404",
+        )):
+            with self.assertRaises(HTTPError) as error:
+                evaluator.fetch_pinned_file(url)
+            self.assertEqual(error.exception.code, 404)
+
+    def test_attempted_report_is_reconciled_by_exact_marker(self):
+        entry = {"status": "attempted"}
+        issue = {"body": "<!-- oma-eval:mo-2 -->", "html_url": "https://example.org/issue",
+                 "labels": [{"name": evaluator.REVIEW_LABEL}]}
+        with patch.object(evaluator, "get_json", return_value={"incomplete_results": False, "items": [issue]}):
+            self.assertEqual(evaluator.reconcile_publication("mo-2", entry)["status"], "filed")
+            self.assertEqual(evaluator.reconcile_publication("mo-20", entry), entry)
+
     def test_headerless_rate_limit_requires_cooldown(self):
         headers = Message()
         self.assertEqual(evaluator.rate_limit_delay(HTTPError("", 429, "", headers, None)), 60)
@@ -44,7 +304,7 @@ class EvaluatorTests(unittest.TestCase):
             packet = evaluator.evidence_packet(ISSUE)
         lookup.assert_called_once_with(f"{evaluator.API}/commits?path=statements%2Fmo-1.lean&sha=main&per_page=1")
         excerpt.assert_called_once_with("statements/mo-1.lean", "a" * 40, 4200)
-        self.assertEqual(packet["statement"], PACKET["statement"])
+        self.assertEqual(packet["statement"], {**PACKET["statement"], "provenance": "main_statement_history"})
 
     def test_missing_lean_is_deferred_and_transient_fetch_is_retried(self):
         missing = dict(ISSUE, id="issue:2", number=2)
@@ -83,33 +343,111 @@ class EvaluatorTests(unittest.TestCase):
         self.assertEqual(result["substantive"], 1)
         self.assertEqual(result["failures"], [])
 
+    def test_unverified_authorship_cannot_queue_model_draft_for_publication(self):
+        review = dict(id=PROOF["id"], disposition="new_mismatch", brief="Mismatch.",
+                      draft=FINDING, next_action="human_action_needed")
+        args = SimpleNamespace(seconds=600, queue_only=False, no_publish=True,
+                               benchmark=False, model="test", effort="medium")
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(evaluator, "STATE", Path(directory)),
+            patch.object(evaluator, "gather", return_value=([], [PROOF])),
+            patch.object(evaluator, "pending_review_status", return_value=None),
+            patch.object(evaluator, "reviewer_evidence", return_value={}),
+            patch.object(evaluator, "hydrate", return_value=dict(PROOF, independence="history_unavailable")),
+            patch.object(evaluator, "evidence_packet", return_value=PACKET),
+            patch.object(evaluator, "run_codex", side_effect=[
+                (json.dumps({"reviews": [review]}), {}), ("Kaizen.", {}),
+            ]),
+        ):
+            evaluator.run_review(args)
+            result = json.loads((Path(directory) / "metrics.jsonl").read_text())
+            self.assertFalse((Path(directory) / "pending-publication.json").exists())
+        self.assertEqual(result["next_actions"], {"waiting_on_upstream": 1})
+        self.assertEqual(result["candidate_results"][PROOF["id"]], "needs_evidence")
+        self.assertEqual(result["reviews_pending_independence"], 1)
+
+    def test_ready_packet_is_reviewed_before_rate_limit_sleep(self):
+        args = SimpleNamespace(seconds=600, queue_only=False, no_publish=True,
+                               benchmark=False, model="test", effort="medium")
+        clock, review_times = [0], []
+
+        def hydrate(row):
+            if row == PROOF and clock[0] == 0:
+                raise HTTPError("", 429, "", Message(), None)
+            return row.copy()
+
+        def codex(prompt, *_args, schema=None):
+            if schema is None:
+                return "Kaizen.", {}
+            review_times.append(clock[0])
+            identifier = ISSUE["id"] if clock[0] == 0 else PROOF["id"]
+            return json.dumps({"reviews": [{
+                "id": identifier, "disposition": "already_covered", "draft": None,
+                "next_action": "none", "brief": "Reviewed.",
+            }]}), {}
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(evaluator, "STATE", Path(directory)),
+            patch.object(evaluator.time, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(evaluator.time, "sleep", side_effect=lambda delay: clock.__setitem__(0, clock[0] + delay)),
+            patch.object(evaluator, "gather", return_value=([ISSUE], [PROOF])),
+            patch.object(evaluator, "pending_review_status", return_value=None),
+            patch.object(evaluator, "reviewer_evidence", return_value={}),
+            patch.object(evaluator, "hydrate", side_effect=hydrate),
+            patch.object(evaluator, "evidence_packet", return_value=PACKET),
+            patch.object(evaluator, "run_codex", side_effect=codex),
+        ):
+            evaluator.run_review(args)
+            result = json.loads((Path(directory) / "metrics.jsonl").read_text())
+        self.assertEqual(review_times, [0, 60])
+        self.assertEqual(result["cooldown_idle_seconds"], 60)
+        self.assertEqual(result["reviewed"], 2)
+
     def test_verifier_sees_leads_from_all_batches(self):
         leads = [(dict(PROOF, problem=f"mo-{i}"), dict(FINDING, title=f"Lead {i}")) for i in range(7)]
-        outcomes = [{"problem": row["problem"], "reason": "Already covered."} for row, _ in leads]
+        def verify_chunk(prompt, *_args, **_kwargs):
+            chunk = json.loads(prompt.splitlines()[-1])
+            outcomes = [{"problem": item["problem"], "reason": "Already covered."} for item in chunk]
+            return json.dumps({"findings": outcomes}), {}
         with (
             tempfile.TemporaryDirectory() as directory,
             patch.object(evaluator, "STATE", Path(directory)),
             patch.object(evaluator, "github_token", return_value="test-token"),
-            patch.object(evaluator, "run_codex", return_value=(json.dumps(outcomes), {})) as codex,
+            patch.object(evaluator, "run_codex", side_effect=verify_chunk) as codex,
         ):
             results = evaluator.publish_findings(leads, Path(directory), "test", "medium",
                                                   evaluator.time.monotonic() + 360)
-        self.assertIn("Lead 0", codex.call_args.args[0])
-        self.assertIn("Lead 6", codex.call_args.args[0])
+        prompts = "\n".join(call.args[0] for call in codex.call_args_list)
+        self.assertEqual(codex.call_count, 4)
+        self.assertIn("Lead 0", prompts)
+        self.assertIn("Lead 6", prompts)
         self.assertEqual(len(results), 7)
+
+    def test_receipt_only_report_stays_in_manual_review_without_model_verification(self):
+        receipt = {**PROOF, "pr_url": "https://lefttosolve.com/r/123#proofs/mo-2.lean"}
+        with (tempfile.TemporaryDirectory() as directory,
+              patch.object(evaluator, "STATE", Path(directory)),
+              patch.object(evaluator, "run_codex") as codex):
+            results = evaluator.publish_findings([(receipt, FINDING)], Path(directory), "test", "medium",
+                                                  evaluator.time.monotonic() + 360)
+        self.assertEqual(results, [{"problem": "mo-2", "status": "manual_review_no_pull_request"}])
+        codex.assert_not_called()
 
     def test_failed_issue_creation_is_not_retried_blindly(self):
         with (
             tempfile.TemporaryDirectory() as directory,
-            patch.object(evaluator, "hydrate", return_value=PROOF),
+            patch.object(evaluator, "hydrate", return_value=MERGED_PROOF),
             patch.object(evaluator, "get_json", side_effect=[
                 {"content": "dGhlb3JlbSBtYWluIDogVHJ1ZSA6PSB0cml2aWFs"},
                 {"incomplete_results": False, "total_count": 0},
                 {"login": evaluator.REVIEWER},
                 {"permissions": {"push": True}},
             ]),
+            patch.object(evaluator, "fetch_pinned_file", return_value=FINDING["lean_quote"]) as pinned,
             patch.object(evaluator, "fetch", side_effect=[
-                FINDING["lean_quote"], TimeoutError("create result unknown"),
+                TimeoutError("create result unknown"),
             ]) as fetch,
         ):
             ledger = Path(directory) / "publication.json"
@@ -118,7 +456,8 @@ class EvaluatorTests(unittest.TestCase):
             posted = json.loads(ledger.read_text())
             self.assertEqual(posted["mo-2"]["status"], "attempted")
             self.assertIsNone(evaluator.publish_finding(FINDING, {"mo-2": PROOF}, ledger, posted))
-            self.assertEqual(fetch.call_count, 2)
+            pinned.assert_called_once_with(FINDING["lean_url"])
+            self.assertEqual(fetch.call_count, 1)
 
     def test_filing_requires_permission_and_label_confirmation(self):
         for push, labels, status in (
@@ -129,26 +468,104 @@ class EvaluatorTests(unittest.TestCase):
             with (
                 self.subTest(push=push, labels=labels),
                 tempfile.TemporaryDirectory() as directory,
-                patch.object(evaluator, "hydrate", return_value=PROOF),
+                patch.object(evaluator, "hydrate", return_value=MERGED_PROOF),
                 patch.object(evaluator, "get_json", side_effect=[
                     {"content": "dGhlb3JlbSBtYWluIDogVHJ1ZSA6PSB0cml2aWFs"},
                     {"incomplete_results": False, "total_count": 0},
                     {"login": evaluator.REVIEWER},
                     {"permissions": {"push": push}},
                 ]),
-                patch.object(evaluator, "fetch", side_effect=[
-                    FINDING["lean_quote"], json.dumps({"html_url": "https://example.org/issue", "labels": labels}),
-                ]) as fetch,
+                patch.object(evaluator, "fetch_pinned_file", return_value=FINDING["lean_quote"]) as pinned,
+                patch.object(evaluator, "fetch", return_value=json.dumps(
+                    {"html_url": "https://example.org/issue", "labels": labels}
+                )) as fetch,
             ):
                 ledger = Path(directory) / "publication.json"
                 result = evaluator.publish_finding(FINDING, {"mo-2": PROOF}, ledger, {})
                 self.assertEqual(result["status"], status)
-                self.assertEqual(fetch.call_count, 2 if push else 1)
+                pinned.assert_called_once_with(FINDING["lean_url"])
+                self.assertEqual(fetch.call_count, 1 if push else 0)
                 self.assertEqual(ledger.exists(), push)
                 if push:
                     self.assertEqual(json.loads(ledger.read_text())["mo-2"]["label_confirmed"], bool(labels))
                 else:
                     self.assertEqual(result["verified_draft"], FINDING)
+
+    def test_filing_blocks_without_located_source_quote_or_with_live_hold(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = Path(directory) / "publication.json"
+            held = {**MERGED_PROOF, "proof_merges": [
+                {**MERGED_PROOF["proof_merges"][0], "labels": ["review-hold"]},
+            ]}
+            with (
+                patch.object(evaluator, "hydrate", return_value=held),
+                patch.object(evaluator, "get_json", return_value={
+                    "content": "dGhlb3JlbSBtYWluIDogVHJ1ZSA6PSB0cml2aWFs",
+                }) as get,
+                patch.object(evaluator, "fetch_pinned_file", return_value=FINDING["lean_quote"]) as pinned,
+            ):
+                invalid = evaluator.publish_finding({**FINDING, "source_quote": ""}, {"mo-2": PROOF}, ledger, {})
+                blocked = evaluator.publish_finding(FINDING, {"mo-2": PROOF}, ledger, {})
+                self.assertEqual(invalid["status"], "verifier_evidence_rejected")
+                self.assertEqual(blocked["status"], "upstream_review_hold")
+                pinned.assert_called_once_with(FINDING["lean_url"])
+                self.assertEqual(get.call_count, 1)
+            self.assertFalse(ledger.exists())
+
+    def test_filing_accepts_reduction_statement_path_via_ipv4_fetch(self):
+        step_problem = "mo-2.R1.H1"
+        step_proof = {**PROOF, "id": f"proof:{step_problem}", "problem": step_problem}
+        step_merged = {**step_proof, "proof_merges": [{"pr": PROOF["pr_url"], "merged_at": "2026-12-01", "labels": []}]}
+        step_finding = {
+            **FINDING,
+            "problem": step_problem,
+            "lean_url": f"https://raw.githubusercontent.com/{evaluator.REPO}/{'a' * 40}/reductions/mo-2.R1.lean",
+        }
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(evaluator, "hydrate", return_value=step_merged),
+            patch.object(evaluator, "get_json", side_effect=[
+                {"content": "dGhlb3JlbSBtYWluIDogVHJ1ZSA6PSB0cml2aWFs"},
+                {"incomplete_results": False, "total_count": 0},
+                {"login": evaluator.REVIEWER},
+                {"permissions": {"push": False}},
+            ]),
+            patch.object(evaluator, "fetch_pinned_file", return_value=FINDING["lean_quote"]) as pinned,
+        ):
+            result = evaluator.publish_finding(step_finding, {step_problem: step_proof}, Path(directory) / "pub.json", {})
+        self.assertEqual(result["status"], "review_label_permission_missing")
+        pinned.assert_called_once_with(step_finding["lean_url"])
+
+    def test_search_cooldown_does_not_pause_core_and_commits_are_immutable(self):
+        commit_url = f"{evaluator.API}/commits/{'b' * 40}"
+        search_url = "https://api.github.com/search/issues?q=test"
+        core_url = f"{evaluator.API}/pulls/9"
+        ok_commit = MagicMock()
+        ok_commit.__enter__.return_value = SimpleNamespace(
+            status=200, headers=Message(), read=lambda: b'{"author": {"login": "alice"}}'
+        )
+        ok_core = MagicMock()
+        ok_core.__enter__.return_value = SimpleNamespace(
+            status=200, headers=Message(), read=lambda: b'{"number": 9}'
+        )
+        throttle = HTTPError("", 429, "", Message(), io.BytesIO(b""))
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(evaluator, "STATE", Path(directory)),
+            patch.object(evaluator, "github_token", return_value="fake"),
+            patch.object(evaluator, "urlopen", side_effect=[ok_commit, throttle, ok_core]) as req,
+        ):
+            evaluator.GitHubReads().fetch(commit_url, None)
+            client = evaluator.GitHubReads()
+            # Second client hits immutable disk cache for /commits/:sha without network call
+            self.assertEqual(json.loads(client.fetch(commit_url, None))["author"]["login"], "alice")
+            # Search 429 pauses search bucket only, not core REST
+            with self.assertRaises(HTTPError):
+                client.fetch(search_url, None)
+            with self.assertRaises(evaluator.FetchPaused):
+                client.fetch(search_url + "2", None)
+            self.assertEqual(json.loads(client.fetch(core_url, None))["number"], 9)
+            self.assertEqual(req.call_count, 3)
 
     def test_completion_uses_current_invocation_and_compares_previous_run(self):
         previous = {"reviewed": 18, "elapsed_seconds": 3169}
@@ -177,6 +594,102 @@ class EvaluatorTests(unittest.TestCase):
         self.assertIn("Previous run: 18 reviews", message)
         self.assertIn("0 label-confirmed filings", message)
         self.assertIn("review label permission missing", message)
+
+    def test_issue_lane_drains_first_and_writes_action_queue(self):
+        issue1 = dict(ISSUE, id="issue:1", number=1, url="https://github.com/example/1", title="First")
+        issue2 = dict(ISSUE, id="issue:2", number=2, url="https://github.com/example/2", title="Second")
+        args = SimpleNamespace(seconds=600, queue_only=False, no_publish=True, workers=1, batch_size=2,
+                               benchmark=False, model="test", effort="medium")
+        seen_order = []
+
+        def codex(prompt, *_args, schema=None):
+            if schema is None:
+                return "Kaizen.", {}
+            payload = json.loads(prompt.split("Candidate data:\n", 1)[1])
+            ids = [c["id"] for c in payload["candidates"]]
+            seen_order.append(ids)
+            return json.dumps({"reviews": [
+                {"id": cid, "disposition": "evidence_supported", "next_action": "human_action_needed",
+                 "brief": f"Verified {cid}.", "draft": None}
+                for cid in ids
+            ]}), {}
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(evaluator, "STATE", Path(directory)),
+            patch.object(evaluator, "gather", return_value=([issue1, issue2], [PROOF])),
+            patch.object(evaluator, "pending_review_status", return_value=None),
+            patch.object(evaluator, "reviewer_evidence", return_value={}),
+            patch.object(evaluator, "hydrate", side_effect=lambda row: dict(row, independence="verified")),
+            patch.object(evaluator.ReviewReadiness, "assess", return_value={"status": "confirmable"}),
+            patch.object(evaluator, "evidence_packet", return_value=PACKET),
+            patch.object(evaluator, "run_codex", side_effect=codex),
+        ):
+            evaluator.run_review(args)
+            action_queue = (Path(directory) / "action-queue.md").read_text()
+        self.assertEqual(seen_order, [["issue:1", "issue:2"], [PROOF["id"]]])
+        self.assertIn("Confirmable: **2**", action_queue)
+        self.assertIn("/confirm Verified against pinned Lean source", action_queue)
+        form_url = evaluator.review_report_form_url(FINDING, 42)
+        self.assertIn("template=review-report.yml", form_url)
+        self.assertIn("pr=%2342", form_url)
+
+    def test_notify_completion_supports_standalone_timer_without_service_result_env(self):
+        current = {
+            "invocation": "inv-0300", "reviewed": 50, "elapsed_seconds": 5400,
+            "substantive": 25, "failures": [], "batch_usage": [], "rate_limits": [],
+            "candidate_results": {}, "actionable": {"human_review": 3},
+            "review_readiness": {"issue:1": {"status": "confirmable"}},
+            "action_links": {
+                "confirm": [{"number": 1, "problem": "mo-1", "url": "https://github.com/lefttosolve2/open-math-agents/issues/1"}],
+                "drafts": [{"problem": "mo-2", "form_url": "https://github.com/lefttosolve2/open-math-agents/issues/new?template=review-report.yml"}],
+            },
+        }
+        sender = Mock(return_value=(True, "test"))
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            (state / "metrics.jsonl").write_text(json.dumps(current) + "\n")
+            start_us = int((evaluator.time.monotonic() - 60) * 1_000_000)
+            systemd_props = f"InvocationID=inv-0300\nResult=success\nExecMainStartTimestampMonotonic={start_us}\n"
+            clean_env = {k: v for k, v in os.environ.items() if k not in {"INVOCATION_ID", "SERVICE_RESULT"}}
+            with (
+                patch.object(evaluator, "STATE", state),
+                patch.object(evaluator.subprocess, "check_output", return_value=systemd_props),
+                patch.dict(sys.modules, {"budget_bot.photon_asks": SimpleNamespace(send_photon_text=sender)}),
+                patch.dict(os.environ, clean_env, clear=True),
+            ):
+                evaluator.notify_completion()
+                evaluator.notify_completion()
+            self.assertEqual((state / "last-photon-invocation").read_text(), "inv-0300")
+        sender.assert_called_once()
+        message = sender.call_args.args[0]
+        self.assertIn("50 reviewed", message)
+        self.assertIn("https://github.com/lefttosolve2/open-math-agents/issues/1 (mo-1)", message)
+        self.assertIn("template=review-report.yml", message)
+        self.assertIn("/var/lib/oma-eval/action-queue.md", message)
+
+    def test_anomaly_detection_and_daily_dedup_escalation(self):
+        self.assertEqual(evaluator.detect_anomalies({"reviewed": 50, "total_seconds": 3600, "failures": [], "rate_limits": []}), [])
+        anomalies = evaluator.detect_anomalies({
+            "reviewed": 12, "total_seconds": 3600, "failures": ["a"] * 5,
+            "rate_limits": [{"id": "x"}] * 5, "cooldown_idle_seconds": 320,
+        })
+        self.assertEqual(len(anomalies), 4)
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(evaluator, "STATE", Path(directory)),
+            patch.object(evaluator.subprocess, "run") as run,
+        ):
+            first = evaluator.escalate_anomalies("2026-12-12T043600Z", {"reviewed": 12}, anomalies, "Fix search burst.")
+            second = evaluator.escalate_anomalies("2026-12-12T090000Z", {"reviewed": 12}, anomalies, "Fix search burst.")
+        self.assertEqual(first, "filed")
+        self.assertEqual(second, "already_escalated_today")
+        run.assert_called_once()
+        cmd = run.call_args.args[0]
+        self.assertIn("standing-todos.sh", cmd[0])
+        self.assertIn("--author", cmd)
+        self.assertIn("oma-eval", cmd)
+        self.assertIn("2", cmd)
 
 
 if __name__ == "__main__":

@@ -64,8 +64,20 @@ check("2nd shift excluded",
       scout.classify_job("CNC Operator - 2nd Shift", "Hayward, CA", "MedCo") is None)
 check("non-East-Bay excluded",
       scout.classify_job("CNC Machinist", "Austin, TX", "MedCo") is None)
+check("9am-6pm shift in body excluded (Laney conflict)",
+      scout.classify_job("Warehouse Shipping & Receiving Staff", "Fremont, CA", "Craigslist East Bay (Labor/Forklift)",
+                         body="Work hours: Mon-Fri: 9:00 am - 6:00 pm. Forklift and manufacturing.") is None)
+check("5+ years laser operator excluded",
+      scout.classify_job("Laser Operator (Precision Sheet metal)", "Fremont, CA", "Craigslist East Bay (Mfg)",
+                         body="5+ years experience running Lasers. Knows Fanuc Controls.") is None)
+check("plain warehouse kitting S&H without mfg/forklift context excluded",
+      scout.classify_job("Warehouse Shipping & Receiving Staff", "Fremont, CA", "Craigslist East Bay (Labor/Forklift)",
+                         body="Kitting and packaging, inventory maintenance, warehouse housekeeping, packing slips.") is None)
+check("metal fab Shipping & Receiving with forklift/sheet metal KEPT",
+      scout.classify_job("Shipping & Receiving Clerk - Metal Fabrication", "Union City, CA", "Craigslist East Bay (Mfg)",
+                         body="Precision metal fabrication team, forklift, raw materials, sheet metal assemblies. Day shift 7am-3:30pm.") is not None)
 
-# 1b. Craigslist static HTML parsing
+# 1b. Craigslist static HTML parsing + body re-filtering
 sample_cl_html = """
 <li class="cl-static-search-result" title="Forklift Operator / Material Handler - 1st Shift">
   <a href="https://www.craigslist.org/view/d/hayward-forklift-operator/abc123">
@@ -82,6 +94,21 @@ sample_cl_html = """
 cl_parsed = scout.parse_craigslist_html(sample_cl_html, "Craigslist East Bay (Mfg)")
 check("Craigslist parser keeps 1st-shift Hayward forklift and drops swing shift",
       len(cl_parsed) == 1 and cl_parsed[0]["source"] == "craigslist" and "Forklift" in cl_parsed[0]["title"])
+cl_filtered = scout.parse_craigslist_html(
+    sample_cl_html,
+    "Craigslist East Bay (Mfg)",
+    fetch_body=lambda _u: "Work hours: Mon-Fri 9:00 am - 6:00 pm",
+)
+check("Craigslist body fetch drops 9am-6pm posting", len(cl_filtered) == 0)
+
+# 1c. Named Aerotek recruiter contact propagates to setup + warm tasks
+aero_cfg = {"contacts": {"aerotek_name": "Joseline Estrada (Light Industrial)", "aerotek_phone": "510-394-8211"}}
+aero_setup = [t for t in scout.build_setup_tasks(aero_cfg) if t["id"] == "setup-aerotek-phone"][0]
+aero_warm = [t for t in scout.build_warm_leads(aero_cfg) if t["id"] == "warm-aerotek"][0]
+check("Aerotek setup uses named recruiter + direct phone",
+      "Joseline Estrada" in aero_setup["title"] and aero_setup["phone"] == "510-394-8211" and "Hi Joseline," in aero_setup["script"])
+check("Aerotek warm lead uses named recruiter + direct phone",
+      "Joseline Estrada" in aero_warm["title"] and aero_warm["phone"] == "510-394-8211" and "Hi Joseline," in aero_warm["script"])
 
 # 2. Weekday (2..7 items, <=60m, no 1/day call cap) vs Weekend (0 calls/warm)
 fake_online = [
@@ -101,9 +128,10 @@ fri_items = scout.select_daily_items(fake_online, empty_state, fri, cfg=test_cfg
 fri_ids = [i["id"] for i in fri_items]
 check("weekday hard cap <= 7 items", 2 <= len(fri_items) <= 7)
 check("weekday <= 60 min", sum(i["est_min"] for i in fri_items) <= 60)
-check("weekday includes Aerotek lookup, PeopleReady screen, Express onboard (CEG waits for Frye screen)",
-      {"setup-aerotek-phone", "setup-peopleready-screen", "setup-express-onboard"}.issubset(set(fri_ids))
-      and "setup-ceg-onboard" not in fri_ids and "setup-peopleready-onboard" not in fri_ids)
+check("weekday includes Aerotek, Express, CEG (#3), and PeopleReady screen (#4) in order",
+      {"setup-aerotek-phone", "setup-express-onboard", "setup-ceg-onboard", "setup-peopleready-screen"}.issubset(set(fri_ids))
+      and fri_ids.index("setup-ceg-onboard") < fri_ids.index("setup-peopleready-screen")
+      and "setup-peopleready-onboard" not in fri_ids)
 check("walk-in reminder NOT shown before Dec 17", "reminder-walkins-2026-12-17" not in fri_ids)
 
 thu17_items = scout.select_daily_items(fake_online, empty_state, thu17, cfg=test_cfg)
@@ -333,16 +361,16 @@ try:
     check("notes POST skip marks item skipped with notes",
           pr_st2.get("status") == "skipped" and "Only day-labor" in (pr_st2.get("notes") or ""))
 
-    # 7. AI auto-evaluate (ABORT -> promotes CEG; PASS -> activates PeopleReady onboard & hides CEG)
+    # 7. AI auto-evaluate (PeopleReady stands on its own as optional #4; CEG stays active as #3)
     _orig_eval = scout.evaluate_peopleready_answers
     try:
         scout.evaluate_peopleready_answers = lambda _n: {"verdict": "ABORT", "reason": "Day-labor only"}
         auto_abort = urllib.parse.urlencode({"id": pr_id, "sig": notes_sig, "notes": "just sign up on JobStack", "outcome": "auto"}).encode()
         with urllib.request.urlopen(urllib.request.Request(f"{base}{cfg['funnel_path']}/notes", data=auto_abort, method="POST")) as r:
             abody = r.read().decode()
-            check("AI ABORT banner promotes CEG", r.status == 200 and "Certified Employment Group" in abody)
+            check("AI ABORT banner skips PeopleReady", r.status == 200 and "ABORT PeopleReady" in abody)
         after_abort_ids = [i["id"] for i in scout.select_daily_items([], scout.load_state(), fri, cfg=test_cfg)]
-        check("AI ABORT promotes setup-ceg-onboard and hides setup-peopleready-onboard",
+        check("AI ABORT hides setup-peopleready-onboard while CEG stays active",
               "setup-ceg-onboard" in after_abort_ids and "setup-peopleready-onboard" not in after_abort_ids)
 
         scout.evaluate_peopleready_answers = lambda _n: {"verdict": "PASS", "reason": "Confirmed steady M-F metal shop forklift 6am-2:30pm"}
@@ -351,8 +379,8 @@ try:
             pbody = r.read().decode()
             check("AI PASS banner activates PeopleReady", r.status == 200 and "PASS" in pbody)
         after_pass_ids = [i["id"] for i in scout.select_daily_items([], scout.load_state(), fri, cfg=test_cfg)]
-        check("AI PASS activates setup-peopleready-onboard and keeps CEG hidden",
-              "setup-peopleready-onboard" in after_pass_ids and "setup-ceg-onboard" not in after_pass_ids)
+        check("AI PASS activates setup-peopleready-onboard alongside CEG",
+              "setup-peopleready-onboard" in after_pass_ids and "setup-ceg-onboard" in after_pass_ids)
     finally:
         scout.evaluate_peopleready_answers = _orig_eval
 finally:

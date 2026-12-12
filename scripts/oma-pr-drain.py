@@ -16,14 +16,17 @@ Usage:
 import argparse
 import datetime as dt
 import fcntl
+import hashlib
 import json
 import os
 import re
 import sys
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "oma-tools"))
+from submission_checks import LookupFailed, github as gh_request, screen
 
 UPSTREAM_REPO = "lefttosolve2/open-math-agents"
 FORK_OWNER = "zazesty"
@@ -111,6 +114,7 @@ def normalize_entry(raw: dict) -> dict | None:
         "body": body,
         "queued_at": raw.get("queued_at") or now_iso(),
         "attempts": int(raw.get("attempts", 0)),
+        "source_sha": raw.get("source_sha"),
     }
 
 
@@ -154,30 +158,65 @@ def dedup_entries(existing: list[dict], incoming: list[dict]) -> list[dict]:
     return [by_id[pid] for pid in order]
 
 
-def gh_request(method: str, path: str, token: str, payload: dict | None = None):
-    url = f"https://api.github.com{path}"
-    data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    headers = {
-        "User-Agent": "astra-oma-pr-drain",
-        "Accept": "application/vnd.github+json",
-        "Authorization": f"Bearer {token}",
-    }
-    if data is not None:
-        headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=25) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-            return resp.status, (json.loads(raw) if raw else {})
-    except urllib.error.HTTPError as exc:
-        raw = exc.read().decode("utf-8", errors="replace")
-        try:
-            body = json.loads(raw) if raw else {}
-        except json.JSONDecodeError:
-            body = {"raw": raw[:300]}
-        return exc.code, body
-    except Exception as exc:
-        return 0, {"error": str(exc)}
+def repair_batch(item: dict, keep: list[str], token: str) -> dict:
+    """Publish a deterministic subset branch from the already checked proof commit."""
+    owner, _, original = item["head"].partition(":")
+    if owner != FORK_OWNER or not original.startswith("oma/"):
+        raise LookupFailed("queued head is outside the OMA fork")
+    fork = f"/repos/{FORK_OWNER}/open-math-agents"
+
+    def call(method, path, expected, payload=None):
+        status, result = gh_request(method, f"{fork}{path}", token, payload)
+        if status != expected:
+            raise LookupFailed(f"repair {method} {path} returned HTTP {status}", status)
+        return result
+
+    head = call("GET", f"/git/ref/heads/{urllib.parse.quote(original)}", 200)["object"]["sha"]
+    if item.get("source_sha") and item["source_sha"] != head:
+        raise LookupFailed("queued fork branch moved after verification")
+    commit = call("GET", f"/git/commits/{head}", 200)
+    if len(commit["parents"]) != 1:
+        raise LookupFailed("queued head must contain a single proof commit")
+    parent = commit["parents"][0]["sha"]
+    diff = call("GET", f"/compare/{parent}...{head}", 200)
+    files = {f["filename"]: f for f in diff["files"] if f["status"] == "added"}
+    if len(diff["files"]) != len(files) or set(files) != set(item["files"]):
+        raise LookupFailed("fork branch contains changes outside the queued proof manifest")
+    digest = hashlib.sha256(json.dumps([head, keep]).encode()).hexdigest()[:24]
+    branch = f"oma/salvage-{digest}"
+    status, ref = gh_request("GET", f"{fork}/git/ref/heads/{branch}", token)
+    if status == 404:
+        base_tree = call("GET", f"/git/commits/{parent}", 200)["tree"]["sha"]
+        tree = call("POST", "/git/trees", 201, {
+            "base_tree": base_tree,
+            "tree": [{"path": path, "mode": "100644", "type": "blob", "sha": files[path]["sha"]}
+                     for path in keep],
+        })["sha"]
+        replacement = call("POST", "/git/commits", 201, {
+            "message": f"OMA batch salvage {digest}", "tree": tree, "parents": [parent],
+        })["sha"]
+        status, _ = gh_request("POST", f"{fork}/git/refs", token, {
+            "ref": f"refs/heads/{branch}", "sha": replacement,
+        })
+        if status != 201:
+            raise LookupFailed(f"repair branch creation returned HTTP {status}", status)
+    elif status == 200:
+        replacement = ref["object"]["sha"]
+        existing = call("GET", f"/git/commits/{replacement}", 200)
+        recovered = call("GET", f"/compare/{parent}...{replacement}", 200)["files"]
+        if (len(existing["parents"]) != 1 or existing["parents"][0]["sha"] != parent
+                or {f["filename"]: (f["status"], f["sha"]) for f in recovered}
+                != {path: ("added", files[path]["sha"]) for path in keep}):
+            raise LookupFailed("existing salvage branch differs from expected proof blobs")
+    else:
+        raise LookupFailed(f"salvage branch lookup returned HTTP {status}", status)
+    ids = [Path(path).stem for path in keep]
+    title = f"[batch] {len(ids)} files: {', '.join(ids)}"
+    credit = [line for line in item["body"].splitlines()
+              if line.startswith(("Credit:", "Agent:", "Model:"))]
+    body = "\n".join([*credit, "", "Verified Lean proofs:", *[f"- `{path}`" for path in keep]])
+    return {**item, "head": f"{FORK_OWNER}:{branch}", "source_sha": replacement, "files": keep,
+            "title": title, "body": body, "is_batch": True}
 
 
 def is_expired(item: dict) -> bool:
@@ -215,7 +254,7 @@ def drain(items: list[dict], token: str, dry_run: bool, max_per_run: int) -> lis
             pr = data[0]
             log(f"ALREADY_OPENED {pid} -> #{pr.get('number')} ({pr.get('state')})")
             continue
-        if st in (0, 403, 429) or st >= 500:
+        if st != 200 or not isinstance(data, list):
             log(f"RETRY_LATER {pid}: pulls lookup returned HTTP {st}")
             item["attempts"] = item.get("attempts", 0) + 1
             remaining.append(item)
@@ -223,50 +262,37 @@ def drain(items: list[dict], token: str, dry_run: bool, max_per_run: int) -> lis
                 rate_limited = True
             continue
 
-        # 2. Check if any target file already exists on upstream/main
-        on_main_hit = None
-        transient_err = None
-        for fpath in item["files"]:
-            q_file = urllib.parse.quote(fpath, safe="/")
-            st, _ = gh_request("GET", f"/repos/{UPSTREAM_REPO}/contents/{q_file}?ref={item['base']}", token)
-            if st == 200:
-                on_main_hit = fpath
-                break
-            if st != 404:
-                transient_err = (fpath, st)
-                break
-        if on_main_hit:
-            tag = "DROP_BATCH_CONFLICT" if item.get("is_batch") else "DROP_ON_MAIN"
-            log(f"{tag} {pid}: {on_main_hit} already exists on {UPSTREAM_REPO}:{item['base']}")
-            continue
-        if transient_err:
-            fpath, st = transient_err
-            log(f"RETRY_LATER {pid}: contents check for {fpath} returned HTTP {st}")
+        # Verify each file against the live base and open upstream PRs.
+        try:
+            if item.get("source_sha"):
+                owner, _, branch = item["head"].partition(":")
+                ref = urllib.parse.quote(branch)
+                st, data = gh_request("GET", f"/repos/{owner}/open-math-agents/git/ref/heads/{ref}", token)
+                if st != 200 or data["object"]["sha"] != item["source_sha"]:
+                    raise LookupFailed("verified fork head unavailable or changed", st)
+            blocked = screen(item["files"], lambda path: gh_request("GET", path, token), item["base"])
+            keep = [path for path in item["files"] if path not in blocked]
+            for path, reason in blocked.items():
+                log(f"PROOF_SKIPPED {pid} {path} {json.dumps(reason, sort_keys=True)}")
+            if not keep:
+                continue
+            if blocked:
+                if dry_run:
+                    log(f"DRY_RUN_WOULD_SALVAGE {pid} {len(keep)}/{len(item['files'])}")
+                    remaining.append(item)
+                else:
+                    replacement = repair_batch(item, keep, token)
+                    log(f"BATCH_SALVAGED {pid} {replacement['head']} {len(keep)}/{len(item['files'])}")
+                    # Persist the new head before any PR creation, so a lost response cannot duplicate it.
+                    remaining.append(replacement)
+                continue
+        except (LookupFailed, KeyError, TypeError) as error:
+            log(f"RETRY_LATER {pid}: {error}")
             item["attempts"] = item.get("attempts", 0) + 1
             remaining.append(item)
-            if st in (403, 429):
+            if getattr(error, "status", 0) in (403, 429):
                 rate_limited = True
             continue
-
-        # 3. For single-file PRs, check if another contributor already has an exact-title open PR
-        if not item.get("is_batch"):
-            q_search = urllib.parse.quote(f'repo:{UPSTREAM_REPO} is:pr is:open "{pid}" in:title')
-            st, sdata = gh_request("GET", f"/search/issues?q={q_search}&per_page=10", token)
-            if st == 200 and isinstance(sdata, dict):
-                exact = [
-                    it for it in sdata.get("items", [])
-                    if it.get("title", "").strip() == pid
-                ]
-                if exact:
-                    log(f"DROP_CLAIMED {pid}: exact-title open PR #{exact[0].get('number')} by {exact[0].get('user', {}).get('login')}")
-                    continue
-            elif st in (0, 403, 429) or st >= 500:
-                log(f"RETRY_LATER {pid}: search returned HTTP {st}")
-                item["attempts"] = item.get("attempts", 0) + 1
-                remaining.append(item)
-                if st in (403, 429):
-                    rate_limited = True
-                continue
 
         if dry_run:
             log(f"DRY_RUN_WOULD_OPEN {pid} ({item['head']} -> {item['base']})")
@@ -289,11 +315,6 @@ def drain(items: list[dict], token: str, dry_run: bool, max_per_run: int) -> lis
             log(f"OPENED {pid} -> #{pdata.get('number')} {pdata.get('html_url')}")
             time.sleep(2.0)
             continue
-        if st == 422:
-            msg = json.dumps(pdata)[:240]
-            log(f"DROP_422 {pid}: {msg}")
-            continue
-
         # Transient error (502/503/504/429/403/network)
         msg = json.dumps(pdata)[:200]
         log(f"RETRY_LATER {pid}: POST /pulls HTTP {st} ({msg})")
@@ -320,6 +341,9 @@ def main() -> int:
     try:
         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
+        if args.merge:
+            log("Queue lock busy. Incoming entries were not merged.")
+            return 1
         return 0
 
     existing = read_jsonl(QUEUE_PATH)

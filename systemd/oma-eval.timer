@@ -2,7 +2,7 @@
 Description=Evaluate Left to Solve review queues daily
 
 [Timer]
-OnCalendar=*-*-* 08:30:00 America/Los_Angeles
+OnCalendar=*-*-* 03:00:00 America/Los_Angeles
 Persistent=true
 
 [Install]

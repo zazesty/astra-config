@@ -1,0 +1,13 @@
+[Unit]
+Description=Send morning Photon recap for Left to Solve verifier
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+StateDirectory=oma-eval
+StateDirectoryMode=0700
+UMask=0077
+WorkingDirectory=/var/lib/oma-eval
+ExecStart=/usr/bin/python3 /root/astra-config/scripts/oma-eval.py --notify-completion
+TimeoutStartSec=2min

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import tempfile
 import time
@@ -15,9 +16,94 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import orchestrate
 import post_run_report
+import proof_presubmit
 from prepass import _run_check_with_pgkill, build_proof_skeleton, update_cache
 from scanner import is_cached_skip, scan_candidates
 from scoring import points_v2, tractability_rank, utility_of
+
+
+class TestProofPresubmit(unittest.TestCase):
+    def test_managed_timeout_stops_only_one_checker_service(self):
+        timeout = subprocess.CompletedProcess([], 1, "Finished with result: timeout\n", "")
+        with (
+            mock.patch.object(proof_presubmit.os, "geteuid", return_value=1000),
+            mock.patch.object(proof_presubmit.os, "getegid", return_value=1000),
+            mock.patch.object(proof_presubmit.subprocess, "run", return_value=timeout) as runner,
+            self.assertRaises(proof_presubmit.CheckerTimeout),
+        ):
+            proof_presubmit.run_checker(Path("/fixture"), "proofs/mo-1.lean", Path("/fixture/verdict.json"), 2)
+        command = runner.call_args.args[0]
+        self.assertIn("--uid=1000", command)
+        self.assertIn("--property=NoNewPrivileges=yes", command)
+        self.assertIn("--property=KillMode=control-group", command)
+        self.assertIn("--property=RuntimeMaxSec=2s", command)
+        self.assertIn("--collect", command)
+
+    def test_managed_git_hook_reuses_exact_receipt_and_blocks_changed_proofs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo, remote = root / "work", root / "fork.git"
+            subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+            subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
+
+            def git(*args, check=True):
+                return subprocess.run(["git", *args], cwd=repo, text=True, capture_output=True, check=check)
+
+            git("config", "user.name", "Fixture")
+            git("config", "user.email", "fixture@example.org")
+            git("remote", "add", "origin", str(remote))
+            (repo / "tools").mkdir()
+            checker = repo / "tools" / "check.sh"
+            checker.write_text(
+                "#!/bin/sh\necho ran >> .git/checker-runs\n"
+                "if grep -qx valid \"$1\"; then "
+                "printf '{\"verdict\":\"accepted\",\"file\":\"%s\"}\\n' \"$1\" > \"$2\"; "
+                "else echo REJECTED; exit 1; fi\n"
+            )
+            checker.chmod(0o755)
+            git("add", "tools")
+            git("commit", "-qm", "Pinned base")
+            git("update-ref", "refs/remotes/upstream/main", "HEAD")
+            hook = repo / ".git" / "hooks" / "pre-push"
+            hook.write_text("#!/bin/sh\ncat >> .git/previous-hook-ran\n")
+            hook.chmod(0o755)
+            proof_presubmit.install_hook(repo)
+            proof_presubmit.install_hook(repo)
+            (repo / "proofs").mkdir()
+            proof = repo / "proofs" / "mo-2.lean"
+            proof.write_text("valid\n")
+            base = git("rev-parse", "HEAD").stdout.strip()
+            helper = Path(proof_presubmit.__file__).resolve()
+            batch = [sys.executable, str(helper), "batch-check", "mo-2"]
+            first = subprocess.run(batch, cwd=repo, text=True, capture_output=True, check=True)
+            self.assertIn("receipt ready", first.stdout)
+            second = subprocess.run(batch, cwd=repo, text=True, capture_output=True, check=True)
+            self.assertIn("receipt reused", second.stdout)
+            self.assertEqual((repo / ".oma/my_drafts/mo-2.lean").read_bytes(), proof.read_bytes())
+            git("checkout", "-qb", "oma/batch-fixture")
+            git("add", "proofs")
+            git("commit", "-qm", "Accepted proof")
+            git("push", "origin", "oma/batch-fixture")
+            self.assertEqual((repo / ".git" / "checker-runs").read_text(), "ran\n")
+            self.assertIn("refs/heads/oma/batch-fixture", (repo / ".git" / "previous-hook-ran").read_text())
+            pushed = git("rev-parse", "HEAD").stdout.strip()
+
+            proof.write_text("changed after acceptance\n")
+            git("add", "proofs")
+            git("commit", "-qm", "Changed proof")
+            rejected = git("push", "origin", "oma/batch-fixture", check=False)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn("did not pass the upstream Lean checker", rejected.stderr)
+            self.assertIn(pushed, git("ls-remote", "origin", "refs/heads/oma/batch-fixture").stdout)
+            self.assertEqual((repo / ".git" / "checker-runs").read_text(), "ran\nran\n")
+
+            git("reset", "--hard", pushed)
+            (repo / "README").write_text("Unrelated change")
+            git("add", "README")
+            git("commit", "-qm", "Unrelated change")
+            rejected = git("push", "origin", "oma/batch-fixture", check=False)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn("only add proof files", rejected.stderr)
 
 
 class TestScoringV2(unittest.TestCase):
@@ -317,6 +403,7 @@ class TestResilienceFixes(unittest.TestCase):
                  mock.patch.object(post_run_report, "LOG_DIR", td_path), \
                  mock.patch.object(post_run_report, "fetch_leaderboard_rank", return_value="rank 10/500"), \
                  mock.patch.object(post_run_report, "send_photon", return_value="photon_ok:ok"), \
+                 mock.patch.object(post_run_report, "log_outcomes", return_value={"cohorts": {}, "errors": []}), \
                  mock.patch.object(post_run_report.subprocess, "run", side_effect=fake_run):
                 out = post_run_report.evaluate_and_report("2026-12-09")
 

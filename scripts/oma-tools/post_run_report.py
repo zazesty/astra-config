@@ -22,6 +22,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from submission_outcomes import log_outcomes
+
 LOG_DIR = Path.home() / ".local" / "state" / "oma-nightly"
 STANDING_TODOS = Path("/root/astra-config/scripts/standing-todos.sh")
 TODOS_JSON = Path.home() / ".local" / "state" / "astra" / "standing-todos.json"
@@ -191,9 +193,8 @@ def evaluate_and_report(date_str: str, dry_run: bool = False) -> dict[str, Any]:
         actions.append(send_photon(msg, dry_run=dry_run))
     elif res["solved"] >= 1:
         actions.extend(close_open_oma_todos(date_str, res["solved"], dry_run=dry_run))
-        est_pts = res["solved"] * 32
         msg = (
-            f"OMA nightly ({date_str}): +{res['solved']} proofs (est. ~{est_pts} pts) — "
+            f"OMA nightly ({date_str}): {res['solved']} proofs reported by the run — "
             f"{res['detail']} | {rank_str}."
         )
         actions.append(send_photon(msg, dry_run=dry_run))
@@ -223,7 +224,16 @@ def evaluate_and_report(date_str: str, dry_run: bool = False) -> dict[str, Any]:
             )
         )
 
-    return {"date": date_str, "parsed": res, "rank": rank_str, "actions": actions}
+    try:
+        outcomes = log_outcomes(LOG_DIR / "submission-outcomes.jsonl", date_str, rank_str, dry_run=dry_run)
+        tracking = {
+            "cohort": outcomes["cohorts"].get(date_str),
+            "open_rejections": outcomes.get("open_rejections"),
+            "errors": outcomes["errors"],
+        }
+    except (OSError, ValueError) as error:
+        tracking = {"errors": [str(error)]}
+    return {"date": date_str, "parsed": res, "rank": rank_str, "actions": actions, "tracking": tracking}
 
 
 def main() -> int:

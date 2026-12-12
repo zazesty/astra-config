@@ -1,0 +1,11 @@
+[Unit]
+Description=Email ChatGPT Plus weekly usage calibration
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root
+ExecStart=/usr/bin/python3 /root/astra-config/scripts/codex-weekly-usage.py --minimum-free 15 --not-before 2026-12-17
+TimeoutStartSec=60
+UMask=0077

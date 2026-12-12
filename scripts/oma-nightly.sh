@@ -40,6 +40,12 @@ cleanup() {
     local rc=$?
     if [ "$VM_STARTED" -eq 1 ]; then
         local pulled="$LOG_DIR/pulled_pending_prs.jsonl"
+        local events="$LOG_DIR/pulled_submission_events.jsonl"
+        if scp -q -o ConnectTimeout=10 -o BatchMode=yes \
+            "$VM_NAME:~/open-math-agents/.oma/my_drafts/submission-events.jsonl" \
+            "$events" 2>/dev/null; then
+            mv -f "$events" "$LOG_DIR/submission-events.jsonl"
+        fi
         rm -f "$pulled"
         if scp -q -o ConnectTimeout=10 -o BatchMode=yes \
             "$VM_NAME:~/open-math-agents/.oma/my_drafts/pending_prs.jsonl" "$pulled" 2>/dev/null; then
@@ -153,6 +159,15 @@ cd ~/open-math-agents
 echo "[sync] HEAD=$(git log -1 --format='%h %ci %s') git_size=$(du -sh .git | awk '{print $1}')"
 SYNC_EOF
 
+# Install the session's proof-only pre-push guard on the scheduled VM.
+ssh -o ConnectTimeout=10 -o BatchMode=yes "$VM_NAME" 'mkdir -p ~/.local/share/astra-oma'
+scp -q -o ConnectTimeout=10 -o BatchMode=yes \
+    "$(dirname "$0")/oma-tools/proof_presubmit.py" \
+    "$(dirname "$0")/oma-tools/batch_submit.py" \
+    "$(dirname "$0")/oma-tools/submission_checks.py" "$VM_NAME:.local/share/astra-oma/"
+ssh -o ConnectTimeout=10 -o BatchMode=yes "$VM_NAME" \
+    'cd ~/open-math-agents && python3 ~/.local/share/astra-oma/proof_presubmit.py install'
+
 START_EPOCH=$(date +%s)
 WRAP_EPOCH=$((START_EPOCH + 5400)) # +1.5h (90m) active problem-solving
 WRAP_TIME=$(date -d "@$WRAP_EPOCH" "+%H:%M %Z")
@@ -166,11 +181,10 @@ You are running an autonomous nightly high-yield OMA session on Gemini 4 Neon Me
 
 2. **Adaptive Scouting & Solving (until ${WRAP_TIME}):**
    - Maximize **verified leaderboard points per minute** (Scoring v2: fresh community \`statements/*\`, tractable \`known\` theorems, and \`reductions/*\` steps — skip famous open conjectures like Ryser/Reed/Erdős/Collatz/ZFC-independent brick walls in seconds).
-   - Scout in bulk with scripts (filtering by recent merges, statement size, high-yield formalizers, 0 open PRs on \`lefttosolve2/open-math-agents\`, and absent on \`upstream/main\`). Re-sync \`git fetch --depth=50 upstream main --no-tags && git reset --hard upstream/main\` mid-session if fresh veins dry up.
-   - Run \`tools/oma.sh check <id>\` in parallel across 3–6 candidate proofs at a time when appropriate; cap any single stubborn target at ~10–12 min / 3 strategies before moving on; truncate verbose Lean/lake output to the last 40 lines.
-   - For every \`ACCEPTED\` proof, immediately back up to \`.oma/my_drafts/<id>.lean\`.
-   - Submit verified proofs in FIFO batches of **3–8 files (~5 ideal)** (grouping by family is fine if already ready together, but never hold finished proofs waiting for a match; branch off \`upstream/main\` as \`oma/batch-${TODAY//-/}-<n>\`, title \`[batch] N files: id1, id2, ...\`, push to \`origin\`, open PRs SERIALLY with 1–2s spacing crediting \`@zazesty\`, \`Agent: antigravity\`, \`Model: Gemini 4 Neon\`). If \`POST /pulls\` hits 502/504/429 after 2–3 retries, append \`{"id":"...","branch":"...","files":["proofs/..."],"title":"..."}\` to \`.oma/my_drafts/pending_prs.jsonl\` and keep moving — zaz-astra drains it off-VM.
-   - Workflow-scope fallback: if \`git push origin\` rejects commits touching \`.github/workflows/*\`, branch off \`origin/main\` instead with only the verified proof files.
+   - Run \`~/oma-kaizen/tools/scout_clean.py\` on lean-dev before drafting community statements. It filters by statement size, formalizer, existing proofs and drafts, and searches GitHub across open PR titles for each candidate. Use output from the current scout invocation. If it returns a partial list, use the checked candidates and defer the rest. While a lookup is unavailable, keep processing drafts already verified. Re-sync \`git fetch --depth=50 upstream main --no-tags && git reset --hard upstream/main\` mid-session if fresh veins dry up, then rerun scouting.
+   - Run \`~/oma-kaizen/tools/check_batch.sh <id1> <id2> ...\` to check candidate proofs. It uses the upstream Lean checker and records acceptance receipts during the first check. Cap single stubborn targets at ~10–12 min / 3 strategies before moving on.
+   - The pre-push hook accepts proof-only batches and rechecks any proof whose receipt is missing or stale. Fix or remove blocked proofs before retrying the batch.
+   - Submit verified proofs in FIFO batches of **3–8 files (~5 ideal)** using \`OMA_USE_CHECKER_CGROUP=1 python3 ~/.local/share/astra-oma/batch_submit.py --ids ID1,ID2,... --batch-size 8 --model "Gemini 4 Neon"\` on lean-dev. Pass only a ready batch. Run it on main after any active checker finishes and never overlap submissions. The helper pushes, rechecks competition immediately before opening the PR, and queues unavailable checks or contested batches for off-VM pruning. Keep working through later candidates while a batch is queued.
 
 3. **Wrap-Up & Mandatory Self-Kaizen (starting at ${WRAP_TIME}, ~20–25 min):**
    - Finish/push/queue any in-progress verified proofs and reset \`~/open-math-agents\` cleanly to \`main\` (\`git clean -fd proofs/\`).

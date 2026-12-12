@@ -13,12 +13,16 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import re
 import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Any
+
+from proof_presubmit import gate_commit
+from submission_checks import LookupFailed, github, screen
 
 UPSTREAM_REPO = "lefttosolve2/open-math-agents"
 FORK_OWNER = "zazesty"
@@ -55,13 +59,30 @@ def submit_batch(
     agent_label: str = "antigravity",
     points_map: dict[str, int] | None = None,
 ) -> dict[str, Any]:
+    files = [f"proofs/{pid}.lean" for pid in ids]
+    screened_out = {}
+    token = ""
+    try:
+        auth = run(["gh", "auth", "token"], repo, timeout=10)
+        if auth.returncode == 0:
+            token = auth.stdout.strip()
+        if token:
+            screened_out = screen(files, lambda path: github("GET", path, token))
+    except (LookupFailed, subprocess.SubprocessError):
+        # The final check still runs. If unavailable after push, leave the branch for the drainer.
+        pass
+    ids = [pid for pid, path in zip(ids, files) if path not in screened_out]
+    files = [path for path in files if path not in screened_out]
+    if not ids:
+        return {"status": "screened_out", "ids": [], "screened_out": screened_out}
+
     date_tag = dt.datetime.now().strftime("%Y%m%d")
     branch = next_branch_name(repo, date_tag)
-    files = [f"proofs/{pid}.lean" for pid in ids]
+    result = {"branch": branch, "ids": ids, "screened_out": screened_out}
     total_pts = sum((points_map or {}).get(pid, 0) for pid in ids)
 
     if len(ids) == 1:
-        title = f"Proof of {ids[0]}"
+        title = ids[0]
     else:
         shown = ", ".join(ids[:5])
         title = f"[batch] {len(ids)} files: {shown}"
@@ -80,6 +101,16 @@ def submit_batch(
         body_lines.append(f"\nEstimated points (v2): {total_pts}")
     body = "\n".join(body_lines) + "\n"
 
+    pending = {"id": branch, "branch": branch, "files": files, "title": title, "body": body}
+    if run(["git", "symbolic-ref", "--short", "HEAD"], repo).stdout.strip() != "main":
+        return {**result, "status": "presubmit_blocked", "error": "Start submission on main"}
+    if run(["git", "diff", "--quiet", "HEAD", "--"], repo).returncode:
+        return {**result, "status": "presubmit_blocked", "error": "Tracked worktree has changes"}
+    for pid, path in zip(ids, files):
+        target = repo / path
+        if target.exists() and target.read_bytes() != (repo / ".oma" / "my_drafts" / f"{pid}.lean").read_bytes():
+            return {**result, "status": "presubmit_blocked", "error": f"Would replace existing {path}"}
+
     # Try upstream/main first; fallback to origin/main if workflow scope blocks push
     pushed = False
     for base_ref in ("upstream/main", "origin/main"):
@@ -97,8 +128,15 @@ def submit_batch(
         cm = run(["git", "commit", "-m", title], repo)
         if cm.returncode != 0:
             continue
+        head = run(["git", "rev-parse", "HEAD"], repo).stdout.strip()
+        try:
+            gate_commit(repo, head)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            run(["git", "checkout", "main"], repo)
+            return {**result, "status": "presubmit_blocked", "error": str(error)}
         ps = run(["git", "push", "-u", "origin", branch], repo, timeout=90)
         if ps.returncode == 0:
+            pending["source_sha"] = head
             pushed = True
             break
         err = (ps.stderr or "") + (ps.stdout or "")
@@ -110,43 +148,34 @@ def submit_batch(
     run(["git", "checkout", "main"], repo)
 
     if not pushed:
-        return {"status": "push_failed", "branch": branch, "ids": ids}
+        return {**result, "status": "push_failed"}
 
-    # Open PR serially with quick backoff retries
-    pr_url = ""
-    last_err = ""
-    for attempt in range(3):
-        if attempt > 0:
-            time.sleep(2 * attempt)
-        pr = run(
-            [
-                "gh", "pr", "create",
-                "--repo", UPSTREAM_REPO,
-                "--base", "main",
-                "--head", f"{FORK_OWNER}:{branch}",
-                "--title", title,
-                "--body", body,
-            ],
-            repo,
-            timeout=45,
-        )
-        if pr.returncode == 0:
-            pr_url = (pr.stdout or "").strip().splitlines()[-1]
-            return {"status": "opened", "branch": branch, "ids": ids, "url": pr_url}
-        last_err = (pr.stderr or pr.stdout or "").strip()
+    try:
+        if not token:
+            raise LookupFailed("GitHub authentication unavailable")
+        blocked = screen(files, lambda path: github("GET", path, token))
+    except (LookupFailed, subprocess.SubprocessError) as error:
+        append_pending_pr(repo, pending)
+        return {**result, "status": "queued", "error": str(error)}
+    if blocked:
+        append_pending_pr(repo, pending)
+        return {**result, "status": "queued_for_screening", "blocked": blocked}
 
-    # Queue for off-VM oma-pr-drain.py
-    append_pending_pr(
-        repo,
-        {
-            "id": ids[0] if len(ids) == 1 else branch,
-            "branch": branch,
-            "files": files,
-            "title": title,
-            "body": body,
-        },
-    )
-    return {"status": "queued", "branch": branch, "ids": ids, "error": last_err[:200]}
+    # A delayed reply can hide a successful POST. Let the drainer reconcile the exact head before retrying.
+    status, pr = github("POST", f"/repos/{UPSTREAM_REPO}/pulls", token, {
+        "base": "main", "head": f"{FORK_OWNER}:{branch}", "title": title, "body": body,
+    })
+    if status == 201:
+        return {**result, "status": "opened", "url": pr["html_url"]}
+    append_pending_pr(repo, pending)
+    return {**result, "status": "queued", "error": f"PR creation returned HTTP {status}"}
+
+
+def record_result(repo: Path, result: dict) -> None:
+    events = repo / ".oma" / "my_drafts" / "submission-events.jsonl"
+    events.parent.mkdir(parents=True, exist_ok=True)
+    with events.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps({"at": dt.datetime.now(dt.timezone.utc).isoformat(), **result}) + "\n")
 
 
 def main() -> int:
@@ -161,15 +190,22 @@ def main() -> int:
 
     repo = Path(args.repo).resolve()
     raw_ids = [x.strip() for x in args.ids.split(",") if x.strip()]
-    valid_ids = [pid for pid in raw_ids if (repo / ".oma" / "my_drafts" / f"{pid}.lean").exists()]
+    valid_ids = list(dict.fromkeys(
+        pid for pid in raw_ids
+        if re.fullmatch(r"[A-Za-z0-9_.-]+", pid)
+        and (repo / ".oma" / "my_drafts" / f"{pid}.lean").is_file()
+    ))
+    if not raw_ids or set(raw_ids) != set(valid_ids):
+        ap.error("--ids must list valid proof IDs with saved drafts")
     points_map = json.loads(args.points_json) if args.points_json else {}
 
     results: list[dict[str, Any]] = []
-    bs = max(1, min(5, args.batch_size))
+    bs = max(1, min(8, args.batch_size))
     for i in range(0, len(valid_ids), bs):
         chunk = valid_ids[i : i + bs]
         res = submit_batch(repo, chunk, model_label=args.model, agent_label=args.agent, points_map=points_map)
         results.append(res)
+        record_result(repo, res)
         if i + bs < len(valid_ids):
             time.sleep(2)
 

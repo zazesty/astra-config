@@ -161,10 +161,10 @@ def render_notes_page(cfg: dict, iid: str, it: dict, sig: str, error: str = "") 
     <textarea id="notes" name="notes" rows="5" placeholder="Paste or type notes from your call..."
               style="width:100%;box-sizing:border-box;padding:8px 10px;font-size:14px;border:1px solid #dadce0;border-radius:4px;margin-bottom:12px;">{existing_e}</textarea>
     <div style="font-size:14px;margin-bottom:14px;">
-      <label style="display:block;margin-bottom:6px;"><strong><input type="radio" name="outcome" value="auto" checked> Let AI evaluate &amp; decide (PASS → PeopleReady; else ABORT → promote CEG)</strong></label>
+      <label style="display:block;margin-bottom:6px;"><strong><input type="radio" name="outcome" value="auto" checked> Let AI evaluate &amp; decide (PASS → add PeopleReady as Staffer #4; else ABORT)</strong></label>
       <label style="display:block;margin-bottom:6px;color:#555;"><input type="radio" name="outcome" value="keep_open"> Manual: save notes &amp; keep open (check back tomorrow)</label>
       <label style="display:block;margin-bottom:6px;color:#555;"><input type="radio" name="outcome" value="done"> Manual: PASS PeopleReady</label>
-      <label style="display:block;color:#555;"><input type="radio" name="outcome" value="skip"> Manual: ABORT PeopleReady &amp; promote CEG</label>
+      <label style="display:block;color:#555;"><input type="radio" name="outcome" value="skip"> Manual: ABORT PeopleReady (skip)</label>
     </div>
     <div>
       <button type="submit" style="padding:8px 16px;background:#1a73e8;color:#fff;border:none;border-radius:4px;font-size:14px;cursor:pointer;margin-right:10px;">Submit &amp; Decide</button>
@@ -363,7 +363,7 @@ def make_handler(cfg: dict):
                         it["status"] = "skipped"
                         it["acted_at"] = ts
                         it.pop("snooze_until", None)
-                        banner = f"ABORT PeopleReady → Certified Employment Group (Emeryville 510-420-3747) promoted as Staffer #2{reason_txt}"
+                        banner = f"ABORT PeopleReady → skipped (Aerotek / Express / CEG remain active){reason_txt}"
                     else:
                         it["status"] = "pending"
                         banner = f"Saved notes (will check back tomorrow){reason_txt}"
