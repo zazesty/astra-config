@@ -110,9 +110,48 @@ class EvaluatorTests(unittest.TestCase):
                 self.assertFalse(evaluator.apply_proof_authorship(row))
             self.assertEqual([call.args[0].rsplit("/", 1)[-1] for call in get.call_args_list], commits)
             self.assertEqual(row["proof_authors"], ["new-author", "original-author"])
+            cache_directory = Path(directory) / "cache"
+            cached = evaluator.ProofHistory(repo / ".git", refresh=False, cache_directory=cache_directory)
+            self.assertEqual(cached.commits("proofs/mo-2.lean"), commits)
+            reopened = evaluator.ProofHistory(repo / ".git", refresh=False, cache_directory=cache_directory)
+            with patch.object(reopened, "git", side_effect=AssertionError("cached history launched Git")):
+                self.assertEqual(reopened.commits("proofs/mo-2.lean"), commits)
+            path.write_text("third version")
+            git("add", ".")
+            git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.org", "commit", "-qm", "third")
+            updated = evaluator.ProofHistory(repo / ".git", refresh=False, cache_directory=cache_directory)
+            self.assertEqual(updated.commits("proofs/mo-2.lean"), [git("rev-parse", "HEAD"), *commits])
             shallow = Path(directory) / "shallow.git"
             subprocess.run(["git", "clone", "-q", "--bare", "--depth=1", repo.as_uri(), str(shallow)], check=True)
             self.assertEqual(evaluator.ProofHistory(shallow, refresh=False).status, "shallow")
+
+    def test_false_step_uses_reduction_and_checks_a_proof_present_at_merge(self):
+        merge_sha = "b" * 40
+        problem = "mo-2.R1.H2"
+        statement = "reductions/mo-2.R1.lean"
+        proof = f"proofs/{problem}.lean"
+        row = dict(ISSUE, problem=problem, body="### Finding\n\nA reduction step is false.",
+                   proof_prs=[], proof_merges=[{"merged_at": "2026-12-01", "merge_commit": merge_sha}],
+                   independence="verified", reporter="reporter")
+        local = Mock(tip="a" * 40)
+        local.path_exists.side_effect = lambda path, commit=None: path == statement or commit == merge_sha
+        local.commits.side_effect = lambda path: ["c" * 40] if path == statement else ["d" * 40]
+        with (patch.object(evaluator, "proof_history", local),
+              patch.object(evaluator, "get_json", side_effect=[
+                  {"author": {"login": "step-author"}}, {"author": {"login": "reporter"}},
+              ])):
+            self.assertFalse(evaluator.apply_proof_authorship(row))
+        self.assertEqual(row["proof_history_paths"], [statement, proof])
+        self.assertEqual(row["proof_authors"], ["reporter", "step-author"])
+
+        local.path_exists.side_effect = lambda path, commit=None: path == statement
+        local.contains.return_value = False
+        uncovered = dict(row, independence="verified")
+        with (patch.object(evaluator, "proof_history", local),
+              patch.object(evaluator, "get_json", return_value={"author": {"login": "step-author"}})):
+            self.assertTrue(evaluator.apply_proof_authorship(uncovered))
+        self.assertEqual(uncovered["proof_history_paths"], [statement])
+        self.assertEqual(uncovered["independence"], "history_incomplete")
 
     def test_tally_uses_latest_exact_vote_and_marks_newer_commands(self):
         comments = [
@@ -433,6 +472,69 @@ class EvaluatorTests(unittest.TestCase):
         self.assertEqual(review_times, [0, 60])
         self.assertEqual(result["cooldown_idle_seconds"], 60)
         self.assertEqual(result["reviewed"], 2)
+
+    def test_retries_authorship_without_repeating_math_only_for_unchanged_evidence(self):
+        args = SimpleNamespace(seconds=600, queue_only=False, no_publish=True, workers=1, batch_size=1,
+                               benchmark=False, model="test", effort="medium")
+        review = dict(id=ISSUE["id"], disposition="evidence_supported", draft=None,
+                      next_action="waiting_on_upstream", brief="Saved mathematical evidence.")
+        for change in (None, "new proof", "edited issue"):
+            with self.subTest(change=change):
+                independence = "history_incomplete"
+                issue = dict(ISSUE, updated_at="first")
+                mirror = Mock(status="ready", tip="a" * 40)
+                mirror.path_object.return_value = "b" * 40
+
+                def hydrate(row):
+                    return dict(row, independence=independence)
+
+                def codex(*_args, schema=None):
+                    if schema is None:
+                        return "Kaizen.", {}
+                    return json.dumps({"reviews": [review]}), {}
+
+                with (
+                    tempfile.TemporaryDirectory() as directory,
+                    patch.object(evaluator, "STATE", Path(directory)),
+                    patch.object(evaluator, "fresh_proof_history", return_value=mirror),
+                    patch.object(evaluator, "gather", return_value=([issue], [])),
+                    patch.object(evaluator, "reviewer_evidence", return_value={}),
+                    patch.object(evaluator, "hydrate", side_effect=hydrate),
+                    patch.object(evaluator, "evidence_packet", return_value=PACKET),
+                    patch.object(evaluator.ReviewReadiness, "assess", return_value={"status": "confirmable"}),
+                    patch.object(evaluator, "run_codex", side_effect=codex) as model,
+                ):
+                    evaluator.run_review(args)
+                    self.assertEqual(model.call_count, 2)
+                    path = Path(directory)
+                    self.assertIn(issue["id"], json.loads((path / "pending-authorship.json").read_text()))
+
+                    model.reset_mock()
+                    evaluator.run_review(args)
+                    pending = json.loads((path / "metrics.jsonl").read_text().splitlines()[-1])
+                    self.assertEqual(pending["authorship_waiting_without_model"], 1)
+                    model.assert_not_called()
+
+                    independence = "verified"
+                    if change == "new proof":
+                        mirror.path_object.return_value = "c" * 40
+                    if change == "edited issue":
+                        issue["updated_at"] = "second"
+                    evaluator.run_review(args)
+                    result = json.loads((path / "metrics.jsonl").read_text().splitlines()[-1])
+                    self.assertEqual(json.loads((path / "pending-authorship.json").read_text()), {})
+                    if change is None:
+                        model.assert_not_called()
+                        self.assertEqual(result["authorship_reused"], 1)
+                        self.assertEqual(result["model_reviewed"], 0)
+                        self.assertEqual(result["actionable"], {"authorship_review": 1})
+                        queue = (path / "action-queue.md").read_text()
+                        self.assertIn("Saved mathematical evidence.", queue)
+                        self.assertNotIn("\n/confirm ", queue)
+                    else:
+                        self.assertEqual(model.call_count, 2)
+                        self.assertEqual(result["authorship_reused"], 0)
+                        self.assertEqual(result["model_reviewed"], 1)
 
     def test_raw_throttle_leaves_other_issue_packets_runnable(self):
         other = dict(ISSUE, id="issue:2", number=2)

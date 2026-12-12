@@ -354,7 +354,8 @@ def collect_vote_evidence(comments):
 
 
 def fresh_proof_history(path):
-    local = ProofHistory(path, refresh=False)
+    cache_directory = STATE / "http-cache"
+    local = ProofHistory(path, refresh=False, cache_directory=cache_directory)
     if not local.tip:
         return local
     try:
@@ -363,39 +364,70 @@ def fresh_proof_history(path):
             return local
     except (URLError, TimeoutError):
         pass
-    return ProofHistory(path)
+    return ProofHistory(path, cache_directory=cache_directory)
+
+
+def reduction_path(problem):
+    parent, delimiter, step = problem.rpartition(".H")
+    return f"reductions/{parent}.lean" if delimiter and step.isdecimal() else None
 
 
 def apply_proof_authorship(item):
     problem = item["problem"]
     if not PROBLEM_ID.fullmatch(problem):
         return False
-    path = f"proofs/{problem}.lean"
-    commits = None
+    proof_path = f"proofs/{problem}.lean"
     local = proof_history
     # Publications must pin an independently refreshed view of main.
     if local and github_reads and github_reads.refresh:
         local = fresh_proof_history(local.path)
-    if local and local.tip:
-        commits = local.commits(path)
-        if commits is not None:
-            item["proof_history_main"] = local.tip
-            item["proof_history_source"] = "local_git"
-            item["proof_exists_on_main"] = local.path_exists(path)
-    if commits is None:
-        item["proof_history_source"] = "github_path_api"
-        if not item["proof_prs"] and not item["proof_merges"]:
+    merges = item["proof_merges"]
+    has_reference = bool(item["proof_prs"] or merges)
+    reduction = reduction_path(problem) if issue_finding(item.get("body", "")) == "false_step" else None
+    paths = [proof_path]
+    proof_exists = local.path_exists(proof_path) if local and local.tip else None
+    if reduction:
+        if not local or not local.tip:
             item["independence"] = "history_unavailable"
             return True
-        query = urlencode({"path": path, "sha": "main", "per_page": 100})
+        # A false-step report concerns the containing reduction. A proof of
+        # that step, when present on main or in the cited merge, also matters.
+        paths.insert(0, reduction)
+        subject_merge = next((merge["merge_commit"] for merge in merges if merge.get("merged_at")
+                              and re.fullmatch(r"[0-9a-f]{40}", merge.get("merge_commit") or "")), None)
+        landed_proof = [local.path_exists(proof_path, merge.get("merge_commit"))
+                        for merge in merges if merge.get("merged_at") and merge.get("merge_commit")]
+        if proof_exists is False and all(exists is False for exists in landed_proof):
+            paths.remove(proof_path)
+        if (proof_exists is None or any(exists is None for exists in landed_proof)
+                or (subject_merge and local.path_exists(reduction, subject_merge) is not True)):
+            item["independence"] = "history_incomplete"
+    authors = set()
+    proof_commits = []
+    sources = set()
     try:
-        if commits is None:
-            history = get_json(f"{API}/commits?{query}")
-            commits = [row.get("sha") for row in history]
-            complete = len(history) < 100
-        else:
-            complete = len(commits) <= 100
-            history = [get_json(f"{API}/commits/{sha}") for sha in commits] if complete else []
+        for path in paths:
+            exists = proof_exists if path == proof_path else local.path_exists(path)
+            commits = local.commits(path) if local and local.tip else None
+            if commits is None:
+                if not has_reference:
+                    item["independence"] = "history_unavailable"
+                    return True
+                sources.add("github_path_api")
+                query = urlencode({"path": path, "sha": local.tip if local and local.tip else "main", "per_page": 100})
+                history = get_json(f"{API}/commits?{query}")
+                commits = [row.get("sha") for row in history]
+                complete = len(history) < 100
+            else:
+                sources.add("local_git")
+                complete = len(commits) <= 100
+                history = [get_json(f"{API}/commits/{sha}") for sha in commits] if complete else []
+            authors.update((row.get("author") or {}).get("login", "").lower() for row in history)
+            if path == proof_path:
+                proof_commits = commits[:100]
+            if (not complete or "" in authors or (not commits and (has_reference or reduction))
+                    or (local and local.tip and exists != bool(commits))):
+                item["independence"] = "history_incomplete"
     except (URLError, TimeoutError) as error:
         if not transient(error):
             raise
@@ -403,23 +435,18 @@ def apply_proof_authorship(item):
         if delay := rate_limit_delay(error):
             item["history_rate_limit"] = rate_limit_event(item["id"], "proof_history", error, delay)
         return True
-    authors = {(row.get("author") or {}).get("login", "").lower() for row in history}
     item["proof_authors"] = sorted(authors - {""})
-    item["proof_history_commits"] = commits[:100]
+    item["proof_history_commits"] = proof_commits
+    item["proof_history_paths"] = paths
+    item["proof_history_source"] = "+".join(sorted(sources))
     conflicts = {REVIEWER, item.get("reporter", "").lower()} - {""}
     if authors & conflicts:
         return False
-    if not complete or "" in authors or (not commits and (item["proof_prs"] or item["proof_merges"])):
-        item["independence"] = "history_incomplete"
-    if "proof_exists_on_main" in item:
-        exists = item["proof_exists_on_main"]
-        if exists is None or exists != bool(commits):
+    if local and local.tip:
+        item["proof_history_main"] = local.tip
+        item["proof_exists_on_main"] = proof_exists
+        if any(merge.get("merged_at") and not local.contains(merge.get("merge_commit")) for merge in merges):
             item["independence"] = "history_incomplete"
-    if local and item.get("proof_history_main") and any(
-        merge.get("merged_at") and not local.contains(merge.get("merge_commit"))
-        for merge in item["proof_merges"]
-    ):
-        item["independence"] = "history_incomplete"
     return True
 
 
@@ -463,9 +490,9 @@ def hydrate(candidate):
             proof = get_json(f"{API}/pulls/{int(cited[1])}")
             if not proof.get("user") or proof["user"]["login"].lower() == REVIEWER:
                 return None
-            if not item["proof_merges"]:
-                item["proof_merges"].append({"pr": proof["html_url"], "merged_at": proof["merged_at"],
-                                             "merge_commit": proof["merge_commit_sha"]})
+            if not item["proof_merges"] or issue_finding(item["body"]) == "false_step":
+                item["proof_merges"].insert(0, {"pr": proof["html_url"], "merged_at": proof["merged_at"],
+                                                "merge_commit": proof["merge_commit_sha"]})
         comments = []
         for page in range(1, 4):
             suffix = f"&page={page}" if page > 1 else ""
@@ -621,9 +648,7 @@ def evidence_packet(candidate):
 
     commits = [merge["merge_commit"] for merge in candidate["proof_merges"]
                if merge.get("merged_at") and re.fullmatch(r"[0-9a-f]{40}", merge.get("merge_commit") or "")]
-    parent, delimiter, step = problem.rpartition(".H")
-    statement_path = (f"reductions/{parent}.lean" if delimiter and step.isdecimal()
-                      else f"statements/{problem}.lean")
+    statement_path = reduction_path(problem) or f"statements/{problem}.lean"
     if commits:
         commit = commits[0]
         for label, path, maximum in (
@@ -1072,6 +1097,21 @@ def candidate_key(row):
     return hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
 
 
+def evidence_revision(candidate):
+    if not proof_history or not proof_history.tip:
+        return None
+    problem = candidate["problem"]
+    paths = (f"proofs/{problem}.lean", reduction_path(problem) or f"statements/{problem}.lean")
+    current_blobs = {path: proof_history.path_object(path) for path in paths}
+    if None in current_blobs.values() or not any(current_blobs.values()):
+        return None
+    keys = ("id", "title", "body", "reporter", "updated_at", "proof_prs", "proof_merges",
+            "comments", "comments_incomplete", "vote_evidence", "evidence_packet")
+    snapshot = {key: candidate.get(key) for key in keys}
+    snapshot["current_blobs"] = current_blobs
+    return hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
+
+
 def resume_lane(rows, cursor, priority):
     position = next((i + 1 for i, row in enumerate(rows) if row["id"] == cursor), 0)
     ordered = rows[position:] + rows[:position]
@@ -1091,16 +1131,21 @@ def run_review(args):
 
 
 def review_batch(candidates, evidence, previous_kaizen, directory, seconds, model, effort):
-    payload = json.dumps({"reviewer_evidence": evidence, "candidates": candidates})
     started = time.monotonic()
-    reviews, metrics, reason, fatal = {}, {}, "missing or invalid disposition", False
-    try:
-        output, metrics = run_codex(review_prompt(payload, previous_kaizen, seconds),
-                                    directory, seconds, model, effort, schema=REVIEW_SCHEMA)
-        reviews = parse_reviews(output, candidates, allow_partial=True)
-    except (OSError, subprocess.SubprocessError, RuntimeError, ValueError) as error:
-        reason = "timed out" if isinstance(error, subprocess.TimeoutExpired) else str(error)[:250]
-        fatal = isinstance(error, CodexError)
+    resumed = {row["id"]: row["saved_review"] for row in candidates if "saved_review" in row}
+    fresh = [row for row in candidates if row["id"] not in resumed]
+    reviews, metrics, reason, fatal = dict(resumed), {}, "missing or invalid disposition", False
+    if fresh:
+        payload = json.dumps({"reviewer_evidence": evidence, "candidates": fresh})
+        try:
+            output, metrics = run_codex(review_prompt(payload, previous_kaizen, seconds),
+                                        directory, seconds, model, effort, schema=REVIEW_SCHEMA)
+            reviews.update(parse_reviews(output, fresh, allow_partial=True))
+        except (OSError, subprocess.SubprocessError, RuntimeError, ValueError) as error:
+            reason = "timed out" if isinstance(error, subprocess.TimeoutExpired) else str(error)[:250]
+            fatal = isinstance(error, CodexError)
+    if resumed:
+        metrics["reused_review_ids"] = list(resumed)
     return reviews, metrics, reason, fatal, time.monotonic() - started
 
 
@@ -1179,12 +1224,18 @@ def evaluate(args):
     journal = STATE / "reviewed.json"
     checkpoint = STATE / "queue-progress.json"
     pending_publication = STATE / "pending-publication.json"
+    pending_authorship = STATE / "pending-authorship.json"
     now = time.time()
     seen = {key: value for key, value in read_state(journal, {}).items()
             if now - value < REVISIT_SECONDS}
     progress = {} if args.benchmark else read_state(checkpoint, {})
     cursor = progress.get("cursor", {})
     priority = set(progress.get("revisit", []))
+    saved_evidence = {} if args.benchmark else {
+        identifier: entry for identifier, entry in read_state(pending_authorship, {}).items()
+        if now - entry["saved_at"] < REVISIT_SECONDS
+    }
+    priority.update(saved_evidence)
     cohort_file = getattr(args, "retry_cohort", None)
     cohort = set()
     if cohort_file:
@@ -1200,7 +1251,9 @@ def evaluate(args):
     retry_order = count()
     ready_capacity = batch_size * 2
     briefs, usage = [], []
-    action_items = {"confirm": [], "maintainer": [], "drafts": []}
+    authorship_review = []
+    authorship_waiting = 0
+    action_items = {"confirm": [], "object": [], "maintainer": [], "drafts": []}
     drafts = {} if args.benchmark else read_state(pending_publication, {})
     skipped, deduplicated = 0, 0
     failures, candidate_results, retries, rate_limits = [], {}, {}, []
@@ -1287,6 +1340,7 @@ def evaluate(args):
                         stage = "hydrate"
                         candidate = hydrate(row)
                         if candidate is None:
+                            saved_evidence.pop(identifier, None)
                             skipped += 1
                             candidate_results[identifier] = "excluded"
                             seen[fingerprint] = time.time()
@@ -1330,6 +1384,18 @@ def evaluate(args):
                         if candidate.get("proof_exists_on_main") or "statement" in packet:
                             candidate["catalogued"] = True
                         candidate["review_readiness"] = readiness_checker.assess(candidate)
+                        if entry := saved_evidence.get(identifier):
+                            revision = evidence_revision(candidate)
+                            if revision is None or (entry["revision"] == revision
+                                                    and candidate.get("independence") != "verified"):
+                                authorship_waiting += 1
+                                candidate_results[identifier] = "authorship_pending"
+                                failed_reads.add(identifier)
+                                continue
+                            if entry["revision"] == revision:
+                                candidate["saved_review"] = entry["review"]
+                            else:
+                                del saved_evidence[identifier]
                     ready.append((candidate, fingerprint))
                 save_progress(())
                 if workers_full or not ready:
@@ -1408,6 +1474,7 @@ def evaluate(args):
                 if identifier not in reviews:
                     continue
                 review = reviews[identifier]
+                reused = "saved_review" in candidate
                 independent = candidate.get("independence", "verified") == "verified"
                 disposition = review["disposition"]
                 if not independent and disposition == "new_mismatch":
@@ -1416,6 +1483,14 @@ def evaluate(args):
                 readiness = candidate.get("review_readiness")
                 if not independent:
                     next_actions["waiting_on_upstream"] += 1
+                elif reused and readiness and readiness["status"] == "confirmable":
+                    next_actions["human_action_needed"] += 1
+                    actionable["authorship_review"] += 1
+                    authorship_review.append({
+                        "number": candidate["number"], "problem": candidate["problem"],
+                        "url": candidate.get("url", f"https://github.com/{REPO}/issues/{candidate['number']}"),
+                        "brief": review["brief"],
+                    })
                 elif readiness:
                     if disposition == "evidence_supported" and readiness["status"] == "confirmable":
                         next_actions["human_action_needed"] += 1
@@ -1441,7 +1516,9 @@ def evaluate(args):
                 elif review.get("next_action") in NEXT_ACTIONS:
                     next_actions[review["next_action"]] += 1
                 candidate_results[identifier] = disposition
-                if independent:
+                if reused:
+                    briefs.append("**Authorship rechecked. Saved mathematical evidence follows.**\n\n" + review["brief"])
+                elif independent:
                     briefs.append(review["brief"])
                 else:
                     briefs.append("**Local evidence. Proof authorship still needs verification.**\n\n" + review["brief"])
@@ -1462,6 +1539,13 @@ def evaluate(args):
                     seen[keys[identifier]] = time.time()
                 if not independent:
                     failed_reads.add(identifier)
+                    if "number" in candidate and disposition == "evidence_supported":
+                        if revision := evidence_revision(candidate):
+                            saved_evidence[identifier] = {
+                                "revision": revision, "saved_at": time.time(), "review": review,
+                            }
+                else:
+                    saved_evidence.pop(identifier, None)
                 if identifier in retries:
                     retries[identifier] = "reviewed"
             usage.append({"ids": list(reviews), "evidence_packets": packets, **metrics})
@@ -1470,6 +1554,8 @@ def evaluate(args):
                 print("\n\n".join(briefs))
                 return
             write_atomic(archive, "\n\n".join(briefs))
+            if saved_evidence or pending_authorship.exists():
+                write_atomic(pending_authorship, json.dumps(saved_evidence))
             write_atomic(journal, json.dumps(seen))
             save_progress(())
 
@@ -1482,12 +1568,16 @@ def evaluate(args):
         save_progress(())
         if not args.benchmark:
             write_atomic(journal, json.dumps(seen))
+            if saved_evidence or pending_authorship.exists():
+                write_atomic(pending_authorship, json.dumps(saved_evidence))
         leads = [(entry["candidate"], entry["draft"]) for entry in drafts.values()
                  if entry["status"] in {"pending_verification", "deferred"}]
         summary = {
             "model": args.model, "elapsed_seconds": round(time.monotonic() - started),
             "workers": workers, "batch_size": batch_size,
             "reviewed": sum(dispositions.values()), "dispositions": dispositions,
+            "authorship_reused": sum(len(batch.get("reused_review_ids", [])) for batch in usage),
+            "authorship_waiting_without_model": authorship_waiting,
             "proof_history": {"status": proof_history.status, "main": proof_history.tip},
             "next_actions": dict(next_actions),
             "actionable": dict(actionable),
@@ -1518,6 +1608,7 @@ def evaluate(args):
             ),
             "retry_cohort": dict(Counter(candidate_results.get(identifier, "unvisited") for identifier in cohort)),
         }
+        summary["model_reviewed"] = summary["reviewed"] - summary["authorship_reused"]
         if leads and not args.no_publish:
             try:
                 if time.monotonic() < max(github_reads.bucket_until["core"], github_reads.bucket_until["raw"]):
@@ -1547,7 +1638,7 @@ def evaluate(args):
             "Measure whether the next run completes a review before its first batch deadline."
             if failures else "Measure which candidate types produce verified findings per review minute."
         )
-        if briefs and deadline - time.monotonic() > 15:
+        if summary["model_reviewed"] and deadline - time.monotonic() > 15:
             try:
                 kaizen, wrap_usage = run_codex(
                     "Write one concrete Kaizen improvement and one measurable acceptance check for "
@@ -1578,7 +1669,7 @@ def evaluate(args):
         write_atomic(archive, report)
         if briefs or not failures:
             write_atomic(STATE / "latest.md", report)
-        write_atomic(STATE / "action-queue.md", format_action_queue(date, action_items))
+        write_atomic(STATE / "action-queue.md", format_action_queue(date, action_items, authorship_review))
         with (STATE / "metrics.jsonl").open("a") as metrics:
             metrics.write(json.dumps({"run": date, "invocation": os.environ.get("INVOCATION_ID"), **summary}) + "\n")
         print(json.dumps(summary), flush=True)
@@ -1658,7 +1749,7 @@ def review_report_form_url(finding, pr_number):
     return f"https://github.com/{REPO}/issues/new?{urlencode(params)}"
 
 
-def format_action_queue(date, action_items):
+def format_action_queue(date, action_items, authorship_review=()):
     confirm = action_items.get("confirm", [])
     drafts = action_items.get("drafts", [])
     maintainer = action_items.get("maintainer", [])
@@ -1668,7 +1759,7 @@ def format_action_queue(date, action_items):
         f"Confirmable: **{len(confirm)}** · Verified mismatch drafts: **{len(drafts)}** · Maintainer review: **{len(maintainer)}**",
         "",
     ]
-    if not (confirm or drafts or maintainer):
+    if not any(action_items.values()) and not authorship_review:
         lines.append("No immediate human actions from this run.")
         return "\n".join(lines) + "\n"
     if confirm:
@@ -1683,6 +1774,14 @@ def format_action_queue(date, action_items):
                 f"/confirm Verified against pinned Lean source and primary reference for {item['problem']}.",
                 "```",
                 "",
+            ])
+    if authorship_review:
+        lines.extend(["## Authorship Cleared for Human Review", "",
+                      "Check the saved evidence and current tally before choosing a vote.", ""])
+        for item in authorship_review:
+            lines.extend([
+                f"### [#{item['number']}]({item['url']}) — `{item['problem']}`",
+                "", item["brief"].strip(), "",
             ])
     if drafts:
         lines.extend(["## Verified Mismatch Drafts (1-click `review-report.yml` form)", ""])

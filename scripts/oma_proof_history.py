@@ -2,11 +2,13 @@
 """Read commit-pinned Left to Solve proof history from a local partial clone."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 
 UPSTREAM = "https://github.com/lefttosolve2/open-math-agents.git"
 DEFAULT_MIRROR = Path("/var/lib/oma-proof-history/main.git")
@@ -15,8 +17,10 @@ PROBLEM_ID = re.compile(r"[A-Za-z0-9_.-]+")
 
 
 class ProofHistory:
-    def __init__(self, path, refresh=True):
+    def __init__(self, path, refresh=True, cache_directory=None):
         self.path = Path(path)
+        self.cache_directory = cache_directory
+        self.path_histories = {}
         self.tip = None
         self.status = "missing"
         if not self.path.is_dir():
@@ -60,11 +64,45 @@ class ProofHistory:
     def commits(self, path, limit=101):
         if not self.tip:
             return None
+        key = (self.tip, path)
+        if key in self.path_histories:
+            return self.path_histories[key][:limit]
+        cache_file = None
+        if self.cache_directory is not None and limit == 101:
+            digest = hashlib.sha256(f"{UPSTREAM}:{self.tip}:{path}".encode()).hexdigest()
+            cache_file = self.cache_directory / f"history-{digest}"
+            try:
+                commits = json.loads(cache_file.read_text())
+                if isinstance(commits, list) and len(commits) < limit and all(
+                    isinstance(commit, str) and OBJECT_ID.fullmatch(commit) for commit in commits
+                ):
+                    self.path_histories[key] = commits
+                    return commits
+            except (OSError, ValueError):
+                pass
         try:
-            return self.git("log", "--format=%H", f"--max-count={limit}", self.tip, "--", path,
-                            timeout=25).splitlines()
+            commits = self.git("log", "--format=%H", f"--max-count={limit}", self.tip, "--", path,
+                               timeout=25).splitlines()
         except (OSError, subprocess.SubprocessError):
             return None
+        if len(commits) < limit:
+            self.path_histories[key] = commits
+            if cache_file is not None:
+                self.save_history(cache_file, commits)
+        return commits
+
+    @staticmethod
+    def save_history(path, commits):
+        staging = None
+        try:
+            path.parent.mkdir(mode=0o700, exist_ok=True)
+            with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as file:
+                staging = Path(file.name)
+                json.dump(commits, file)
+            staging.replace(path)
+        except OSError:
+            if staging is not None:
+                staging.unlink(missing_ok=True)
 
     def contains(self, commit):
         if not self.tip or not OBJECT_ID.fullmatch(commit or ""):
@@ -75,13 +113,22 @@ class ProofHistory:
         except (OSError, subprocess.SubprocessError):
             return False
 
-    def path_exists(self, path):
-        if not self.tip:
+    def path_object(self, path, commit=None):
+        ref = self.tip if commit is None else commit
+        if not ref or not OBJECT_ID.fullmatch(ref):
             return None
         try:
-            return bool(self.git("ls-tree", "--full-tree", self.tip, "--", path).strip())
+            entry = self.git("ls-tree", "--full-tree", ref, "--", path).strip()
         except (OSError, subprocess.SubprocessError):
             return None
+        if not entry:
+            return ""
+        _, kind, oid = entry.split("\t", 1)[0].split()
+        return oid if kind == "blob" and OBJECT_ID.fullmatch(oid) else None
+
+    def path_exists(self, path, commit=None):
+        oid = self.path_object(path, commit)
+        return None if oid is None else bool(oid)
 
     def blob(self, commit, path):
         if not OBJECT_ID.fullmatch(commit or ""):
