@@ -3,6 +3,8 @@
 import argparse
 import base64
 import hashlib
+import heapq
+from itertools import count
 from functools import cache
 import datetime
 from collections import Counter, deque
@@ -17,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from email.message import Message
 from email.utils import parsedate_to_datetime
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -35,29 +38,50 @@ TRANSIENT_HTTP = {408, 429, 500, 502, 503, 504}
 DISPOSITIONS = {"evidence_supported", "new_mismatch", "already_covered", "needs_evidence"}
 REVIEW_LABEL = "review-report"
 NEXT_ACTIONS = {"evidence_added", "human_action_needed", "waiting_on_upstream", "none"}
+GITHUB_RESPONSE_HEADERS = (
+    "X-GitHub-Request-Id", "Retry-After", "X-RateLimit-Remaining",
+    "X-RateLimit-Reset", "X-RateLimit-Resource",
+)
 github_reads = None
 proof_history = None
 
 
 class FetchPaused(URLError):
-    def __init__(self, until, endpoint):
+    def __init__(self, until, endpoint, rate_limited):
         super().__init__(f"{endpoint} paused")
         self.until = until
         self.endpoint = endpoint
+        self.rate_limited = rate_limited
 
 
 class GitHubReads:
     def __init__(self):
         self.cache = {}
         self.refresh = False
-        self.bucket_until = {"core": 0, "search": 0}
+        self.bucket_until = {"core": 0, "search": 0, "raw": 0}
         self.bucket_throttles = Counter()
         self.outages = {}
         self.counts = Counter()
 
-    @property
-    def until(self):
-        return self.bucket_until["core"]
+    def check_pause(self, bucket, endpoint, endpoint_until=0):
+        now = time.monotonic()
+        bucket_until = self.bucket_until[bucket]
+        until = max(bucket_until, endpoint_until)
+        if now < until:
+            self.counts["paused"] += 1
+            self.counts[f"paused {bucket}"] += 1
+            raise FetchPaused(until, endpoint, rate_limited=bucket_until >= endpoint_until)
+
+    def throttle(self, bucket, endpoint, error, delay):
+        self.bucket_throttles[bucket] += 1
+        self.counts[f"rate_limit {bucket}"] += 1
+        headers = error.headers or {}
+        if not headers.get("Retry-After") and headers.get("X-RateLimit-Remaining") != "0":
+            delay = max(delay, min(600, 60 * 2 ** min(4, self.bucket_throttles[bucket] - 1)))
+        self.bucket_until[bucket] = time.monotonic() + delay
+        error.cooldown_seconds = delay
+        error.rate_limit_bucket = bucket
+        error.rate_limit_endpoint = endpoint
 
     def fetch(self, url, payload):
         parsed = urlsplit(url)
@@ -93,14 +117,8 @@ class GitHubReads:
                 return cached["body"]
             if cached and cached.get("etag"):
                 headers["If-None-Match"] = cached["etag"]
-        now = time.monotonic()
         failures, endpoint_until = self.outages.get(endpoint, (0, 0))
-        until = max(self.bucket_until[bucket], endpoint_until)
-        if now < until:
-            self.counts["paused"] += 1
-            error = FetchPaused(until, endpoint)
-            error.rate_limit_bucket = bucket
-            raise error
+        self.check_pause(bucket, endpoint, endpoint_until)
         self.counts["requests"] += 1
         self.counts[f"request {endpoint}"] += 1
         started = time.monotonic()
@@ -120,12 +138,7 @@ class GitHubReads:
                 if b"secondary rate limit" in error.read(4096).lower():
                     delay = 60
             if delay is not None:
-                self.bucket_throttles[bucket] += 1
-                if not response_headers.get("Retry-After") and response_headers.get("X-RateLimit-Remaining") != "0":
-                    delay = max(delay, min(600, 60 * 2 ** min(4, self.bucket_throttles[bucket] - 1)))
-                self.bucket_until[bucket] = time.monotonic() + delay
-                error.cooldown_seconds = delay
-                error.rate_limit_bucket = bucket
+                self.throttle(bucket, endpoint, error, delay)
             elif status in {500, 502, 503, 504}:
                 failures += 1
                 self.outages[endpoint] = (failures, time.monotonic() + (min(300, 30 * failures) if failures >= 2 else 0))
@@ -140,10 +153,8 @@ class GitHubReads:
                 print(json.dumps({"github_http": endpoint, "status": status,
                                   "seconds": round(time.monotonic() - started, 2),
                                   "authenticated": bool(token),
-                                  "headers": {name: response_headers[name] for name in (
-                                      "X-GitHub-Request-Id", "Retry-After", "X-RateLimit-Remaining",
-                                      "X-RateLimit-Reset", "X-RateLimit-Resource"
-                                  ) if name in response_headers}}), file=sys.stderr, flush=True)
+                                  "headers": {name: response_headers[name] for name in GITHUB_RESPONSE_HEADERS
+                                              if name in response_headers}}), file=sys.stderr, flush=True)
         if status in {200, 304}:
             self.outages.pop(endpoint, None)
         if read and not self.refresh:
@@ -221,6 +232,12 @@ def transient(error):
     if isinstance(error, HTTPError):
         return error.code in TRANSIENT_HTTP or rate_limit_delay(error) is not None
     return isinstance(error, (URLError, TimeoutError))
+
+
+def rate_limit_event(identifier, stage, error, delay):
+    return {"id": identifier, "stage": stage, "seconds": delay,
+            "bucket": getattr(error, "rate_limit_bucket", None),
+            "endpoint": getattr(error, "rate_limit_endpoint", None)}
 
 
 def reviewer_evidence():
@@ -384,7 +401,7 @@ def apply_proof_authorship(item):
             raise
         item["independence"] = "history_unavailable"
         if delay := rate_limit_delay(error):
-            item["history_cooldown_seconds"] = delay
+            item["history_rate_limit"] = rate_limit_event(item["id"], "proof_history", error, delay)
         return True
     authors = {(row.get("author") or {}).get("login", "").lower() for row in history}
     item["proof_authors"] = sorted(authors - {""})
@@ -467,19 +484,43 @@ def hydrate(candidate):
 def fetch_pinned_file(url):
     # On this VPS the raw host advertises IPv6 addresses that time out on connect.
     # Scope IPv4 to the public, commit-pinned file fetch.
+    if github_reads is not None:
+        github_reads.check_pause("raw", "raw")
+        github_reads.counts["raw_requests"] += 1
+    started = time.monotonic()
+    write_out = "\n%{response_code}" + "".join(f"\n%header{{{name.lower()}}}" for name in GITHUB_RESPONSE_HEADERS)
     try:
         response = subprocess.run(
             ["curl", "-q", "--ipv4", "--silent", "--show-error", "--connect-timeout", "3",
-             "--max-time", "10", "--write-out", "\n%{response_code}", url],
+             "--max-time", "10", "--write-out", write_out, url],
             capture_output=True, text=True, timeout=12,
         )
-    except (OSError, subprocess.TimeoutExpired) as error:
+        body, status, *raw_headers = response.stdout.rsplit("\n", len(GITHUB_RESPONSE_HEADERS) + 1)
+        if (response.returncode or len(raw_headers) != len(GITHUB_RESPONSE_HEADERS)
+                or not re.fullmatch(r"[1-5]\d{2}", status)):
+            raise ValueError("No HTTP response")
+    except (OSError, subprocess.TimeoutExpired, ValueError) as error:
+        if github_reads is not None:
+            github_reads.counts["network_error raw"] += 1
         raise URLError("Pinned Lean file transport failed") from error
-    body, _, status = response.stdout.rpartition("\n")
-    if response.returncode or not re.fullmatch(r"\d{3}", status):
-        raise URLError("Pinned Lean file transport failed")
-    if status != "200":
-        raise HTTPError(url, int(status), "Pinned Lean file unavailable", {}, None)
+    status = int(status)
+    if github_reads is not None:
+        github_reads.counts[f"{status} raw"] += 1
+    if status != 200:
+        headers = Message()
+        for name, value in zip(GITHUB_RESPONSE_HEADERS, raw_headers):
+            if value:
+                headers[name] = value
+        error = HTTPError(url, status, "Pinned Lean file unavailable", headers, None)
+        delay = rate_limit_delay(error)
+        if delay is None and status == 403 and "secondary rate limit" in body.lower():
+            delay = 60
+        if delay is not None and github_reads is not None:
+            github_reads.throttle("raw", "raw", error, delay)
+        print(json.dumps({"github_http": "raw", "status": status, "authenticated": False,
+                          "seconds": round(time.monotonic() - started, 2),
+                          "headers": dict(headers)}), file=sys.stderr, flush=True)
+        raise error
     return body
 
 
@@ -1156,6 +1197,8 @@ def evaluate(args):
     }
     open_report_problems = {row["problem"] for row in reports}
     deferred, ready = [], deque()
+    retry_order = count()
+    ready_capacity = batch_size * 2
     briefs, usage = [], []
     action_items = {"confirm": [], "maintainer": [], "drafts": []}
     drafts = {} if args.benchmark else read_state(pending_publication, {})
@@ -1164,7 +1207,6 @@ def evaluate(args):
     dispositions = dict.fromkeys(sorted(DISPOSITIONS), 0)
     next_actions, actionable, readiness_results = Counter(), Counter(), {}
     fetch_seconds, review_seconds, cooldown_idle = 0.0, 0.0, 0.0
-    cooldown = 0.0
     failed_reads = set()
     model_retries = set()
     date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H%M%SZ")
@@ -1178,7 +1220,7 @@ def evaluate(args):
         if not args.benchmark:
             write_atomic(checkpoint, json.dumps({
                 "cursor": cursor,
-                "revisit": sorted(failed_reads | {row["id"] for _, row, _ in deferred}
+                "revisit": sorted(failed_reads | {row["id"] for _, _, row, _, _ in deferred}
                                   | {candidate["id"] for candidate, _ in ready} | set(revisit)
                                   | {identifier for _, keys, _ in active.values() for identifier in keys}),
             }))
@@ -1192,27 +1234,37 @@ def evaluate(args):
             finished = next((job for job in active if job.done()), None)
             if finished is None:
                 no_time = deadline - time.monotonic() < intake_cutoff
-                if fatal_session or no_time or len(active) >= workers or not (any(lanes.values()) or deferred or ready):
+                workers_full = len(active) >= workers
+                intake_pending = any(lanes.values()) or bool(deferred)
+                if (fatal_session or no_time or (workers_full and (len(ready) >= ready_capacity or not intake_pending))
+                        or not (intake_pending or ready)):
                     if not active:
                         break
                     wait(active, return_when=FIRST_COMPLETED)
                     continue
-                # Prepare a small buffer serially. A paused network never blocks ready reviews.
+                # Fill one batch for a free worker, or prefetch while all workers are busy.
                 prep_started = time.monotonic()
+                ready_target = ready_capacity if workers_full else batch_size
                 for _ in range(max(4, batch_size + 2)):
                     clock = time.monotonic()
-                    if deadline - clock < intake_cutoff or clock < cooldown or len(ready) >= batch_size:
+                    if deadline - clock < intake_cutoff or len(ready) >= ready_target:
                         break
-                    if ready and clock - prep_started >= 30:
+                    if (ready and clock - prep_started >= 30) or (
+                        workers_full and any(job.done() for job in active)
+                    ):
                         break
-                    due = next((i for i, (wake, _, _) in enumerate(deferred) if wake <= clock), None)
-                    if due is not None:
-                        _, row, attempts = deferred.pop(due)
-                    elif any(lanes.values()):
-                        lane = "issue" if lanes["issue"] else "proof"
-                        row, attempts = lanes[lane].popleft(), 0
+                    core_until = github_reads.bucket_until["core"]
+                    search_until = github_reads.bucket_until["search"]
+                    if deferred and deferred[0][0] <= clock:
+                        _, _, row, attempts, _ = heapq.heappop(deferred)
+                    elif lanes["issue"] and clock >= core_until:
+                        row, attempts = lanes["issue"].popleft(), 0
                         if row["id"] not in priority:
-                            cursor[lane] = row["id"]
+                            cursor["issue"] = row["id"]
+                    elif not lanes["issue"] and lanes["proof"] and clock >= max(core_until, search_until):
+                        row, attempts = lanes["proof"].popleft(), 0
+                        if row["id"] not in priority:
+                            cursor["proof"] = row["id"]
                     else:
                         break
                     identifier = row["id"]
@@ -1239,28 +1291,24 @@ def evaluate(args):
                             candidate_results[identifier] = "excluded"
                             seen[fingerprint] = time.time()
                             continue
-                        if delay := candidate.get("history_cooldown_seconds"):
-                            cooldown = max(cooldown, github_reads.until)
-                            rate_limits.append({"id": identifier, "stage": "proof_history", "seconds": delay})
+                        if history_limit := candidate.get("history_rate_limit"):
+                            rate_limits.append(history_limit)
                         stage = "evidence"
                         packet = evidence_packet(candidate)
                     except (URLError, TimeoutError) as error:
-                        delay = rate_limit_delay(error)
-                        search_throttled = (
-                            getattr(error, "rate_limit_bucket", None) == "search"
-                            or stage == "duplicate_check"
-                        )
-                        if delay is not None:
-                            if not search_throttled:
-                                cooldown = time.monotonic() + delay
-                            rate_limits.append({"id": identifier, "stage": stage, "seconds": delay})
                         if isinstance(error, FetchPaused):
-                            deferred.append((error.until, row, attempts))
+                            heapq.heappush(deferred, (error.until, next(retry_order), row, attempts, error.rate_limited))
                             candidate_results[identifier] = "paused_endpoint"
+                            if attempts:
+                                retries[identifier] = "queued"
                             continue
+                        delay = rate_limit_delay(error)
+                        if delay is not None:
+                            rate_limits.append(rate_limit_event(identifier, stage, error, delay))
                         detail = f"HTTP {error.code}" if isinstance(error, HTTPError) else type(error).__name__
                         if transient(error) and not attempts:
-                            deferred.append((time.monotonic() + (delay if delay is not None else 15), row, 1))
+                            wake = time.monotonic() + (delay if delay is not None else 15)
+                            heapq.heappush(deferred, (wake, next(retry_order), row, 1, delay is not None))
                             retries[identifier] = "queued"
                         else:
                             failures.append(f"{identifier}: {stage} {detail}")
@@ -1284,21 +1332,31 @@ def evaluate(args):
                         candidate["review_readiness"] = readiness_checker.assess(candidate)
                     ready.append((candidate, fingerprint))
                 save_progress(())
-                if not ready:
+                if workers_full or not ready:
                     clock = time.monotonic()
-                    next_retry = min((wake for wake, _, _ in deferred), default=clock)
-                    wake = max(cooldown, clock if any(lanes.values()) else next_retry)
+                    core_until = github_reads.bucket_until["core"]
+                    search_until = github_reads.bucket_until["search"]
+                    candidate_wakes = [(deferred[0][0], deferred[0][4])] if deferred else []
+                    if lanes["issue"]:
+                        candidate_wakes.append((max(clock, core_until), core_until > clock))
+                    elif lanes["proof"]:
+                        lane_wake = max(clock, core_until, search_until)
+                        candidate_wakes.append((lane_wake, lane_wake > clock))
+                    wake, rate_limited = min(candidate_wakes, default=(clock, False))
                     if active:
-                        until_wake = max(0.1, wake - clock) if wake > clock else 0.1
+                        if len(ready) >= ready_capacity or not candidate_wakes:
+                            wait(active, return_when=FIRST_COMPLETED)
+                            continue
+                        until_wake = max(0.1, wake - clock)
                         wait(active, timeout=min(until_wake, 5), return_when=FIRST_COMPLETED)
                         continue
                     if wake > clock:
-                        if wake >= deadline - reserve - 150:
+                        if wake >= deadline - intake_cutoff:
                             break
                         waiting = time.monotonic()
                         time.sleep(wake - clock)
-                        if cooldown > clock:
-                            cooldown_idle += max(0, min(time.monotonic(), cooldown) - waiting)
+                        if rate_limited:
+                            cooldown_idle += max(0, min(time.monotonic(), wake) - waiting)
                     continue
                 candidates, keys, packets = [], {}, []
                 for _ in range(min(batch_size, len(ready))):
@@ -1417,7 +1475,7 @@ def evaluate(args):
 
         print(f"Wind-down: {len(usage)} batches completed. Verifying reports and writing Kaizen.",
               flush=True)
-        for _, row, _ in deferred:
+        for _, _, row, _, _ in deferred:
             candidate_results[row["id"]] = "deferred_transient"
         for candidate, _ in ready:
             candidate_results[candidate["id"]] = "deferred_time_budget"
@@ -1462,7 +1520,7 @@ def evaluate(args):
         }
         if leads and not args.no_publish:
             try:
-                if leads and time.monotonic() < cooldown:
+                if time.monotonic() < max(github_reads.bucket_until["core"], github_reads.bucket_until["raw"]):
                     summary["publication"] = [{"status": "publication_rate_limited"}]
                 else:
                     summary["publication"] = publish_findings(leads, directory, args.model, args.effort, deadline)

@@ -35,6 +35,12 @@ FINDING = {
 }
 
 
+def raw_curl_result(body, status, **headers):
+    return SimpleNamespace(returncode=0, stdout="\n".join([
+        body, str(status), *(headers.get(name, "") for name in evaluator.GITHUB_RESPONSE_HEADERS),
+    ]))
+
+
 class EvaluatorTests(unittest.TestCase):
     def setUp(self):
         missing_mirror = tempfile.TemporaryDirectory()
@@ -268,18 +274,41 @@ class EvaluatorTests(unittest.TestCase):
 
     def test_pinned_file_uses_bounded_ipv4_request_and_preserves_http_status(self):
         url = FINDING["lean_url"]
-        with patch.object(evaluator.subprocess, "run", return_value=SimpleNamespace(
-            returncode=0, stdout="theorem main : True := trivial\n\n200",
-        )) as run:
+        with patch.object(evaluator.subprocess, "run",
+                          return_value=raw_curl_result("theorem main : True := trivial\n", 200)) as run:
             self.assertEqual(evaluator.fetch_pinned_file(url), "theorem main : True := trivial\n")
             self.assertIn("--ipv4", run.call_args.args[0])
             self.assertEqual(run.call_args.kwargs["timeout"], 12)
-        with patch.object(evaluator.subprocess, "run", return_value=SimpleNamespace(
-            returncode=0, stdout="404: Not Found\n404",
-        )):
+        with patch.object(evaluator.subprocess, "run", return_value=raw_curl_result("404: Not Found", 404)):
             with self.assertRaises(HTTPError) as error:
                 evaluator.fetch_pinned_file(url)
             self.assertEqual(error.exception.code, 404)
+
+    def test_raw_throttle_keeps_retry_header_and_does_not_pause_rest(self):
+        client = evaluator.GitHubReads()
+        ok = MagicMock()
+        ok.__enter__.return_value = SimpleNamespace(status=200, headers=Message(), read=lambda: b"{}")
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(evaluator, "STATE", Path(directory)),
+            patch.object(evaluator, "github_reads", client),
+            patch.object(evaluator, "github_token", return_value="fake"),
+            patch.object(evaluator.time, "monotonic", return_value=10),
+            patch.object(evaluator, "urlopen", return_value=ok),
+            patch.object(evaluator.subprocess, "run",
+                         return_value=raw_curl_result("throttled", 429, **{"Retry-After": "23"})) as curl,
+        ):
+            with self.assertRaises(HTTPError) as error:
+                evaluator.fetch_pinned_file(FINDING["lean_url"])
+            self.assertEqual(error.exception.headers["Retry-After"], "23")
+            self.assertEqual(evaluator.rate_limit_delay(error.exception), 23)
+            with self.assertRaises(evaluator.FetchPaused) as paused:
+                evaluator.fetch_pinned_file(FINDING["lean_url"])
+            self.assertEqual(paused.exception.until, 33)
+            self.assertEqual(client.fetch(f"{evaluator.API}/issues/1", None), "{}")
+            self.assertEqual(client.fetch("https://api.github.com/search/issues?q=test", None), "{}")
+            self.assertEqual(client.counts["rate_limit raw"], 1)
+            curl.assert_called_once()
 
     def test_attempted_report_is_reconciled_by_exact_marker(self):
         entry = {"status": "attempted"}
@@ -404,6 +433,80 @@ class EvaluatorTests(unittest.TestCase):
         self.assertEqual(review_times, [0, 60])
         self.assertEqual(result["cooldown_idle_seconds"], 60)
         self.assertEqual(result["reviewed"], 2)
+
+    def test_raw_throttle_leaves_other_issue_packets_runnable(self):
+        other = dict(ISSUE, id="issue:2", number=2)
+        args = SimpleNamespace(seconds=600, queue_only=False, no_publish=True, workers=1, batch_size=1,
+                               benchmark=False, model="test", effort="medium")
+        clock, reviewed = [0], []
+
+        def evidence(row):
+            if row["id"] == ISSUE["id"] and clock[0] == 0:
+                evaluator.fetch_pinned_file(FINDING["lean_url"])
+            return PACKET
+
+        def codex(prompt, *_args, schema=None):
+            if schema is None:
+                return "Kaizen.", {}
+            identifier = json.loads(prompt.split("Candidate data:\n", 1)[1])["candidates"][0]["id"]
+            reviewed.append((identifier, clock[0]))
+            return json.dumps({"reviews": [dict(id=identifier, disposition="already_covered",
+                                                draft=None, next_action="none", brief="Reviewed.")]}), {}
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(evaluator, "STATE", Path(directory)),
+            patch.object(evaluator.time, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(evaluator.time, "sleep", side_effect=lambda delay: clock.__setitem__(0, clock[0] + delay)),
+            patch.object(evaluator, "gather", return_value=([ISSUE, other], [])),
+            patch.object(evaluator, "reviewer_evidence", return_value={}),
+            patch.object(evaluator, "hydrate", side_effect=dict),
+            patch.object(evaluator, "evidence_packet", side_effect=evidence),
+            patch.object(evaluator, "run_codex", side_effect=codex),
+            patch.object(evaluator.subprocess, "run",
+                         return_value=raw_curl_result("throttled", 429, **{"Retry-After": "23"})),
+        ):
+            evaluator.run_review(args)
+            result = json.loads((Path(directory) / "metrics.jsonl").read_text())
+        self.assertEqual(reviewed, [(other["id"], 0), (ISSUE["id"], 23)])
+        self.assertEqual(result["retries"], {ISSUE["id"]: "reviewed"})
+        self.assertEqual(result["rate_limits"], [
+            {"id": ISSUE["id"], "stage": "evidence", "seconds": 23, "bucket": "raw", "endpoint": "raw"},
+        ])
+
+    def test_prefetches_while_all_model_workers_are_busy(self):
+        other = dict(ISSUE, id="issue:2", number=2)
+        args = SimpleNamespace(seconds=600, queue_only=False, no_publish=True, workers=1, batch_size=1,
+                               benchmark=False, model="test", effort="medium")
+        prefetched = threading.Event()
+        reviewed = []
+
+        def evidence(row):
+            if row["id"] == other["id"]:
+                prefetched.set()
+            return PACKET
+
+        def codex(prompt, *_args, schema=None):
+            if schema is None:
+                return "Kaizen.", {}
+            identifier = json.loads(prompt.split("Candidate data:\n", 1)[1])["candidates"][0]["id"]
+            if identifier == ISSUE["id"]:
+                self.assertTrue(prefetched.wait(timeout=2))
+            reviewed.append(identifier)
+            return json.dumps({"reviews": [dict(id=identifier, disposition="already_covered",
+                                                draft=None, next_action="none", brief="Reviewed.")]}), {}
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(evaluator, "STATE", Path(directory)),
+            patch.object(evaluator, "gather", return_value=([ISSUE, other], [])),
+            patch.object(evaluator, "reviewer_evidence", return_value={}),
+            patch.object(evaluator, "hydrate", side_effect=dict),
+            patch.object(evaluator, "evidence_packet", side_effect=evidence),
+            patch.object(evaluator, "run_codex", side_effect=codex),
+        ):
+            evaluator.run_review(args)
+        self.assertEqual(reviewed, [ISSUE["id"], other["id"]])
 
     def test_verifier_sees_leads_from_all_batches(self):
         leads = [(dict(PROOF, problem=f"mo-{i}"), dict(FINDING, title=f"Lead {i}")) for i in range(7)]
