@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 REPO = "lefttosolve2/open-math-agents"
@@ -22,6 +23,30 @@ def fetch(url):
 
 def get_json(url):
     return json.loads(fetch(url))
+
+
+def reviewer_evidence():
+    user = get_json(f"https://api.github.com/users/{REVIEWER}")
+    query = urlencode({"q": f"repo:{REPO} is:pr is:merged author:{REVIEWER}",
+                       "per_page": 100})
+    search = get_json(f"https://api.github.com/search/issues?{query}")
+    merges_by_day = {}
+    for item in search["items"]:
+        merged = item["pull_request"].get("merged_at")
+        if merged:
+            day = merged[:10]
+            if day not in merges_by_day or merged < merges_by_day[day]["merged_at"]:
+                merges_by_day[day] = {"merged_at": merged, "url": item["html_url"]}
+    now = datetime.datetime.now(datetime.timezone.utc)
+    merge_days = [merges_by_day[day] for day in sorted(merges_by_day)]
+    qualifies = (
+        user["type"] == "User"
+        and now - datetime.datetime.fromisoformat(user["created_at"]) >= datetime.timedelta(days=60)
+        and len(merge_days) >= 2
+        and now - datetime.datetime.fromisoformat(merge_days[0]["merged_at"]) >= datetime.timedelta(days=3)
+    )
+    return {"profile": user["html_url"], "created_at": user["created_at"],
+            "qualifies_via_merge_history": qualifies, "merge_days": merge_days}
 
 
 def gather():
@@ -57,7 +82,8 @@ def main():
     parser.add_argument("--queue-only", action="store_true")
     args = parser.parse_args()
     reports, pending = gather()
-    queue = json.dumps({"confirmation_queue": reports, "pending_triage": pending},
+    queue = json.dumps({"reviewer_evidence": reviewer_evidence(),
+                        "confirmation_queue": reports, "pending_triage": pending},
                        ensure_ascii=False, indent=2)
     if args.queue_only:
         print(queue)
@@ -72,6 +98,7 @@ contact anyone, or write files. Include links and distinguish verified facts fro
 Priority 1: For open review reports, check the claimed evidence against the pinned
 Lean statement and original source where available. Check existing votes, holds,
 reporter/proof-author conflicts, and reviewer eligibility against the upstream rules.
+Use the supplied GitHub API merge records for account eligibility.
 If eligibility or evidence cannot be independently established, say so. Recommend
 human confirmation only when the evidence and qualification are verified.
 
