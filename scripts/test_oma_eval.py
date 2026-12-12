@@ -167,6 +167,56 @@ class EvaluatorTests(unittest.TestCase):
         self.assertEqual(result["bot_tally"]["counted"], 1)
         self.assertEqual(result["bot_tally"]["newer_activity"], 2)
 
+    def test_latest_no_proof_notice_blocks_both_votes_even_with_a_local_proof(self):
+        checker = evaluator.ReviewReadiness(
+            evaluator.REPO, evaluator.REVIEWER, lambda _url: {"type": "User"},
+            lambda path: "{}" if path.endswith(".json") else "",
+            {"qualifies_via_merge_history": True},
+        )
+        bot = {"login": "github-actions[bot]", "type": "Bot"}
+        tally = {"user": bot, "updated_at": "2026-12-12T15:00:00Z",
+                 "body": "<!-- review-report-tally -->\n- Confirmations: 0/2"}
+        notice = {
+            "user": bot, "updated_at": "2026-12-12T20:16:46Z",
+            "body": "<!-- review-report-tally -->\n**Community check of this review report**\n"
+                    "`oeis-a050327` has no accepted proof on main, so there is no result to confirm yet.",
+        }
+        row = dict(ISSUE, body="### Finding\n\nFaithful and genuinely new", independence="verified",
+                   reporter="reporter", created_at="2026-12-10T00:00:00Z", catalogued=True,
+                   proof_exists_on_main=True, vote_evidence=evaluator.collect_vote_evidence([notice, tally]))
+        self.assertIsNone(row["vote_evidence"]["bot_tally"])
+        for vote in ("confirm", "object"):
+            self.assertEqual(checker.assess(row, vote=vote)["status"], "bot_notice_pending")
+        row["vote_evidence"] = evaluator.collect_vote_evidence(
+            [notice, dict(tally, updated_at="2026-12-12T22:00:00Z")],
+        )
+        self.assertEqual(checker.assess(row, vote="confirm")["status"], "confirmable")
+        self.assertEqual(checker.assess(row, vote="object")["status"], "objectionable")
+
+    def test_vote_recheck_uses_live_issue_and_comments(self):
+        issue = {
+            "number": 1, "html_url": "https://github.com/example/issues/1", "title": "Report",
+            "user": {"login": "reporter"}, "created_at": "2026-12-10T00:00:00Z",
+            "updated_at": "2026-12-12T20:00:00Z",
+            "body": f"### Problem or step id\n\nmo-1\n\n### Finding\n\n{evaluator.MISMATCH}",
+            "labels": [],
+        }
+        candidate = evaluator.review_issue_row(issue, ["proof"])
+        candidate["independence"] = "verified"
+        checker = evaluator.ReviewReadiness(
+            evaluator.REPO, evaluator.REVIEWER, lambda _url: {"type": "User"},
+            lambda path: "{}" if path.endswith(".json") else "",
+            {"qualifies_via_merge_history": True},
+        )
+        with patch.object(evaluator, "get_json", side_effect=[issue, []]):
+            self.assertEqual(evaluator.recheck_vote(candidate, "object", checker), "objectionable")
+        with patch.object(evaluator, "get_json", return_value={**issue, "labels": [{"name": "review-hold"}]}):
+            self.assertEqual(evaluator.recheck_vote(candidate, "confirm", checker), "held")
+        with patch.object(evaluator, "get_json", side_effect=[{**issue, "updated_at": "changed"}, []]):
+            self.assertEqual(evaluator.recheck_vote(candidate, "confirm", checker), "issue_changed")
+        with patch.object(evaluator, "get_json", side_effect=HTTPError("", 429, "", {}, None)):
+            self.assertEqual(evaluator.recheck_vote(candidate, "object", checker), "vote_recheck_unavailable")
+
     def test_readiness_uses_lighter_objection_rule_and_ignores_reporter_vote(self):
         now = dt.datetime(2026, 12, 11, tzinfo=dt.timezone.utc)
         account = {"type": "User", "created_at": "2024-01-01T00:00:00Z"}
@@ -247,6 +297,7 @@ class EvaluatorTests(unittest.TestCase):
             identifier = ISSUE["id"] if '"id": "issue:1"' in prompt else other_issue["id"]
             return json.dumps({"reviews": [dict(id=identifier, disposition="evidence_supported",
                                                 draft=None, next_action="human_action_needed",
+                                                recommended_vote="confirm",
                                                 brief="Evidence.")]}), {}
 
         with (tempfile.TemporaryDirectory() as directory,
@@ -257,6 +308,7 @@ class EvaluatorTests(unittest.TestCase):
               patch.object(evaluator.ReviewReadiness, "assess", side_effect=lambda row: {
                   "status": "confirmable" if row["id"] == ISSUE["id"] else "objected",
               }),
+              patch.object(evaluator, "recheck_vote", return_value="confirmable"),
               patch.object(evaluator, "evidence_packet", return_value=PACKET),
               patch.object(evaluator, "run_codex", side_effect=codex)):
             evaluator.run_review(args)
@@ -815,6 +867,7 @@ class EvaluatorTests(unittest.TestCase):
             seen_order.append(ids)
             return json.dumps({"reviews": [
                 {"id": cid, "disposition": "evidence_supported", "next_action": "human_action_needed",
+                 "recommended_vote": "object" if cid == "issue:2" else ("confirm" if cid.startswith("issue:") else "none"),
                  "brief": f"Verified {cid}.", "draft": None}
                 for cid in ids
             ]}), {}
@@ -827,17 +880,60 @@ class EvaluatorTests(unittest.TestCase):
             patch.object(evaluator, "reviewer_evidence", return_value={}),
             patch.object(evaluator, "hydrate", side_effect=lambda row: dict(row, independence="verified")),
             patch.object(evaluator.ReviewReadiness, "assess", return_value={"status": "confirmable"}),
+            patch.object(evaluator, "recheck_vote", side_effect=["confirmable", "objectionable"]),
             patch.object(evaluator, "evidence_packet", return_value=PACKET),
             patch.object(evaluator, "run_codex", side_effect=codex),
         ):
             evaluator.run_review(args)
             action_queue = (Path(directory) / "action-queue.md").read_text()
         self.assertEqual(seen_order, [["issue:1", "issue:2"], [PROOF["id"]]])
-        self.assertIn("Confirmable: **2**", action_queue)
+        self.assertIn("Confirmable: **1** · Objectionable: **1**", action_queue)
         self.assertIn("/confirm Verified against pinned Lean source", action_queue)
+        self.assertIn("/object Independent check contradicts the report's claim", action_queue)
         form_url = evaluator.review_report_form_url(FINDING, 42)
         self.assertIn("template=review-report.yml", form_url)
         self.assertIn("pr=%2342", form_url)
+
+    def test_hold_or_missing_vote_never_produces_a_command(self):
+        reports = [dict(ISSUE, id=f"issue:{number}", number=number) for number in range(1, 5)]
+        recommendations = {
+            "issue:1": ("waiting_on_upstream", "confirm"),
+            "issue:2": ("human_action_needed", None),
+            "issue:3": ("human_action_needed", "object"),
+            "issue:4": ("human_action_needed", "confirm"),
+        }
+        args = SimpleNamespace(seconds=600, queue_only=False, no_publish=True, workers=1, batch_size=4,
+                               benchmark=False, model="test", effort="medium")
+
+        def codex(prompt, *_args, schema=None):
+            if schema is None:
+                return "Kaizen.", {}
+            return json.dumps({"reviews": [
+                {"id": cid, "disposition": "evidence_supported", "next_action": action,
+                 "recommended_vote": vote, "brief": "Review /object evidence.", "draft": None}
+                for cid, (action, vote) in recommendations.items()
+            ]}), {}
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(evaluator, "STATE", Path(directory)),
+            patch.object(evaluator, "gather", return_value=(reports, [])),
+            patch.object(evaluator, "reviewer_evidence", return_value={}),
+            patch.object(evaluator, "hydrate", side_effect=lambda row: dict(row, independence="verified")),
+            patch.object(evaluator.ReviewReadiness, "assess", return_value={"status": "confirmable"}),
+            patch.object(evaluator, "recheck_vote", side_effect=["bot_notice_pending", "confirmable"]) as check,
+            patch.object(evaluator, "evidence_packet", return_value=PACKET),
+            patch.object(evaluator, "run_codex", side_effect=codex),
+        ):
+            evaluator.run_review(args)
+            state = Path(directory)
+            summary = json.loads((state / "metrics.jsonl").read_text())
+            queue = (state / "action-queue.md").read_text()
+        self.assertEqual([call.args[0]["id"] for call in check.call_args_list], ["issue:3", "issue:4"])
+        self.assertEqual(summary["actionable"], {"human_review": 1})
+        self.assertFalse(summary["vote_rechecks"]["issue:3"]["ready"])
+        self.assertEqual(queue.count("\n/confirm Verified"), 1)
+        self.assertNotIn("\n/object Independent", queue)
 
     def test_notify_completion_supports_standalone_timer_without_service_result_env(self):
         current = {

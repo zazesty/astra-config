@@ -132,7 +132,7 @@ class ReviewReadiness:
             return True
         return merged if permission is not None and trusted is not None else None
 
-    def assess(self, row):
+    def assess(self, row, vote="confirm"):
         if row.get("state", "open") != "open":
             return {"status": "closed"}
         if "review-hold" in row.get("labels", []):
@@ -155,6 +155,9 @@ class ReviewReadiness:
             return {"status": "accepted_proof_required"}
         if row.get("comments_incomplete") or "vote_evidence" not in row:
             return {"status": "comments_unavailable"}
+        notice = row["vote_evidence"].get("bot_notice") or {}
+        if notice.get("blocker"):
+            return {"status": "bot_notice_pending", "reason": notice["blocker"], "bot_notice": notice}
         if not row.get("catalogued") and not row["vote_evidence"].get("bot_tally"):
             return {"status": "catalogue_unverified"}
 
@@ -170,8 +173,8 @@ class ReviewReadiness:
         my_command = None
         vote_evidence = row["vote_evidence"]
         required = (vote_evidence.get("bot_tally") or {}).get("required") or CONFIRMATIONS
-        for vote in vote_evidence["commands"]:
-            login, command = vote["user"].lower(), vote["command"]
+        for record in vote_evidence["commands"]:
+            login, command = record["user"].lower(), record["command"]
             if login == self.reviewer:
                 my_command = command
             if login in conflicted:
@@ -209,7 +212,9 @@ class ReviewReadiness:
         elif my_command == "object":
             status = "reviewer_objection_open"
         else:
-            eligibility = self.eligible(self.reviewer)
-            status = ("confirmable" if eligibility is True else
+            is_confirmation = vote == "confirm"
+            eligibility = self.eligible(self.reviewer, strict=is_confirmation)
+            ready = "confirmable" if is_confirmation else "objectionable"
+            status = (ready if eligibility is True else
                       "reviewer_ineligible" if eligibility is False else "reviewer_eligibility_unknown")
         return {**result, "status": status}

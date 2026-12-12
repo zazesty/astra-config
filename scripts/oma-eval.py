@@ -38,6 +38,7 @@ TRANSIENT_HTTP = {408, 429, 500, 502, 503, 504}
 DISPOSITIONS = {"evidence_supported", "new_mismatch", "already_covered", "needs_evidence"}
 REVIEW_LABEL = "review-report"
 NEXT_ACTIONS = {"evidence_added", "human_action_needed", "waiting_on_upstream", "none"}
+RECOMMENDED_VOTES = {"confirm", "object", "none"}
 GITHUB_RESPONSE_HEADERS = (
     "X-GitHub-Request-Id", "Retry-After", "X-RateLimit-Remaining",
     "X-RateLimit-Reset", "X-RateLimit-Resource",
@@ -326,6 +327,7 @@ def gather():
 def collect_vote_evidence(comments):
     commands = {}
     tally = None
+    bot_notice = None
     user_updates = []
     for comment in comments:
         user = comment.get("user") or {}
@@ -333,11 +335,15 @@ def collect_vote_evidence(comments):
         body = comment.get("body") or ""
         at = comment.get("updated_at")
         if login.lower() == "github-actions[bot]" and "<!-- review-report-tally -->" in body:
-            counts = re.search(r"(?m)^- Confirmations: (\d+)/(\d+)\b", body)
-            if counts:
-                tally = {"counted": int(counts[1]), "required": int(counts[2]), "updated_at": at,
-                         "has_objections": bool(re.search(r"(?m)^- Objections:", body)),
-                         "url": comment.get("html_url")}
+            if bot_notice is None or (at or "") >= (bot_notice["updated_at"] or ""):
+                counts = re.search(r"(?m)^- Confirmations: (\d+)/(\d+)\b", body)
+                bot_notice = {"updated_at": at, "url": comment.get("html_url")}
+                tally = None
+                if counts:
+                    tally = {**bot_notice, "counted": int(counts[1]), "required": int(counts[2]),
+                             "has_objections": bool(re.search(r"(?m)^- Objections:", body))}
+                elif re.search(r"has no accepted proof on main|no result to confirm yet", body, re.I):
+                    bot_notice["blocker"] = "no_accepted_proof"
         if user.get("type") != "User":
             continue
         if at:
@@ -350,7 +356,42 @@ def collect_vote_evidence(comments):
         tally["newer_commands"] = sum(bool(row["at"] and tally["updated_at"]
                                           and row["at"] > tally["updated_at"]) for row in commands.values())
         tally["newer_activity"] = sum(bool(tally["updated_at"] and at > tally["updated_at"]) for at in user_updates)
-    return {"commands": list(commands.values()), "bot_tally": tally}
+    return {"commands": list(commands.values()), "bot_tally": tally, "bot_notice": bot_notice}
+
+
+def read_issue_comments(number):
+    comments = []
+    for page in range(1, 4):
+        suffix = f"&page={page}" if page > 1 else ""
+        page_comments = get_json(f"{API}/issues/{number}/comments?per_page=100{suffix}")
+        comments.extend(page_comments)
+        if len(page_comments) < 100:
+            break
+    return comments, len(page_comments) == 100
+
+
+def recheck_vote(candidate, vote, checker):
+    """Re-read the issue and its commands before offering a human vote."""
+    try:
+        with fresh_github_reads():
+            issue = get_json(f'{API}/issues/{candidate["number"]}')
+            current = review_issue_row(issue, candidate["proof_prs"])
+            if current["state"] != "open" or issue.get("pull_request"):
+                return "closed"
+            if "review-hold" in current["labels"]:
+                return "held"
+            if any(current[key] != candidate[key] for key in ("problem", "body", "title", "reporter")):
+                return "issue_changed"
+            comments, incomplete = read_issue_comments(candidate["number"])
+            checked = {
+                **candidate, "state": current["state"], "labels": current["labels"],
+                "comments_incomplete": incomplete, "vote_evidence": collect_vote_evidence(comments),
+            }
+            if current["updated_at"] != candidate["updated_at"]:
+                return "issue_changed"
+            return checker.assess(checked, vote=vote)["status"]
+    except (URLError, TimeoutError, KeyError, TypeError, ValueError):
+        return "vote_recheck_unavailable"
 
 
 def fresh_proof_history(path):
@@ -493,14 +534,7 @@ def hydrate(candidate):
             if not item["proof_merges"] or issue_finding(item["body"]) == "false_step":
                 item["proof_merges"].insert(0, {"pr": proof["html_url"], "merged_at": proof["merged_at"],
                                                 "merge_commit": proof["merge_commit_sha"]})
-        comments = []
-        for page in range(1, 4):
-            suffix = f"&page={page}" if page > 1 else ""
-            page_comments = get_json(f'{API}/issues/{item["number"]}/comments?per_page=100{suffix}')
-            comments.extend(page_comments)
-            if len(page_comments) < 100:
-                break
-        item["comments_incomplete"] = len(page_comments) == 100
+        comments, item["comments_incomplete"] = read_issue_comments(item["number"])
         item["comments"] = [{"user": (c.get("user") or {}).get("login"), "body": (c.get("body") or "")[:2000]}
                             for c in comments]
         item["vote_evidence"] = collect_vote_evidence(comments)
@@ -692,6 +726,7 @@ NULLABLE_TEXT = {"type": ["string", "null"]}
 REVIEW_SCHEMA = object_schema({"reviews": {"type": "array", "items": object_schema({
     "id": TEXT, "disposition": {"type": "string", "enum": sorted(DISPOSITIONS)}, "brief": TEXT,
     "next_action": {"type": "string", "enum": sorted(NEXT_ACTIONS)},
+    "recommended_vote": {"type": "string", "enum": sorted(RECOMMENDED_VOTES)},
     "draft": {"anyOf": [{"type": "null"}, object_schema(dict.fromkeys(
         ("title", "source_url", "lean_url", "evidence"), TEXT))]},
 })}})
@@ -780,10 +815,15 @@ independence rule, established-contributor qualifications, objection and hold ch
 and maintainer sign-off for novelty.
 
 Return JSON only, an object with a reviews array containing one object per candidate, using its exact supplied
-    id and the keys id, disposition, next_action, brief and draft. Set next_action to
+    id and the keys id, disposition, next_action, recommended_vote, brief and draft. Set next_action to
     human_action_needed only when the live tally supports a specific human action,
     waiting_on_upstream if a stale tally, hold, objection or uncertain eligibility blocks it,
     evidence_added if you have useful evidence without a pending action, or none.
+    Set recommended_vote to confirm when evidence supports the open review report's finding and the reviewer
+    is eligible, object when evidence refutes the report's finding (for example an earlier proof refutes a
+    novelty claim or the statement is faithful despite a mismatch claim) and the reviewer is eligible,
+    or none otherwise (including all pending-proof candidates). If you set next_action to anything
+    other than human_action_needed, set recommended_vote to none.
     The brief is concise Markdown with
 primary citations and a usable disposition. Use evidence_supported for substantive
 evidence that can advance an existing review, new_mismatch for a new statement mismatch
@@ -1259,6 +1299,8 @@ def evaluate(args):
     failures, candidate_results, retries, rate_limits = [], {}, {}, []
     dispositions = dict.fromkeys(sorted(DISPOSITIONS), 0)
     next_actions, actionable, readiness_results = Counter(), Counter(), {}
+    vote_rechecks = {}
+    vote_checker = ReviewReadiness(REPO, REVIEWER, get_json, read_readiness_file, evidence)
     fetch_seconds, review_seconds, cooldown_idle = 0.0, 0.0, 0.0
     failed_reads = set()
     model_retries = set()
@@ -1492,14 +1534,30 @@ def evaluate(args):
                         "brief": review["brief"],
                     })
                 elif readiness:
-                    if disposition == "evidence_supported" and readiness["status"] == "confirmable":
-                        next_actions["human_action_needed"] += 1
-                        actionable["human_review"] += 1
-                        action_items["confirm"].append({
-                            "number": candidate["number"], "problem": candidate["problem"],
-                            "url": candidate.get("url", f"https://github.com/{REPO}/issues/{candidate['number']}"),
-                            "title": candidate.get("title", ""), "brief": review["brief"],
-                        })
+                    if disposition == "evidence_supported" and readiness["status"] in {
+                        "confirmable", "reviewer_ineligible", "reviewer_eligibility_unknown",
+                    }:
+                        vote = review.get("recommended_vote")
+                        allowed = False
+                        if (review.get("next_action") == "human_action_needed" and vote in ("confirm", "object")
+                                and (vote == "object" or readiness["status"] == "confirmable")):
+                            status = recheck_vote(candidate, vote, vote_checker)
+                            allowed = status == ("confirmable" if vote == "confirm" else "objectionable")
+                            vote_rechecks[identifier] = {"vote": vote, "status": status, "ready": allowed}
+                            if not allowed:
+                                readiness = {**readiness, "status": status}
+                        if allowed:
+                            next_actions["human_action_needed"] += 1
+                            actionable["human_review"] += 1
+                            if vote == "object":
+                                actionable["human_object"] += 1
+                            action_items[vote].append({
+                                "number": candidate["number"], "problem": candidate["problem"],
+                                "url": candidate.get("url", f"https://github.com/{REPO}/issues/{candidate['number']}"),
+                                "title": candidate.get("title", ""), "brief": review["brief"],
+                            })
+                        else:
+                            next_actions["waiting_on_upstream"] += 1
                     elif disposition == "evidence_supported" and readiness["status"] == "maintainer_review":
                         next_actions["human_action_needed"] += 1
                         actionable["maintainer_review"] += 1
@@ -1582,6 +1640,7 @@ def evaluate(args):
             "next_actions": dict(next_actions),
             "actionable": dict(actionable),
             "review_readiness": readiness_results,
+            "vote_rechecks": vote_rechecks,
             "queue_mode": "retry_cohort" if cohort_file else "normal",
             "substantive": dispositions["evidence_supported"] + dispositions["new_mismatch"],
             "skipped": skipped, "deduplicated": deduplicated, "failures": failures,
@@ -1658,6 +1717,8 @@ def evaluate(args):
         summary["action_links"] = {
             "confirm": [{"number": item["number"], "problem": item["problem"], "url": item["url"]}
                         for item in action_items["confirm"][:10]],
+            "object": [{"number": item["number"], "problem": item["problem"], "url": item["url"]}
+                       for item in action_items["object"][:10]],
             "drafts": [{"problem": item["problem"], "form_url": item["form_url"]}
                        for item in action_items["drafts"][:5]],
         }
@@ -1751,12 +1812,13 @@ def review_report_form_url(finding, pr_number):
 
 def format_action_queue(date, action_items, authorship_review=()):
     confirm = action_items.get("confirm", [])
+    object_items = action_items.get("object", [])
     drafts = action_items.get("drafts", [])
     maintainer = action_items.get("maintainer", [])
     lines = [
         f"# Left to Solve Action Queue — {date}",
         "",
-        f"Confirmable: **{len(confirm)}** · Verified mismatch drafts: **{len(drafts)}** · Maintainer review: **{len(maintainer)}**",
+        f"Confirmable: **{len(confirm)}** · Objectionable: **{len(object_items)}** · Verified mismatch drafts: **{len(drafts)}** · Maintainer review: **{len(maintainer)}**",
         "",
     ]
     if not any(action_items.values()) and not authorship_review:
@@ -1772,6 +1834,19 @@ def format_action_queue(date, action_items, authorship_review=()):
                 "",
                 "```text",
                 f"/confirm Verified against pinned Lean source and primary reference for {item['problem']}.",
+                "```",
+                "",
+            ])
+    if object_items:
+        lines.extend(["## Objectionable Open Review Reports (ready for `/object`)", ""])
+        for item in object_items:
+            lines.extend([
+                f"### [#{item['number']}]({item['url']}) — `{item['problem']}`: {item['title']}",
+                "",
+                item["brief"].strip(),
+                "",
+                "```text",
+                f"/object Independent check contradicts the report's claim for {item['problem']}; see evidence above.",
                 "```",
                 "",
             ])
