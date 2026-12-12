@@ -118,6 +118,8 @@ for u in \
   ifx-cycle-nudge.service \
   ifx-cycle-nudge.timer \
   ifx-form.service \
+  oma-eval.service \
+  oma-eval.timer \
   grok-argon-proxy.service
 do
   ln -sfnT "$REPO/systemd/$u" "/etc/systemd/system/$u"
@@ -254,6 +256,7 @@ install -d -m 755 /root/.local/state
 # -----------------------------------------------------------------------------
 say "8/10  Enable units (system + user nightly commit timer)"
 systemctl daemon-reload
+systemctl enable --now oma-eval.timer
 systemctl enable grok-mcp.service
 loginctl enable-linger root            # so the user timer runs without a login session
 # Ensure the root user-systemd manager is up before --user calls (fresh box has none yet)

@@ -1,0 +1,9 @@
+[Unit]
+Description=Evaluate Left to Solve review queues daily
+
+[Timer]
+OnCalendar=*-*-* 08:30:00 America/Los_Angeles
+Persistent=true
+
+[Install]
+WantedBy=timers.target
