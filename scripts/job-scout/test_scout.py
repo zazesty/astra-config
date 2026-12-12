@@ -8,8 +8,11 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import redirect_stderr
 from http.server import ThreadingHTTPServer
+from io import StringIO
 from pathlib import Path
+from unittest.mock import patch
 
 TMP = tempfile.mkdtemp(prefix="job-scout-test-")
 os.environ["JOB_SCOUT_STATE_DIR"] = TMP
@@ -100,6 +103,35 @@ cl_filtered = scout.parse_craigslist_html(
     fetch_body=lambda _u: "Work hours: Mon-Fri 9:00 am - 6:00 pm",
 )
 check("Craigslist body fetch drops 9am-6pm posting", len(cl_filtered) == 0)
+
+# Greenhouse errors identify the board and leave later boards fetchable.
+greenhouse_stats = {}
+greenhouse_stderr = StringIO()
+with (
+    patch.object(scout, "GREENHOUSE_BOARDS", [
+        ("missing", "Missing"), ("unavailable", "Unavailable"),
+        ("slow", "Slow"), ("healthy", "Healthy"),
+    ]),
+    patch.object(scout, "LEVER_BOARDS", []),
+    patch.object(scout, "ASHBY_BOARDS", []),
+    patch.object(scout, "CRAIGSLIST_BOARDS", []),
+    patch.object(scout, "_http_json", side_effect=[
+        urllib.error.HTTPError("https://example.com/missing", 404, "Not Found", None, None),
+        urllib.error.HTTPError("https://example.com/unavailable", 503, "Unavailable", None, None),
+        TimeoutError(),
+        {"jobs": []},
+    ]),
+    redirect_stderr(greenhouse_stderr),
+):
+    scout.fetch_online_jobs(scout.now_pt(), source_stats=greenhouse_stats)
+check("Greenhouse counts successes and failures once per board",
+      greenhouse_stats["greenhouse"] == {"ok": 1, "err": 3, "hits": 0})
+check("Greenhouse logs board slugs and distinguishes status codes from timeouts",
+      greenhouse_stderr.getvalue().splitlines() == [
+          "job-scout: Greenhouse board missing failed (HTTP 404)",
+          "job-scout: Greenhouse board unavailable failed (HTTP 503)",
+          "job-scout: Greenhouse board slow failed (TimeoutError)",
+      ])
 
 # 1c. Named Aerotek recruiter contact propagates to setup + warm tasks
 aero_cfg = {"contacts": {"aerotek_name": "Joseline Estrada (Light Industrial)", "aerotek_phone": "510-394-8211"}}

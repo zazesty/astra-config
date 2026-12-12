@@ -17,6 +17,7 @@ import os
 import re
 import secrets
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 from contextlib import contextmanager
@@ -54,9 +55,7 @@ GREENHOUSE_BOARDS = [
     ("formlabs", "Formlabs"),
     ("xometry", "Xometry"),
     ("fictiv", "Fictiv"),
-    ("enovix", "Enovix"),
-    ("matternet", "Matternet"),
-    ("zipline", "Zipline"),
+    ("flyzipline", "Zipline"),
 ]
 
 LEVER_BOARDS = [
@@ -880,7 +879,6 @@ def fetch_online_jobs(now_dt: dt.datetime, source_stats: dict | None = None):
     for slug, company in GREENHOUSE_BOARDS:
         try:
             data = _http_json(f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs")
-            stats["greenhouse"]["ok"] += 1
             for j in data.get("jobs", []):
                 title = str(j.get("title") or "").strip()
                 loc = str((j.get("location") or {}).get("name") or "").strip()
@@ -909,9 +907,12 @@ def fetch_online_jobs(now_dt: dt.datetime, source_stats: dict | None = None):
                         "url": url,
                         "score": res["score"],
                     }, "greenhouse")
-        except Exception:
+        except Exception as exc:
             stats["greenhouse"]["err"] += 1
-            continue
+            detail = f"HTTP {exc.code}" if isinstance(exc, urllib.error.HTTPError) else type(exc).__name__
+            print(f"job-scout: Greenhouse board {slug} failed ({detail})", file=sys.stderr)
+        else:
+            stats["greenhouse"]["ok"] += 1
 
     for slug, company in LEVER_BOARDS:
         try:
