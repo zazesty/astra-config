@@ -103,10 +103,13 @@ class TestProofPresubmit(unittest.TestCase):
             state.write_text(json.dumps({"run_id": 1, "base": "base", "cleared": ["mo-1"]}))
             with self.assertRaisesRegex(ValueError, "no scout clearance"):
                 proof_presubmit.require_scout_clearance(git_dir, "base", "proofs/mo-1.lean")
-            state.write_text(json.dumps({"run_id": 2, "base": "base", "cleared": ["mo-1"]}))
+            state.write_text(json.dumps({"run_id": 2, "base": "base", "cleared": ["mo-1", "KnownThm.R1.H2"]}))
             proof_presubmit.require_scout_clearance(git_dir, "base", "proofs/mo-1.lean")
+            proof_presubmit.require_scout_clearance(git_dir, "base", "proofs/KnownThm.R1.H2.lean")
             with self.assertRaisesRegex(ValueError, "no scout clearance"):
                 proof_presubmit.require_scout_clearance(git_dir, "base", "proofs/mo-2.lean")
+            with self.assertRaisesRegex(ValueError, "no scout clearance"):
+                proof_presubmit.require_scout_clearance(git_dir, "base", "proofs/OpenConj.R1.H1.lean")
             marker.unlink()
             proof_presubmit.require_scout_clearance(git_dir, "base", "proofs/mo-2.lean")
 

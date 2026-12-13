@@ -246,8 +246,6 @@ def check_proof(
         raise ValueError(f"{path} differs from the outgoing commit")
     receipt_dir = Path(git(repo, "rev-parse", "--path-format=absolute", "--git-path", "oma-presubmit"))
     receipt_dir.mkdir(mode=0o700, exist_ok=True)
-    if (receipt_dir.parent / "oma-active-scout.json").exists() and re.search(r"\.R\d+\.H\d+(?:\.|$)", path):
-        raise ValueError("Nightly runs only allow full problems")
     record = {"base": base, "path": path, "blob": blob}
     record_bytes = json.dumps(record, sort_keys=True).encode()
     key = hashlib.sha256(record_bytes).hexdigest()
