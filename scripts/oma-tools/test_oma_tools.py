@@ -66,6 +66,14 @@ class TestValidationRecap(unittest.TestCase):
             self.assertEqual(validation_recap.model_seconds(text), 1800)
             self.assertEqual(validation_recap.published_files(log, text), {"a", "b"})
 
+    def test_quota_exhaustion_is_not_a_zero_yield_summary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "test.log"
+            log.write_text("error: Individual quota reached.\n[time] agy exited with code 3.\n"
+                           'OMA_TIMING {"accepted":0}\n')
+            self.assertIn("quota", post_run_report.parse_log(log)["reason"])
+            self.assertIn("quota", validation_recap.message(log, 3))
+
     def test_abort_takes_precedence_over_model_summary(self):
         with tempfile.TemporaryDirectory() as directory:
             log = Path(directory) / "test.log"

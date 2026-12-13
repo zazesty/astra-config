@@ -43,6 +43,8 @@ def parse_log(log_path: Path) -> dict[str, Any]:
     if not log_path.exists():
         return {"status": "hard_failure", "reason": f"missing log {log_path.name}"}
     text = log_path.read_text(encoding="utf-8", errors="replace")
+    if "error: Individual quota reached" in text:
+        return {"status": "hard_failure", "reason": "Neon individual quota reached (429)"}
     if "OMA_ABORT no confirmed full-problem check" in text:
         return {"status": "hard_failure", "reason": "No confirmed full-problem Lean check within five minutes"}
     lines = text.splitlines()

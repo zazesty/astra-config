@@ -69,6 +69,9 @@ def message(log_path: Path, exit_code: int) -> str:
                 continue
             break
     vm_deallocated = "power after cleanup: PowerState/deallocated" in text
+    if exit_code and "error: Individual quota reached" in text:
+        power = "VM deallocated" if vm_deallocated else "check VM power"
+        return f"OMA test — solver quota reached. {timing.get('accepted', 'Unknown')} Lean passes. {power}."
     if exit_code == 124 and "OMA_ABORT" in text:
         power = "VM deallocated" if vm_deallocated else "check VM power"
         return f"OMA test — aborted. No confirmed full-problem Lean check within 5 minutes. {power}."
