@@ -298,7 +298,7 @@ empty_state = {"schema": "job-scout/v1", "items": {}, "last_sent_ids": []}
 
 check("silence on ITAR is eligible", scout.permitted(fake_online[0], fri))
 check("no proof requirement for local listings", scout.permitted({**fake_online[0], "source": "craigslist"}, fri))
-for company in ("Machina Labs", "Xometry", "Example Defense"):
+for company in ("Machina Labs", "Xometry", "Example Defense", "A&D Precision — High-Mix Machining (Fremont)"):
     check("excluded employer overrides neutral posting " + company,
           not scout.permitted({**fake_online[0], "company": company, "score": 1000}, fri))
 with patch.object(scout, "_http_text", side_effect=["We serve the military.", "We build factories.", OSError()]):

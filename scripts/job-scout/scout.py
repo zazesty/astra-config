@@ -318,7 +318,7 @@ def build_warm_leads(cfg: dict | None = None) -> list[dict]:
     ]
 
 
-# Verified non-ITAR East Bay & Fremont metal service centers + commercial/medtech fab & machine shops
+# East Bay and Fremont shop outreach targets. Apply employer exclusions before selection.
 # (Weekdays only; every item has a real company name, city, phone #, and verbatim 2-sentence script)
 DEFAULT_SHOP_TARGETS = [
     # --- Metal Service Centers (top priority: hybrid forklift + on-foot staging/sawing) ---
@@ -442,23 +442,6 @@ DEFAULT_SHOP_TARGETS = [
         "script": (
             "Hi, I'm in Laney College Machine Tech with a forklift cert and 4 years shipping/receiving. "
             f"{AVAIL_BLURB} Are you hiring for 1st-shift material handling, deburr, or sheet-metal shop helper roles?"
-        ),
-        "resume": "Machining",
-        "est_min": 8,
-        "url": "",
-    },
-    {
-        "id": "call-ad-precision-fremont",
-        "kind": "call",
-        "weekday_only": True,
-        "title": "Call A&D Precision Inc. (Fremont — Healthcare/Commercial)",
-        "company": "A&D Precision — High-Mix Machining (Fremont)",
-        "phone": "510-657-6781",
-        "call_window": "8:00–10:30 AM M–F",
-        "action": "Ask for the shop manager about 1st-shift material handling, shipping/receiving, or entry shop-helper roles.",
-        "script": (
-            "Hi, I'm in Laney Machine Tech with biotech ISO 13485/GMP background, forklift cert, and 4 years "
-            f"shipping/receiving. {AVAIL_BLURB} Are you hiring for 1st-shift material handling or entry shop-helper roles?"
         ),
         "resume": "Machining",
         "est_min": 8,
@@ -831,7 +814,8 @@ NON_REGISTRATION = re.compile(
 FOUNDATIONAL_ROLES = ("Material Handler", "Operator")
 # Employer-level evidence applies even to a neutral job ad.
 # https://machinalabs.ai/quality and https://www.xometry.com/capabilities/data-protection/
-BLOCKED_EMPLOYERS = {"machina labs", "xometry"}
+# https://www.adprecision.com/ advertises ITAR registration and defense work.
+BLOCKED_EMPLOYERS = {"machina labs", "xometry", "a&d precision", "a&d precision inc."}
 DEFENSE_MARKETING = re.compile(
     r"\b(?:ITAR[- ](?:registered|certified|compliant)|registered (?:under|with) ITAR|"
     r"defen[cs]e (?:contractor|customers|clients|industry|sector|market|solutions|manufacturing)|"
