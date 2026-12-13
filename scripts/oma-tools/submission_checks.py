@@ -1,15 +1,22 @@
 """Read-only, per-proof checks shared by direct and queued OMA submissions."""
 
+from datetime import datetime, timezone
 import json
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
 UPSTREAM = "lefttosolve2/open-math-agents"
+SITE = "https://lefttosolve.com"
+DEFAULT_OWNER = "zazesty"
 PROOF = re.compile(r"proofs/([A-Za-z0-9_.-]+)\.lean")
 TOKENS = re.compile(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*")
 CLAIM_QUERY_LIMIT = 235
+PENDING_MAX_PATHS = 200
+PENDING_URL_LIMIT = 6000
+PENDING_MAX_AGE = 1800
 
 
 class LookupFailed(RuntimeError):
@@ -89,7 +96,91 @@ def search_claims(ids, read):
     return claims
 
 
-def screen(files, read, base="main"):
+def site_get(path, *, timeout=10):
+    req = urllib.request.Request(
+        f"{SITE}{path}", method="GET",
+        headers={"Accept": "application/json", "User-Agent": "astra-oma-submissions"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            return response.status, json.loads(response.read() or b"{}")
+    except urllib.error.HTTPError as error:
+        try:
+            return error.code, json.loads(error.read() or b"{}")
+        except (ValueError, OSError):
+            return error.code, {}
+    except (ValueError, OSError):
+        return 0, {}
+
+
+def pending_chunks(paths):
+    """Chunk proof paths within Cloudflare's URL length and site's 200-path cap."""
+    chunk, size = [], 0
+    for path in dict.fromkeys(paths):
+        encoded = urllib.parse.quote(path, safe="")
+        if chunk and (len(chunk) >= PENDING_MAX_PATHS or size + len(encoded) + 1 > PENDING_URL_LIMIT):
+            yield chunk
+            chunk, size = [], 0
+        chunk.append(path)
+        size += len(encoded) + (1 if size else 0)
+    if chunk:
+        yield chunk
+
+
+def pending_earliest(ids, read_site=site_get, *, owner=DEFAULT_OWNER, max_age=PENDING_MAX_AGE, now=None):
+    """Advisory exact-path open-PR check via lefttosolve.com /api/pending?view=earliest.
+
+    Fails open (returns partial/empty hits) on network errors, bad payloads, or stale asOf.
+    """
+    by_path = {}
+    by_lower = {}
+    for pid in dict.fromkeys(ids):
+        path = f"proofs/{pid}.lean"
+        if PROOF.fullmatch(path):
+            by_path[path] = pid
+            by_lower[pid.lower()] = pid
+    if not by_path:
+        return {}
+    ts_now = time.time() if now is None else float(now)
+    me = (owner or DEFAULT_OWNER).lower()
+    hits = {}
+    for chunk in pending_chunks(by_path):
+        encoded = ",".join(urllib.parse.quote(p, safe="") for p in chunk)
+        query = f"/api/pending?view=earliest&paths={encoded}&by={urllib.parse.quote(owner or DEFAULT_OWNER, safe='')}"
+        try:
+            status, payload = read_site(query)
+        except Exception:
+            continue
+        if status != 200 or not isinstance(payload, dict):
+            continue
+        as_of_raw = payload.get("asOf")
+        if not isinstance(as_of_raw, str):
+            continue
+        try:
+            as_of = datetime.fromisoformat(as_of_raw.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            continue
+        if max_age is not None and (ts_now - as_of > max_age or as_of - ts_now > 300):
+            continue
+        earliest = payload.get("earliest")
+        if not isinstance(earliest, dict):
+            continue
+        for key, entry in earliest.items():
+            if not isinstance(entry, dict):
+                continue
+            pr = entry.get("pr")
+            author = entry.get("by")
+            if not (isinstance(pr, int) and not isinstance(pr, bool) and pr > 0 and isinstance(author, str)):
+                continue
+            if author.lower() == me:
+                continue
+            pid = by_path.get(key) or by_lower.get(str(key).lower())
+            if pid and pid not in hits:
+                hits[pid] = {"pr": pr, "by": author, "since": entry.get("since")}
+    return hits
+
+
+def screen(files, read, base="main", *, check_pending=None):
     """Return blocked paths and reasons after checking the live upstream base."""
     blocked, by_id = {}, {}
     for path in files:
@@ -104,6 +195,14 @@ def screen(files, read, base="main"):
             by_id[match[1]] = path
         else:
             raise LookupFailed(f"upstream proof lookup failed for {path}", status)
+    if check_pending and by_id:
+        try:
+            site_hits = check_pending(list(by_id)) or {}
+        except Exception:
+            site_hits = {}
+        for pid, info in site_hits.items():
+            if pid in by_id and isinstance(info, dict) and isinstance(info.get("pr"), int):
+                blocked[by_id.pop(pid)] = {"reason": "competing_pr", "pr": info["pr"], "source": "site_pending"}
     ids = list(by_id)
     for start in range(0, len(ids), 6):
         for pid, number in search_claims(ids[start:start + 6], read).items():

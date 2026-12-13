@@ -57,6 +57,7 @@ class TestSubmissionFlow(unittest.TestCase):
                         "total_count": 1, "incomplete_results": False}
             with (patch.object(nightly_scout.subprocess, "check_output", return_value="fixture"),
                   patch.object(nightly_scout, "indexed_claims", return_value={"mo-1": 20}),
+                  patch.object(nightly_scout, "site_pending_claims", return_value={}),
                   patch.object(nightly_scout, "github", return_value=(200, response))):
                 result = nightly_scout.refill(repo, state, 1, "base", [free, claimed, solved, "mo-1", step])
             self.assertEqual(result["priority_skips"], {
@@ -224,6 +225,7 @@ class TestSubmissionFlow(unittest.TestCase):
         with (
             tempfile.TemporaryDirectory() as directory,
             patch.object(nightly_scout, "candidate_pool", return_value=rows),
+            patch.object(nightly_scout, "site_pending_claims", return_value={}),
             patch.object(nightly_scout.subprocess, "check_output", return_value="fixture"),
             patch.object(nightly_scout, "github", side_effect=responses) as read,
             patch.object(nightly_scout.time, "time", return_value=100),
@@ -430,6 +432,95 @@ class TestSubmissionFlow(unittest.TestCase):
         self.assertEqual(batch_submit.clamp_batch_size(0), 1)
         self.assertEqual(batch_submit.clamp_batch_size(30), 30)
         self.assertEqual(batch_submit.clamp_batch_size(99), 50)
+
+    def test_pending_earliest_parses_exact_paths_ignores_own_and_stale(self):
+        now = 1797144000
+        fresh_iso = "2026-12-13T06:30:00Z"  # 10m before now (1797143400)
+        stale_iso = "2026-12-13T05:00:00Z"  # 100m before now
+
+        calls = []
+        def fake_site(query):
+            calls.append(query)
+            return 200, {
+                "asOf": fresh_iso,
+                "earliest": {
+                    "proofs/mo-1.lean": {"pr": 281081, "by": "pankajarm", "since": "2026-12-13T06:27:34Z"},
+                    "proofs/mo-2.lean": {"pr": 281099, "by": "Zazesty", "since": "2026-12-13T06:28:00Z"},
+                },
+            }
+
+        hits = submission_checks.pending_earliest(["mo-1", "mo-2", "mo-3"], fake_site, owner="zazesty", now=now)
+        self.assertEqual(list(hits), ["mo-1"])
+        self.assertEqual(hits["mo-1"]["pr"], 281081)
+        self.assertEqual(len(calls), 1)
+
+        # Stale asOf fails open (empty hits)
+        stale_hits = submission_checks.pending_earliest(
+            ["mo-1"], lambda _: (200, {"asOf": stale_iso, "earliest": {"proofs/mo-1.lean": {"pr": 99, "by": "other"}}}),
+            owner="zazesty", now=now,
+        )
+        self.assertEqual(stale_hits, {})
+
+        # HTTP 503 fails open
+        err_hits = submission_checks.pending_earliest(["mo-1"], lambda _: (503, {}), owner="zazesty", now=now)
+        self.assertEqual(err_hits, {})
+
+        # Chunking splits >200 paths cleanly
+        chunks = list(submission_checks.pending_chunks([f"proofs/mo-{i}.lean" for i in range(250)]))
+        self.assertEqual([len(c) for c in chunks], [200, 50])
+
+    def test_screen_uses_site_pending_before_github_search_and_fails_open(self):
+        gh_calls = []
+        def fake_gh(path):
+            gh_calls.append(path)
+            if "/contents/" in path:
+                return 404, {}
+            return 200, {"items": [], "total_count": 0, "incomplete_results": False}
+
+        blocked = submission_checks.screen(
+            ["proofs/mo-1.lean", "proofs/mo-2.lean"],
+            fake_gh,
+            check_pending=lambda ids: {"mo-1": {"pr": 281081, "by": "pankajarm"}},
+        )
+        self.assertEqual(blocked, {
+            "proofs/mo-1.lean": {"reason": "competing_pr", "pr": 281081, "source": "site_pending"},
+        })
+        search_calls = [c for c in gh_calls if c.startswith("/search/issues")]
+        self.assertEqual(len(search_calls), 1)
+        self.assertNotIn("mo-1", search_calls[0])
+        self.assertIn("mo-2", search_calls[0])
+
+        # Exception in check_pending fails open to GitHub search
+        blocked_fallback = submission_checks.screen(
+            ["proofs/mo-2.lean"],
+            fake_gh,
+            check_pending=lambda ids: (_ for _ in ()).throw(RuntimeError("site down")),
+        )
+        self.assertEqual(blocked_fallback, {})
+
+    def test_nightly_scout_prefilters_site_pending_before_github_search(self):
+        rows = [{"id": f"mo-{i}"} for i in range(6)]
+        gh_queries = []
+        def fake_gh(_method, path, _token, timeout=5):
+            gh_queries.append(path)
+            return 200, {"items": [], "total_count": 0, "incomplete_results": False}
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(nightly_scout, "candidate_pool", return_value=rows),
+            patch.object(nightly_scout, "indexed_claims", return_value={}),
+            patch.object(nightly_scout, "site_pending_claims", return_value={"mo-1": {"pr": 281001, "by": "xor2k"}}),
+            patch.object(nightly_scout.subprocess, "check_output", return_value="fixture"),
+            patch.object(nightly_scout, "github", side_effect=fake_gh),
+        ):
+            repo = Path(directory)
+            state = repo / "scout.json"
+            result = nightly_scout.refill(repo, state, 1, "base", prioritize=["mo-1", "mo-2"])
+        self.assertEqual(result["site_skips"], 1)
+        self.assertEqual(result["priority_skips"].get("mo-1"), "competing_pr")
+        self.assertEqual([r["id"] for r in result["starter"]], ["mo-2", "mo-0", "mo-3", "mo-4", "mo-5"])
+        self.assertTrue(gh_queries)
+        self.assertNotIn("mo-1", gh_queries[0])
 
 
 if __name__ == "__main__":

@@ -26,7 +26,7 @@ import urllib.parse
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "oma-tools"))
-from submission_checks import LookupFailed, github as gh_request, screen
+from submission_checks import LookupFailed, github as gh_request, pending_earliest, screen
 
 UPSTREAM_REPO = "lefttosolve2/open-math-agents"
 FORK_OWNER = "zazesty"
@@ -271,7 +271,8 @@ def drain(items: list[dict], token: str, dry_run: bool, max_per_run: int) -> lis
                 st, data = gh_request("GET", f"/repos/{owner}/open-math-agents/git/ref/heads/{ref}", token)
                 if st != 200 or data["object"]["sha"] != item["source_sha"]:
                     raise LookupFailed("verified fork head unavailable or changed", st)
-            blocked = screen(item["files"], lambda path: gh_request("GET", path, token), item["base"])
+            blocked = screen(item["files"], lambda path: gh_request("GET", path, token), item["base"],
+                             check_pending=pending_earliest)
             keep = [path for path in item["files"] if path not in blocked]
             for path, reason in blocked.items():
                 log(f"PROOF_SKIPPED {pid} {path} {json.dumps(reason, sort_keys=True)}")

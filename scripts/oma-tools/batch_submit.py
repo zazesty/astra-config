@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from proof_presubmit import atomic_store, gate_commit
-from submission_checks import LookupFailed, github, screen
+from submission_checks import LookupFailed, github, pending_earliest, screen
 
 UPSTREAM_REPO = "lefttosolve2/open-math-agents"
 FORK_OWNER = "zazesty"
@@ -166,7 +166,7 @@ def submit_batch(
         if auth.returncode == 0:
             token = auth.stdout.strip()
         if token:
-            screened_out = screen(files, lambda path: github("GET", path, token))
+            screened_out = screen(files, lambda path: github("GET", path, token), check_pending=pending_earliest)
     except (LookupFailed, subprocess.SubprocessError) as error:
         # The final check still runs. If unavailable after push, leave the branch for the drainer.
         screening_warning = str(error)
@@ -245,7 +245,7 @@ def submit_batch(
     try:
         if not token:
             raise LookupFailed("GitHub authentication unavailable")
-        blocked = screen(files, lambda path: github("GET", path, token))
+        blocked = screen(files, lambda path: github("GET", path, token), check_pending=pending_earliest)
     except (LookupFailed, subprocess.SubprocessError) as error:
         append_pending_pr(repo, pending)
         clear_push(repo, head)

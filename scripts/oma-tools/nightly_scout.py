@@ -14,9 +14,10 @@ import time
 from pathlib import Path
 
 from scanner import scan_candidates
-from submission_checks import CLAIM_QUERY_LIMIT, LookupFailed, PROOF, claim_groups, claim_query, github, search_claims
+from submission_checks import CLAIM_QUERY_LIMIT, LookupFailed, PROOF, claim_groups, claim_query, github, pending_earliest, search_claims
 
 MAX_SEARCHES = 6
+SITE_SCREEN_LIMIT = 120
 REFILL_INTERVAL = 60
 ERROR_BACKOFF = 120
 STARTER_SIZE = 8
@@ -43,6 +44,14 @@ def indexed_claims(now):
     except (OSError, ValueError, TypeError, KeyError):
         pass
     return {}
+
+
+def site_pending_claims(ids, now=None):
+    """Advisory exact-path screen via lefttosolve.com; fails open on outage/stale asOf."""
+    try:
+        return pending_earliest(ids, now=now)
+    except Exception:
+        return {}
 
 
 def full_problem(row):
@@ -244,7 +253,25 @@ def refill(repo, state_path, run_id, base, prioritize=()):
         reasons = prioritize_targets(repo, pool, prioritize, state.get("cleared", []), claims)
     if not pool:
         return {"status": "exhausted", "starter": [], "reserve": [], "indexed_skips": skipped,
-                "priority_skips": reasons}
+                "site_skips": 0, "priority_skips": reasons}
+
+    site_hits = site_pending_claims([row["id"] for row in pool[:SITE_SCREEN_LIMIT]], now=now)
+    site_skips = 0
+    if site_hits:
+        kept = []
+        for row in pool:
+            if row["id"] in site_hits:
+                site_skips += 1
+                if row["id"] in prioritize:
+                    reasons[row["id"]] = "competing_pr"
+            else:
+                kept.append(row)
+        pool = kept
+    if not pool:
+        state["remaining"] = []
+        write_state(state_path, state)
+        return {"status": "exhausted", "starter": [], "reserve": [], "indexed_skips": skipped,
+                "site_skips": site_skips, "priority_skips": reasons}
 
     # Persist cooldown before network I/O, including when an outer timeout interrupts us.
     state["next_search"] = now + REFILL_INTERVAL
@@ -273,7 +300,8 @@ def refill(repo, state_path, run_id, base, prioritize=()):
     result = {"status": "partial" if error and screened else "unavailable" if error else "ok",
               "merged_24h_cleared": sum(row.get("age_hours", 25) <= 24 for row in ready),
               "starter": ready[:STARTER_SIZE], "reserve": ready[STARTER_SIZE:],
-              "indexed_skips": skipped, "priority_skips": reasons, "searches": searches, "screened": screened,
+              "indexed_skips": skipped, "site_skips": site_skips, "priority_skips": reasons,
+              "searches": searches, "screened": screened,
               "remaining": len(state["remaining"])}
     if error:
         result["error"] = error
