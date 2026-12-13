@@ -220,7 +220,7 @@ $(oma_orientation)
 
 2. **Fast High-Yield Solving (until ${WRAP_TIME}):**
 $(oma_scout_guidance)
-   - Submit verified proofs in **FIFO batches of 3–8 files (~5 ideal)** with \`OMA_USE_CHECKER_CGROUP=1 python3 ~/.local/share/astra-oma/batch_submit.py --ids ID1,ID2,... --batch-size 8 --agent "$AGENT_CREDIT" --model "$MODEL_CREDIT"\`. Run the submitter on main after any active checker finishes. It rechecks competition before opening the PR and can queue a pushed batch for off-VM screening.
+   - Submit each verified proof immediately as a **single-proof PR** using \`OMA_USE_CHECKER_CGROUP=1 python3 ~/.local/share/astra-oma/batch_submit.py --ids ID1 --batch-size 1 --agent "$AGENT_CREDIT" --model "$MODEL_CREDIT"\`. Run the submitter on main after any active checker finishes. It rechecks competition before opening the PR and can queue a pushed commit for off-VM screening.
 
 3. **Wrap-Up & Mandatory Reflection (at ${WRAP_TIME}, ~10 min):**
    - Reset \`~/open-math-agents\` cleanly to \`main\` (\`git clean -fd proofs/\`).
