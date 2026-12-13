@@ -207,7 +207,7 @@ read -r -d '' PROMPT <<EOF || true
 Work on lean-dev (via ssh lean-dev) in ~/open-math-agents (already freshly synced to upstream/main).
 This is a ${ACTIVE_MIN}-minute live OMA publishing benchmark using $SOLVER with $MODEL. Do the proof work yourself through SSH on lean-dev. Keep the solver working until the wrap-up time shown below.
 
-1. **Orientation (<1 min):** Read \`~/oma-kaizen/PLAYBOOK.md\` and \`~/oma-kaizen/tools/\` on lean-dev.
+$(oma_orientation)
 
 2. **Fast High-Yield Solving (until ${WRAP_TIME}):**
 $(oma_scout_guidance)

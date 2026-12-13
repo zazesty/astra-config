@@ -66,9 +66,27 @@ run_oma_solver() {
     python3 "$(dirname "${BASH_SOURCE[0]}")/first_check.py" "$VM_NAME" "$SCOUT_RUN_ID" "$@"
 }
 
+oma_orientation() {
+    local warmup="unconfirmed"
+    if [ "$OMA_WARMUP_OK" = 1 ]; then warmup="passed"; fi
+    echo "1. Start with the cleared statements below. Checker warmup $warmup. Read promising targets together and draft immediately. After launching the first Lean check, consult ~/oma-kaizen/PLAYBOOK.md, recent METRICS.jsonl or tool sources only as needed. Verify old advice against the current checkout."
+    python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+print("Preflight", data.get("status", "unknown"), json.dumps(data.get("environment", {})))
+for key in ("starter", "reserve"):
+    rows = data.get(key, [])
+    labels = [r["id"] if r.get("file") == "statements/" + r["id"] + ".lean"
+              else r["id"] + " (" + r.get("file", "unknown") + ")" for r in rows]
+    print(key, ", ".join(labels) or "empty")
+if not data.get("starter"):
+    print("Refill before drafting. Retry delay in seconds", data.get("retry_after_seconds", 0))
+' <<<"$SCOUT_SHORTLIST"
+}
+
 oma_scout_guidance() {
     cat <<EOF
-   - Maximize distinct verified full proofs published per hour. No reductions or sibling steps. Begin the first tractable draft during orientation. The host aborts at five minutes without a fresh Lean check.
+   - Maximize distinct verified full proofs published per hour. No reductions or sibling steps. The host aborts at five minutes without a fresh Lean check.
    - Scout in bulk. Start with newly merged community statements, favoring compact claims with a concrete proof plan. Pick any cleared starter or reserve. If a family looks hard, switch immediately. If a tactic works, look for similar full problems. Use older full problems when fresh ones run dry.
    - Keep the checkout pinned. From main, refill with \`python3 ~/.local/share/astra-oma/nightly_scout.py --run-id $SCOUT_RUN_ID\`. Add \`--prioritize ID1,ID2\` to screen your own leads, including IDs outside the sample. Only draft targets cleared for this run. Honor cooldowns and use partial results.
    - Run \`~/oma-kaizen/tools/check_batch.sh <id1> <id2> ...\` on ready drafts. Draft or scout the next group while Lean checks the last one. Fix clear errors, save stalled work under \`.oma/nightly-near-misses/\` and pivot when the next step is speculative.
@@ -77,7 +95,6 @@ oma_scout_guidance() {
    - Count only opened upstream PR URLs as publications. List URLs, queued branches, skipped proofs, Lean receipts and credited points separately.
    - A submitter result of \`queued_after_push_reconciliation\` means the host will handle the confirmed remote commit. A \`push_retry_saved\` result preserves the exact commit locally. Keep solving, and if time permits retry it once at wrap-up with \`OMA_USE_CHECKER_CGROUP=1 python3 ~/.local/share/astra-oma/batch_submit.py --retry-push SHA\` from main.
 
-   Preflight shortlist: $SCOUT_SHORTLIST
 EOF
 }
 

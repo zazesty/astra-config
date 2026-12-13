@@ -4,6 +4,8 @@ The scheduled and short runs copy the checker, scout and submission helpers to `
 
 ## Nightly recovery checks
 
+The solver starts with a compact briefing. The existing scout reads the pinned checkout, Lean toolchain, Mathlib revision and available helpers. The launcher adds actual warmup status and cleared starter and reserve IDs. After launching a real check, consult the playbook, metrics or helper sources as needed. Historical advice is provisional when the environment changes.
+
 Scheduled and short interactive solver prompts allow tested helper changes on lean-dev during solving when they help the active run. Preserve the checker, clearance and publication safeguards. At wrap-up the solver must review the evidence and record its reflection in METRICS.jsonl. An improvement made during solving counts. A reasoned decision that no change is warranted requires no code or playbook commit.
 
 Short validation runs write their completion recap only to the local run log. The scheduled morning report remains enabled.

@@ -6,6 +6,7 @@ import fcntl
 import json
 from collections import Counter
 import math
+import os
 import random
 import re
 import subprocess
@@ -280,6 +281,30 @@ def refill(repo, state_path, run_id, base, prioritize=()):
     return result
 
 
+def environment(repo, base):
+    """Read pinned versions and check helper availability during existing preflight."""
+    fc = Path(os.environ.get("OMA_FC") or repo / ".oma/formal-conjectures")
+    info = {"checkout": base[:12], "lean": "unknown", "mathlib": "unknown"}
+    try:
+        lean = (fc / "lean-toolchain").read_text().strip()
+        if re.fullmatch(r"[A-Za-z0-9_.:/+-]{1,80}", lean):
+            info["lean"] = lean
+    except OSError:
+        pass
+    try:
+        packages = json.loads((fc / "lake-manifest.json").read_text())["packages"]
+        for package in packages:
+            if package.get("name") == "mathlib" and re.fullmatch(r"[0-9a-f]{7,64}", str(package.get("rev"))):
+                info["mathlib"] = package["rev"][:12]
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        pass
+    tools = Path.home() / "oma-kaizen/tools"
+    paths = [tools / "check_batch.sh", tools / "rank_local_veins.py",
+             Path(__file__).with_name("batch_submit.py"), Path(__file__).with_name("nightly_scout.py")]
+    info["present"] = [path.name for path in paths if path.is_file()]
+    return info
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-id", type=int, required=True)
@@ -302,6 +327,8 @@ def main():
         else:
             prioritize = args.prioritize.split(",") if args.prioritize else ()
             result = refill(repo, state_path, args.run_id, base, prioritize)
+    if not args.prioritize:
+        result["environment"] = environment(repo, base)
     print(json.dumps(result))
 
 

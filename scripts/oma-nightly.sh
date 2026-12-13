@@ -174,7 +174,7 @@ read -r -d '' PROMPT <<EOF || true
 Work on lean-dev (via ssh lean-dev) in ~/open-math-agents (already freshly synced to upstream/main).
 You are running an autonomous nightly high-yield OMA session on Gemini 4 Neon Medium with full toolkit and self-kaizen authority.
 
-1. **Orientation (<2 min):** Read \`~/oma-kaizen/PLAYBOOK.md\`, check the last 5 lines of \`~/oma-kaizen/METRICS.jsonl\`, and inspect \`~/oma-kaizen/tools/\` on lean-dev. Use (and improve) the tools and veins that actually produce verified proofs.
+$(oma_orientation)
 
 2. **Adaptive Scouting & Solving (until ${WRAP_TIME}):**
 $(oma_scout_guidance)
