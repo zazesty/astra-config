@@ -252,6 +252,7 @@ def scan_candidates(
     requested_ids: set[str] | None = None,
     merged_ages: dict[str, float] | None = None,
     exclude_prefixes: tuple[str, ...] = (),
+    include_prefixes: tuple[str, ...] = (),
     known_root_steps_only: bool = False,
 ) -> list[dict[str, Any]]:
     data_dir = repo_root / "data"
@@ -332,7 +333,10 @@ def scan_candidates(
     if statements_dir.exists():
         new_files = [p for p in statements_dir.glob("*.lean")
                      if p.stem not in raw_items and p.stem not in closed_ids and p.stem not in existing_drafts
-                     and (requested_ids is not None or not exclude_prefixes or not p.stem.startswith(exclude_prefixes))]
+                     and (requested_ids is not None or (
+                         (not exclude_prefixes or not p.stem.startswith(exclude_prefixes))
+                         and (not include_prefixes or p.stem.startswith(include_prefixes))
+                     ))]
         if requested_ids is not None:
             new_files = [path for path in new_files if path.stem in requested_ids]
         elif disk_scan_limit is not None:
@@ -451,6 +455,8 @@ def scan_candidates(
         if pid in placeholder_ids or pid in open_pr_ids:
             continue
         if exclude_prefixes and requested_ids is None and pid.startswith(exclude_prefixes):
+            continue
+        if include_prefixes and requested_ids is None and not pid.startswith(include_prefixes):
             continue
         if is_cached_skip(pid, tier, cache, now_ts, cooldown_days=cooldown_days):
             continue

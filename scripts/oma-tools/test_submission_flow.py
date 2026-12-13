@@ -555,6 +555,84 @@ class TestSubmissionFlow(unittest.TestCase):
         self.assertTrue(gh_queries)
         self.assertNotIn("mo-1", gh_queries[0])
 
+    def test_three_tier_fallback_starts_primary_and_escalates_strictly_after(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            (repo / "data").mkdir()
+            (repo / "proofs").mkdir()
+            (repo / "statements").mkdir()
+            (repo / "reductions").mkdir()
+            (repo / "statements" / "arxiv-2601.00001.lean").write_text("theorem main : True := by sorry\n")
+            (repo / "statements" / "mo-12345.lean").write_text("theorem main : True := by sorry\n")
+            (repo / "reductions" / "OpenRoot.R1.lean").write_text("def H1 : Prop := True\ndef H2 : Prop := True\n")
+            (repo / "data" / "catalog.json").write_text(json.dumps({"problems": [
+                {"id": "OpenRoot", "kind": "open", "difficulty": 50, "decl": "O.main", "module": "MO", "file": "FC/O.lean", "lean": "t"},
+            ]}))
+            state = repo / "scout.json"
+            ok_gh = (200, {"items": [], "total_count": 0, "incomplete_results": False})
+            with (
+                patch.object(nightly_scout, "indexed_claims", return_value={}),
+                patch.object(nightly_scout, "site_pending_claims", return_value={}),
+                patch.object(nightly_scout.subprocess, "check_output", return_value="fixture"),
+                patch.object(nightly_scout, "github", return_value=ok_gh),
+            ):
+                # Initial run: strictly Tier 1 (only arxiv, never mo-* or open-root step)
+                with patch.object(nightly_scout.time, "time", return_value=100):
+                    r1 = nightly_scout.refill(repo, state, 1, "base")
+                self.assertEqual(r1["tier"], 1)
+                self.assertEqual([x["id"] for x in r1["starter"]], ["arxiv-2601.00001"])
+
+                # Next refill after Tier 1 empties: auto-spills to Tier 2 (mo-*)
+                with patch.object(nightly_scout.time, "time", return_value=200):
+                    r2 = nightly_scout.refill(repo, state, 1, "base")
+                self.assertEqual(r2["tier"], 2)
+                self.assertEqual([x["id"] for x in r2["starter"]], ["mo-12345"])
+
+                # Next refill after Tier 2 empties: auto-spills to Tier 3 (open-root steps)
+                with patch.object(nightly_scout.time, "time", return_value=300):
+                    r3 = nightly_scout.refill(repo, state, 1, "base")
+                self.assertEqual(r3["tier"], 3)
+                self.assertEqual(sorted(x["id"] for x in r3["starter"]), ["OpenRoot.R1.H1", "OpenRoot.R1.H2"])
+
+    def test_explicit_tier_escalation_allows_mo_and_open_steps_when_primary_stalls(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            (repo / "data").mkdir()
+            (repo / "proofs").mkdir()
+            (repo / "statements").mkdir()
+            (repo / "reductions").mkdir()
+            for i in range(10):
+                (repo / "statements" / f"oeis-a{100000 + i}.lean").write_text("theorem main : True := by sorry\n")
+            (repo / "statements" / "mo-99999.lean").write_text("theorem main : True := by sorry\n")
+            (repo / "reductions" / "OpenRoot.R1.lean").write_text("def H1 : Prop := True\ndef H2 : Prop := True\n")
+            (repo / "data" / "catalog.json").write_text(json.dumps({"problems": [
+                {"id": "OpenRoot", "kind": "open", "difficulty": 50, "decl": "O.main", "module": "MO", "file": "FC/O.lean", "lean": "t"},
+            ]}))
+            state = repo / "scout.json"
+            ok_gh = (200, {"items": [], "total_count": 0, "incomplete_results": False})
+            with (
+                patch.object(nightly_scout, "indexed_claims", return_value={}),
+                patch.object(nightly_scout, "site_pending_claims", return_value={}),
+                patch.object(nightly_scout.subprocess, "check_output", return_value="fixture"),
+                patch.object(nightly_scout, "github", return_value=ok_gh),
+            ):
+                with patch.object(nightly_scout.time, "time", return_value=100):
+                    r1 = nightly_scout.refill(repo, state, 2, "base")
+                self.assertEqual(r1["tier"], 1)
+                self.assertTrue(all(x["id"].startswith("oeis-") for x in r1["starter"]))
+
+                # Explicit escalation to Tier 2 even while Tier 1 still has remaining oeis rows
+                with patch.object(nightly_scout.time, "time", return_value=200):
+                    r2 = nightly_scout.refill(repo, state, 2, "base", tier=2)
+                self.assertEqual(r2["tier"], 2)
+                self.assertEqual([x["id"] for x in r2["starter"]], ["mo-99999"])
+
+                # Explicit escalation to Tier 3
+                with patch.object(nightly_scout.time, "time", return_value=300):
+                    r3 = nightly_scout.refill(repo, state, 2, "base", tier=3)
+                self.assertEqual(r3["tier"], 3)
+                self.assertEqual(sorted(x["id"] for x in r3["starter"]), ["OpenRoot.R1.H1", "OpenRoot.R1.H2"])
+
 
 if __name__ == "__main__":
     unittest.main()

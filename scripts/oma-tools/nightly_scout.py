@@ -27,6 +27,8 @@ KNOWN_PER_BLOCK = 1
 KNOWN_MAX_DIFFICULTY = 65
 NON_MO_STATEMENT_PREFIXES = ("arxiv-", "mse-", "oeis-")
 EXCLUDED_STATEMENT_PREFIXES = ("mo-",)
+TIER_NAMES = {1: "primary", 2: "fallback_mo", 3: "fallback_open_steps"}
+MAX_TIER = 3
 CLAIMS_PATH = Path(__file__).with_name("open-claims.json")
 
 
@@ -75,20 +77,36 @@ def non_mo_statement(row):
             and not pid.startswith(EXCLUDED_STATEMENT_PREFIXES))
 
 
+def mo_statement(row):
+    """Tier 2 fallback: unclaimed MO full statements."""
+    pid = str(row.get("id", ""))
+    file_path = str(row.get("file", ""))
+    return row.get("kind") == "open" and file_path.startswith("statements/") and pid.startswith("mo-")
+
+
 def known_root_step(row):
     """Reduction steps on proved (known) roots only — never open conjectures."""
     return row.get("kind") == "step" and row.get("root_kind") == "known"
 
 
-def eligible_target(row, *, explicit=False):
-    """Non-MO full statements + proved-root reduction steps + closure-filtered known theorems."""
+def open_root_step(row):
+    """Tier 3 deep fallback: open-conjecture reduction steps."""
+    return row.get("kind") == "step" and row.get("root_kind") != "known"
+
+
+def eligible_target(row, *, explicit=False, tier=1):
+    """Tier 1: non-MO statements + proved-root steps + known; Tier 2: +MO; Tier 3: +open-root steps."""
     kind = row.get("kind")
+    if tier == 2 and not explicit:
+        return mo_statement(row)
+    if tier == 3 and not explicit:
+        return open_root_step(row)
     if kind == "open":
-        return non_mo_statement(row)
+        return non_mo_statement(row) or (tier >= 2 and mo_statement(row))
     if kind == "known":
         return explicit or float(row.get("difficulty", 45)) <= KNOWN_MAX_DIFFICULTY
     if kind == "step":
-        return known_root_step(row)
+        return known_root_step(row) or (tier >= 3 and open_root_step(row))
     return False
 
 
@@ -116,20 +134,47 @@ def statement_rank_score(row):
     return round((100.0 * family_mult * fresh_mult) / (1.0 + lean_len / 400.0), 2)
 
 
-def candidate_pool(repo, run_id=None, requested_ids=None):
+def candidate_pool(repo, run_id=None, requested_ids=None, *, tier=1):
     explicit = requested_ids is not None
     ages = None if explicit else merged_ages(int(time.time()))
+    if explicit:
+        scan_kwargs = dict(
+            include_reductions=True,
+            kinds={"open", "known", "step"},
+            max_difficulty=100,
+            known_root_steps_only=(tier < 3),
+        )
+    elif tier == 1:
+        scan_kwargs = dict(
+            include_reductions=True,
+            kinds={"open", "known", "step"},
+            max_difficulty=KNOWN_MAX_DIFFICULTY,
+            merged_ages=ages,
+            exclude_prefixes=EXCLUDED_STATEMENT_PREFIXES,
+            known_root_steps_only=True,
+        )
+    elif tier == 2:
+        scan_kwargs = dict(
+            include_reductions=False,
+            kinds={"open"},
+            max_difficulty=KNOWN_MAX_DIFFICULTY,
+            merged_ages=ages,
+            include_prefixes=("mo-",),
+        )
+    else:
+        scan_kwargs = dict(
+            include_reductions=True,
+            kinds={"step"},
+            max_difficulty=KNOWN_MAX_DIFFICULTY,
+            known_root_steps_only=False,
+        )
     ranked = scan_candidates(repo, tier="neon", limit=None, skip_gh=True,
                              disk_scan_limit=1024, sample_seed=run_id, requested_ids=requested_ids,
-                             include_reductions=True, kinds={"open", "known", "step"},
-                             max_difficulty=KNOWN_MAX_DIFFICULTY if not explicit else 100,
-                             merged_ages=ages,
-                             exclude_prefixes=EXCLUDED_STATEMENT_PREFIXES,
-                             known_root_steps_only=True)
+                             **scan_kwargs)
     stmts, steps, known = [], [], []
     for row in ranked:
         pid = row["id"]
-        if not eligible_target(row, explicit=explicit) or not PROOF.fullmatch(f"proofs/{pid}.lean") or len(claim_query([pid])) > CLAIM_QUERY_LIMIT:
+        if not eligible_target(row, explicit=explicit, tier=tier) or not PROOF.fullmatch(f"proofs/{pid}.lean") or len(claim_query([pid])) > CLAIM_QUERY_LIMIT:
             continue
         if row["kind"] == "open":
             row["rank_score"] = statement_rank_score(row)
@@ -141,7 +186,10 @@ def candidate_pool(repo, run_id=None, requested_ids=None):
             known.append(row)
 
     stmts.sort(key=lambda row: (-row["rank_score"], row.get("lean_len", 0), row["id"]))
-    steps.sort(key=lambda row: (row.get("remaining_hyps", 9), row.get("difficulty", 45), row.get("lean_len", 0), row["id"]))
+    if tier >= 3:
+        steps.sort(key=lambda row: (row.get("difficulty", 45), row.get("remaining_hyps", 9), row.get("lean_len", 0), row["id"]))
+    else:
+        steps.sort(key=lambda row: (row.get("remaining_hyps", 9), row.get("difficulty", 45), row.get("lean_len", 0), row["id"]))
     known.sort(key=lambda row: (-row["rank_score"], row.get("difficulty", 45), row.get("lean_len", 0), row["id"]))
     pool = stmts + steps + known
     return [
@@ -280,7 +328,7 @@ def write_state(path, state):
     staging.replace(path)
 
 
-def prioritize_targets(repo, pool, requested, cleared, claims):
+def prioritize_targets(repo, pool, requested, cleared, claims, *, tier=1):
     """Screen eligible nominations even when they missed the bounded disk sample."""
     reasons = {}
     priority = {}
@@ -300,7 +348,7 @@ def prioritize_targets(repo, pool, requested, cleared, claims):
             priority.setdefault(pid, len(priority))
     missing = priority.keys() - {row["id"] for row in pool}
     if missing:
-        extra = candidate_pool(repo, requested_ids=missing)
+        extra = candidate_pool(repo, requested_ids=missing, tier=tier)
         pool.extend(extra)
         for pid in missing - {row["id"] for row in extra}:
             reasons[pid] = "ineligible_or_missing"
@@ -308,20 +356,44 @@ def prioritize_targets(repo, pool, requested, cleared, claims):
     return reasons
 
 
-def refill(repo, state_path, run_id, base, prioritize=()):
+def _load_recent(previous):
+    try:
+        previous.update(json.loads(Path(__file__).with_name("recent.json").read_text()))
+    except (OSError, ValueError, TypeError):
+        pass
+    return previous
+
+
+def _filter_pool(repo, rows, claims, cleared_set):
+    kept = []
+    skipped = 0
+    for row in rows:
+        pid = row["id"]
+        if (row.get("kind") not in (None, "open", "known", "step")
+                or pid in cleared_set
+                or (repo / "proofs" / f"{pid}.lean").exists()
+                or (repo / ".oma" / "my_drafts" / f"{pid}.lean").exists()):
+            continue
+        if pid.lower() in claims:
+            skipped += 1
+            continue
+        kept.append(row)
+    return kept, skipped
+
+
+def refill(repo, state_path, run_id, base, prioritize=(), tier=None):
     try:
         state = json.loads(state_path.read_text())
     except (FileNotFoundError, ValueError):
         state = {}
     initial = state.get("run_id") != run_id
+    previous = set(state.get("cleared", [])) if initial else set()
     if initial:
-        previous = set(state.get("cleared", []))
-        try:
-            previous.update(json.loads(Path(__file__).with_name("recent.json").read_text()))
-        except (OSError, ValueError, TypeError):
-            pass
-        candidates = candidate_pool(repo, run_id)
-        state = {"run_id": run_id, "base": base, "remaining": candidates, "next_search": 0, "cleared": []}
+        _load_recent(previous)
+        active_tier = 1
+        candidates = candidate_pool(repo, run_id, tier=active_tier)
+        state = {"run_id": run_id, "base": base, "active_tier": active_tier,
+                 "remaining": candidates, "next_search": 0, "cleared": []}
     if state["base"] != base:
         return {"status": "checkout_changed", "starter": [], "reserve": []}
 
@@ -330,21 +402,39 @@ def refill(repo, state_path, run_id, base, prioritize=()):
         return {"status": "cooldown", "retry_after_seconds": state["next_search"] - now,
                 "starter": [], "reserve": []}
 
-    pool = [row for row in state["remaining"]
-            if (row.get("kind") in (None, "open", "known", "step"))
-            and not (repo / "proofs" / f'{row["id"]}.lean').exists()
-            and not (repo / ".oma" / "my_drafts" / f'{row["id"]}.lean').exists()]
+    active_tier = int(state.get("active_tier", 1))
+    tier_changed = False
+    if tier is not None and int(tier) > active_tier:
+        active_tier = min(MAX_TIER, int(tier))
+        state["active_tier"] = active_tier
+        state["remaining"] = candidate_pool(repo, run_id, tier=active_tier)
+        tier_changed = True
+        previous = _load_recent(set(state.get("cleared", [])))
+
     claims = indexed_claims(now)
-    before = len(pool)
-    pool = [row for row in pool if row["id"].lower() not in claims]
-    skipped = before - len(pool)
-    if initial:
+    cleared_set = set(state.get("cleared", []))
+    pool, skipped = _filter_pool(repo, state["remaining"], claims, cleared_set)
+    if initial or tier_changed:
         pool = order_available(pool, run_id, previous)
+
+    # Auto-spill strictly to the next fallback tier when the current tier empties.
+    while not pool and not prioritize and active_tier < MAX_TIER:
+        active_tier += 1
+        state["active_tier"] = active_tier
+        fresh = candidate_pool(repo, run_id, tier=active_tier)
+        pool, more_skipped = _filter_pool(repo, fresh, claims, cleared_set)
+        skipped += more_skipped
+        if pool:
+            pool = order_available(pool, run_id, _load_recent(set(cleared_set)))
+
     reasons = {}
     if prioritize:
-        reasons = prioritize_targets(repo, pool, prioritize, state.get("cleared", []), claims)
+        reasons = prioritize_targets(repo, pool, prioritize, state.get("cleared", []), claims, tier=active_tier)
     if not pool:
-        return {"status": "exhausted", "starter": [], "reserve": [], "indexed_skips": skipped,
+        state["remaining"] = []
+        write_state(state_path, state)
+        return {"status": "exhausted", "tier": active_tier, "tier_name": TIER_NAMES.get(active_tier, "unknown"),
+                "starter": [], "reserve": [], "indexed_skips": skipped,
                 "site_skips": 0, "priority_skips": reasons}
 
     site_hits = site_pending_claims([row["id"] for row in pool[:SITE_SCREEN_LIMIT]], now=now)
@@ -362,7 +452,8 @@ def refill(repo, state_path, run_id, base, prioritize=()):
     if not pool:
         state["remaining"] = []
         write_state(state_path, state)
-        return {"status": "exhausted", "starter": [], "reserve": [], "indexed_skips": skipped,
+        return {"status": "exhausted", "tier": active_tier, "tier_name": TIER_NAMES.get(active_tier, "unknown"),
+                "starter": [], "reserve": [], "indexed_skips": skipped,
                 "site_skips": site_skips, "priority_skips": reasons}
 
     # Persist cooldown before network I/O, including when an outer timeout interrupts us.
@@ -390,8 +481,11 @@ def refill(repo, state_path, run_id, base, prioritize=()):
         state["next_search"] = int(time.time()) + ERROR_BACKOFF
     write_state(state_path, state)
     result = {"status": "partial" if error and screened else "unavailable" if error else "ok",
+              "tier": active_tier,
+              "tier_name": TIER_NAMES.get(active_tier, "unknown"),
               "statements_cleared": sum(row.get("kind") == "open" for row in ready),
-              "known_steps_cleared": sum(row.get("kind") == "step" for row in ready),
+              "known_steps_cleared": sum(row.get("kind") == "step" and row.get("root_kind") == "known" for row in ready),
+              "open_steps_cleared": sum(row.get("kind") == "step" and row.get("root_kind") != "known" for row in ready),
               "known_cleared": sum(row.get("kind") == "known" for row in ready),
               "starter": ready[:STARTER_SIZE], "reserve": ready[STARTER_SIZE:],
               "indexed_skips": skipped, "site_skips": site_skips, "priority_skips": reasons,
@@ -432,6 +526,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-id", type=int, required=True)
     parser.add_argument("--prioritize", help="Comma-separated eligible IDs to screen first")
+    parser.add_argument("--tier", type=int, choices=[1, 2, 3],
+                        help="Optional fallback escalation tier (2=unclaimed MO statements, 3=nested open-root steps) only after Tier 1 stalls")
     args = parser.parse_args()
     repo = Path.cwd()
     branch = subprocess.check_output(["git", "symbolic-ref", "--quiet", "HEAD"],
@@ -449,7 +545,7 @@ def main():
             result = {"status": "busy", "starter": [], "reserve": []}
         else:
             prioritize = args.prioritize.split(",") if args.prioritize else ()
-            result = refill(repo, state_path, args.run_id, base, prioritize)
+            result = refill(repo, state_path, args.run_id, base, prioritize, tier=args.tier)
     if not args.prioritize:
         result["environment"] = environment(repo, base)
     print(json.dumps(result))

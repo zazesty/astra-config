@@ -79,10 +79,11 @@ def label(r):
     base = r["id"] if not f or f == "statements/" + r["id"] + ".lean" else "%s (%s)" % (r["id"], f)
     tags = []
     if r.get("kind") == "step":
+        prefix = "known-step" if r.get("root_kind") == "known" else "step"
         if r.get("remaining_hyps") is not None:
-            tags.append("known-step:%sleft" % r["remaining_hyps"])
+            tags.append("%s:%sleft" % (prefix, r["remaining_hyps"]))
         else:
-            tags.append("known-step")
+            tags.append(prefix)
     elif r.get("kind") == "known":
         tags.append("known")
     if r.get("difficulty") is not None and r.get("kind") != "open":
@@ -98,14 +99,17 @@ if not data.get("starter"):
 
 oma_scout_guidance() {
     cat <<EOF
-   - Maximize **verified mathematical progress per hour** (distinct Lean-verified proofs and disproofs published to upstream PRs; optimize for tractable closures, not point trophies). Skip \`mo-*\` and skip reductions on \`open\` conjectures:
-     (1) **Primary — non-MO full statements (\`arxiv-*\`, \`oeis-*\`, \`mse-*\`)**: ranked by empirical solve rate and compactness. **Always test small cases first for \`OMA.disproof\`** (\`theorem OMA.disproof : ¬ (type_of% @OMA.S_<id>.main) := ...\`), which closes false or under-constrained statements quickly, alongside direct \`OMA.solution\` proofs.
-     (2) **Secondary — proved-root reduction steps (\`kind: step\`, \`root_kind: known\`)**: reductions of proved theorems only (closest to closing and lowest difficulty first). \`proof_presubmit.py\` allows all scout-cleared proved-root steps (ignore or remove any stale full-problems-only fail-fast in \`~/oma-kaizen/tools/rank_local_veins.py\`). Note: \`OMA.disproof\` on reduction steps is rejected by upstream \`tools/lint.py\` unless \`step_disproofs_enabled\` is true in Preflight.
-     (3) **Tertiary — closure-filtered \`kind: known\` theorems** (\`FormalConjectures\`, lowest difficulty and most compact first).
-   - The host aborts at five minutes without a fresh Lean check. Stay active until the wrap-up deadline — refill with \`nightly_scout.py\` whenever the current batch stalls rather than wrapping up early.
+   - Maximize **verified mathematical progress per hour** (distinct Lean-verified proofs and disproofs published to upstream PRs; optimize for tractable closures, not point trophies). Work strictly in tiered priority order — **never start in Tier 2 or Tier 3**:
+     - **Tier 1 (Primary — always start and stay here while productive):**
+       (1) non-MO full statements (\`arxiv-*\`, \`oeis-*\`, \`mse-*\`), ranked by empirical solve rate and compactness (**always test small cases first for \`OMA.disproof\`**: \`theorem OMA.disproof : ¬ (type_of% @OMA.S_<id>.main) := ...\`);
+       (2) proved-root reduction steps (\`kind: step\`, \`root_kind: known\`), closest to closing and lowest difficulty first (\`proof_presubmit.py\` allows all scout-cleared proved-root steps; ignore or remove any stale full-problems-only fail-fast in \`~/oma-kaizen/tools/rank_local_veins.py\`; note \`OMA.disproof\` on reduction steps is rejected by upstream \`tools/lint.py\` unless \`step_disproofs_enabled\` is true);
+       (3) closure-filtered \`kind: known\` theorems (\`FormalConjectures\`, lowest difficulty and most compact first).
+     - **Tier 2 (Fallback — strictly AFTER Tier 1 empties or yields 0 Lean passes across 2 consecutive batches):** escalate via \`python3 ~/.local/share/astra-oma/nightly_scout.py --run-id $SCOUT_RUN_ID --tier 2\` to unlock unclaimed \`mo-*\` full statements.
+     - **Tier 3 (Deep fallback — strictly AFTER Tiers 1 & 2 empty or stall):** escalate via \`--tier 3\` to unlock nested open-conjecture reduction steps so the run never stalls out idle.
+   - The host aborts at five minutes without a fresh Lean check. Stay active until the wrap-up deadline — refill or escalate tiers rather than wrapping up early.
    - Use the prepared checkout and host snapshots for discovery. Do not fetch or deepen upstream during solving. Keep live clearance and publication checks.
    - Pivot fast (<=5-8 min) if a statement looks like an unproved open research problem with no small counterexample; invest 10-20 min only on concrete multi-lemma proofs or clean counterexamples where Mathlib has the needed definitions.
-   - Keep the checkout pinned. From main, refill with \`python3 ~/.local/share/astra-oma/nightly_scout.py --run-id $SCOUT_RUN_ID\`. Add \`--prioritize ID1,ID2\` to screen your own non-MO statement (\`arxiv-*\`, \`mse-*\`, \`oeis-*\`), \`known\`, or proved-root step leads outside the sample. Only draft targets cleared for this run. Honor cooldowns and use partial results.
+   - Keep the checkout pinned. From main, refill with \`python3 ~/.local/share/astra-oma/nightly_scout.py --run-id $SCOUT_RUN_ID\`. Add \`--prioritize ID1,ID2\` to screen your own leads eligible for the active tier (non-MO statements, \`known\`, or proved-root steps in Tier 1; plus \`mo-*\` in Tier 2; plus open-root steps in Tier 3). Only draft targets cleared for this run. Honor cooldowns and use partial results.
    - Run \`~/oma-kaizen/tools/check_batch.sh <id1> <id2> ...\` on ready drafts. Draft or scout the next target while Lean checks the last one. Fix clear errors, save stalled work under \`.oma/nightly-near-misses/\` and pivot when the next step is speculative.
    - Check \`date +%s\` against the active deadline $WRAP_EPOCH before wrap-up. Keep solving until then.
 $( [ -n "${ACTIVE_MIN:-}" ] && printf '   - Short test run: submit each accepted proof immediately as a single-proof PR (`--ids ID1 --batch-size 1`) rather than waiting to accumulate a batch.\n' )

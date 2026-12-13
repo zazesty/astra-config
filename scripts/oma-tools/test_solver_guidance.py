@@ -59,5 +59,7 @@ class TestSolverGuidance(unittest.TestCase):
                 self.assertIn("non-MO full statements", prompt)
                 self.assertIn("proved-root reduction steps", prompt)
                 self.assertIn("step_disproofs_enabled", prompt)
+                self.assertIn("--tier 2", prompt)
+                self.assertIn("--tier 3", prompt)
                 self.assertNotIn("Defer tooling changes", prompt)
                 self.assertNotIn("Author 1 concrete", prompt)
