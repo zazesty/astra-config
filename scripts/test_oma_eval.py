@@ -1,5 +1,6 @@
 """Regression tests for evidence, retries and publication in the evaluator."""
 import importlib.util
+import base64
 import datetime as dt
 import io
 import json
@@ -13,7 +14,7 @@ from email.message import Message
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 
 spec = importlib.util.spec_from_file_location("oma_eval", Path(__file__).with_name("oma-eval.py"))
@@ -48,6 +49,71 @@ class EvaluatorTests(unittest.TestCase):
         env = patch.dict(os.environ, {"OMA_EVAL_GIT_MIRROR": str(Path(missing_mirror.name) / "missing.git")})
         env.start()
         self.addCleanup(env.stop)
+
+    def test_limit_preserves_order_skips_duplicates_and_excludes_pending(self):
+        reports = [dict(ISSUE, id=f"issue:{i}", number=i) for i in range(105)]
+        lanes = {"issue": [reports[0], reports[1], *reports], "proof": [PROOF]}
+        selected = evaluator.limit_reports(lanes, 100, {evaluator.candidate_key(reports[0])}, set())
+        self.assertEqual(list(selected["issue"]), reports[1:101])
+        self.assertFalse(selected["proof"])
+
+    def test_queue_snapshot_expires_and_survives_failed_fetch(self):
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(evaluator, "STATE", Path(tmp)),
+              patch.object(evaluator, "fetch_queue", return_value=([ISSUE], [PROOF])) as fetch,
+              patch.object(evaluator.time, "time", return_value=1000) as clock):
+            self.assertEqual(evaluator.gather(), ([ISSUE], [PROOF]))
+            self.assertEqual(evaluator.gather(), ([ISSUE], [PROOF]))
+            fetch.assert_called_once()
+            old = (Path(tmp) / "review-queue.json").read_bytes()
+            clock.return_value = 2201
+            fetch.side_effect = TimeoutError
+            with self.assertRaises(TimeoutError):
+                evaluator.gather()
+            self.assertEqual(old, (Path(tmp) / "review-queue.json").read_bytes())
+
+    def test_only_prewarm_before_active_schedule(self):
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(evaluator, "STATE", Path(tmp)),
+              patch.object(evaluator.subprocess, "check_output", side_effect=[
+                  "", "Thu 1970-01-01 01:00:00 UTC", "Thu 1970-01-01 00:10:00 UTC"]),
+              patch.object(evaluator.time, "time", return_value=0),
+              patch.object(evaluator, "gather", return_value=([], [])) as gather):
+            evaluator.warm_queue()
+            evaluator.warm_queue()
+            gather.assert_not_called()
+            evaluator.warm_queue()
+            gather.assert_called_once()
+
+    def test_intake_requires_matching_recent_mirror(self):
+        local = SimpleNamespace(tip="a" * 40)
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(Path, "home", return_value=Path(tmp)),
+              patch.object(evaluator, "ProofHistory", return_value=local),
+              patch.object(evaluator, "github_reads", evaluator.GitHubReads()),
+              patch.object(evaluator, "fresh_proof_history") as refresh,
+              patch.object(evaluator.time, "time", return_value=5000) as clock):
+            path = Path(tmp) / ".local/state/oma-nightly/merged-statements.json"
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps(dict(tip=local.tip, source="mirror", as_of=4900)))
+            self.assertIs(evaluator.intake_history("fixture"), local)
+            refresh.assert_not_called()
+            clock.return_value = 6200
+            evaluator.intake_history("fixture")
+            clock.return_value = 5000
+            local.tip = "b" * 40
+            evaluator.intake_history("fixture")
+            self.assertEqual(refresh.call_count, 2)
+
+    def test_contents_fallback_checks_integrity_and_reuses_pin(self):
+        body = b"proof"
+        file = dict(content=base64.b64encode(body).decode(), sha=evaluator.git_blob_id(body))
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(evaluator, "STATE", Path(tmp)),
+              patch.object(evaluator, "fetch_pinned_file", side_effect=evaluator.FetchPaused(20, "raw", True)),
+              patch.object(evaluator, "get_json", return_value=file) as read):
+            for _ in range(2):
+                self.assertEqual(evaluator.pinned_content("proofs/x.lean", "a" * 40), "proof")
+            read.assert_called_once()
+            file["sha"] = "0" * 40
+            with self.assertRaises(URLError):
+                evaluator.pinned_content("proofs/x.lean", "b" * 40)
 
     def test_duplicate_proof_is_skipped_before_hydration_and_existing_issue_is_reviewed(self):
         args = SimpleNamespace(seconds=600, queue_only=False, no_publish=True,
@@ -116,6 +182,14 @@ class EvaluatorTests(unittest.TestCase):
             reopened = evaluator.ProofHistory(repo / ".git", refresh=False, cache_directory=cache_directory)
             with patch.object(reopened, "git", side_effect=AssertionError("cached history launched Git")):
                 self.assertEqual(reopened.commits("proofs/mo-2.lean"), commits)
+            (repo / "unrelated").write_text("metadata")
+            git("add", ".")
+            git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.org", "commit", "-qm", "unrelated")
+            advanced = evaluator.ProofHistory(repo / ".git", refresh=False, cache_directory=cache_directory)
+            with patch.object(advanced, "git", wraps=advanced.git) as incremental:
+                self.assertEqual(advanced.commits("proofs/mo-2.lean"), commits)
+            self.assertTrue(any("--full-history" in call.args for call in incremental.call_args_list))
+            self.assertFalse(any("--max-count=101" in call.args for call in incremental.call_args_list))
             path.write_text("third version")
             git("add", ".")
             git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.org", "commit", "-qm", "third")
@@ -124,6 +198,91 @@ class EvaluatorTests(unittest.TestCase):
             shallow = Path(directory) / "shallow.git"
             subprocess.run(["git", "clone", "-q", "--bare", "--depth=1", repo.as_uri(), str(shallow)], check=True)
             self.assertEqual(evaluator.ProofHistory(shallow, refresh=False).status, "shallow")
+
+    def test_mirror_refresh_publishes_main_after_indexing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+
+            def git(*args):
+                return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+
+            git("init", "-q", "-b", "main")
+            git("remote", "add", "origin", "https://github.com/lefttosolve2/open-math-agents.git")
+            git("config", "user.name", "Fixture")
+            git("config", "user.email", "fixture@example.org")
+            (repo / "tools").mkdir()
+            checker = repo / "tools/check.sh"
+            for content in ("before", "after"):
+                checker.write_text(content)
+                git("add", "tools/check.sh")
+                git("commit", "-qm", content)
+            before, after = git("rev-parse", "HEAD^", "HEAD").splitlines()
+            git("checkout", "-q", "--detach", before)
+            git("update-ref", "refs/heads/main", before, after)
+            real_git = evaluator.ProofHistory.git
+
+            def stage_fetch(history, *args, **kwargs):
+                if args[0] == "fetch":
+                    return real_git(history, "update-ref", "refs/oma/refresh", after)
+                return real_git(history, *args, **kwargs)
+
+            with patch.object(evaluator.ProofHistory, "git", stage_fetch):
+                with patch.object(evaluator.ProofHistory, "index", side_effect=OSError("index interrupted")):
+                    failed = evaluator.ProofHistory(repo / ".git")
+                self.assertEqual(failed.status, "refresh_failed")
+                self.assertEqual(git("rev-parse", "main"), before)
+                ready = evaluator.ProofHistory(repo / ".git")
+            self.assertEqual(ready.tip, after)
+            self.assertEqual(ready.commits("tools/check.sh"), [after, before])
+
+    def test_cold_mirror_bootstrap_installs_a_verified_staged_clone(self):
+        from oma_proof_history import UPSTREAM, maintain
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / "fixture"
+            destination = root / "mirror" / "main.git"
+            subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+            (repo / "tools").mkdir()
+            (repo / "tools/check.sh").write_text("checker\n")
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(repo), "-c", "user.name=Fixture", "-c",
+                            "user.email=fixture@example.org", "commit", "-qm", "checker"], check=True)
+            command = evaluator.ProofHistory.command
+
+            def clone_fixture(args, network=False, timeout=10):
+                if args[0] != "clone":
+                    return command(args, network, timeout)
+                stage = Path(args[-1])
+                self.assertFalse(destination.exists())
+                self.assertNotEqual(stage, destination)
+                subprocess.run(["git", "clone", "-q", "--bare", str(repo), str(stage)], check=True)
+                subprocess.run(["git", "--git-dir", str(stage), "config", "remote.origin.url", UPSTREAM], check=True)
+                return ""
+
+            with patch.object(evaluator.ProofHistory, "command", side_effect=clone_fixture):
+                mirror = maintain(destination)
+            self.assertEqual(mirror.status, "ready")
+            self.assertTrue(mirror.path_exists("tools/check.sh"))
+            self.assertTrue((destination / "objects/info/commit-graphs/commit-graph-chain").is_file())
+
+    def test_commit_author_lookup_batches_and_caches_exact_commits(self):
+        first, second = "a" * 40, "b" * 40
+        response = {"data": {"repository": {
+            "c0": {"oid": first, "author": {"user": {"login": "Reviewer"}}},
+            "c1": {"oid": second, "author": {"user": None}},
+        }}}
+        with (tempfile.TemporaryDirectory() as directory,
+              patch.object(evaluator, "STATE", Path(directory)),
+              patch.object(evaluator, "github_reads", evaluator.GitHubReads()),
+              patch.object(evaluator, "github_token", return_value="fixture"),
+              patch.object(evaluator, "get_json", return_value={"author": None}),
+              patch.object(evaluator, "urlopen", return_value=io.BytesIO(json.dumps(response).encode())) as call):
+            self.assertEqual(evaluator.commit_author_logins([first, second, first]), ["reviewer", "", "reviewer"])
+            self.assertEqual(evaluator.commit_author_logins([first]), ["reviewer"])
+            call.assert_called_once()
+            self.assertEqual(call.call_args.args[0].full_url, "https://api.github.com/graphql")
+            self.assertIn(first, json.loads(call.call_args.args[0].data)["query"])
 
     def test_false_step_uses_reduction_and_checks_a_proof_present_at_merge(self):
         merge_sha = "b" * 40
@@ -824,6 +983,33 @@ class EvaluatorTests(unittest.TestCase):
             self.assertEqual(json.loads(client.fetch(core_url, None))["number"], 9)
             self.assertEqual(req.call_count, 3)
 
+    def test_pinned_evidence_reuses_verified_blob_across_revisions(self):
+        proof = b"import Mathlib\ntheorem solution : True := trivial\n"
+        oid = evaluator.git_blob_id(proof)
+        response = MagicMock()
+        response.__enter__.return_value = SimpleNamespace(status=200, headers=Message(), read=lambda: json.dumps({
+            "content": base64.b64encode(proof).decode(),
+        }).encode())
+        mirror = SimpleNamespace(tip="a" * 40, blob=lambda *_: None,
+                                 path_object=lambda path, _: oid if path.startswith("proofs/") else "")
+        with (tempfile.TemporaryDirectory() as directory,
+              patch.object(evaluator, "STATE", Path(directory)),
+              patch.object(evaluator, "proof_history", mirror),
+              patch.object(evaluator, "github_reads", evaluator.GitHubReads()),
+              patch.object(evaluator, "github_token", return_value="fake"),
+              patch.object(evaluator, "urlopen", return_value=response) as fetch,
+              patch.object(evaluator, "fetch_pinned_file") as raw):
+            self.assertEqual(evaluator.pinned_content("proofs/mo-2.lean", mirror.tip), proof.decode())
+            with patch.object(evaluator, "github_reads", evaluator.GitHubReads()):
+                self.assertEqual(evaluator.pinned_content("proofs/mo-2.lean", "b" * 40), proof.decode())
+            self.assertIsNone(evaluator.pinned_content("statements/mo-2.lean", mirror.tip))
+            fetch.assert_called_once()
+            self.assertEqual(fetch.call_args.args[0].full_url, f"{evaluator.API}/git/blobs/{oid}")
+            raw.assert_not_called()
+            with patch.object(evaluator, "get_json", return_value={"content": "d3Jvbmc="}):
+                with self.assertRaises(URLError):
+                    evaluator.pinned_content("proofs/mo-2.lean", mirror.tip)
+
     def test_completion_uses_current_invocation_and_compares_previous_run(self):
         previous = {"reviewed": 18, "elapsed_seconds": 3169}
         current = {
@@ -939,7 +1125,8 @@ class EvaluatorTests(unittest.TestCase):
         current = {
             "invocation": "inv-0300", "reviewed": 50, "elapsed_seconds": 5400,
             "substantive": 25, "failures": [], "batch_usage": [], "rate_limits": [],
-            "candidate_results": {}, "actionable": {"human_review": 3},
+            "candidate_results": {"proof:1": "deferred_transient", "proof:2": "deferred_transient"},
+            "actionable": {"human_review": 3},
             "review_readiness": {"issue:1": {"status": "confirmable"}},
             "action_links": {
                 "confirm": [{"number": 1, "problem": "mo-1", "url": "https://github.com/lefttosolve2/open-math-agents/issues/1"}],
@@ -965,9 +1152,11 @@ class EvaluatorTests(unittest.TestCase):
         sender.assert_called_once()
         message = sender.call_args.args[0]
         self.assertIn("50 reviewed", message)
-        self.assertIn("https://github.com/lefttosolve2/open-math-agents/issues/1 (mo-1)", message)
-        self.assertIn("template=review-report.yml", message)
-        self.assertIn("/var/lib/oma-eval/action-queue.md", message)
+        self.assertIn("completed.", message)
+        self.assertNotIn("errors or warnings", message)
+        self.assertNotIn("https://github.com/", message)
+        self.assertNotIn("template=review-report.yml", message)
+        self.assertNotIn("/var/lib/oma-eval/action-queue.md", message)
 
     def test_anomaly_detection_and_daily_dedup_escalation(self):
         self.assertEqual(evaluator.detect_anomalies({"reviewed": 50, "total_seconds": 3600, "failures": [], "rate_limits": []}), [])

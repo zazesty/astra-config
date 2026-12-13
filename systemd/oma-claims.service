@@ -1,11 +1,11 @@
 [Unit]
 Description=Refresh OMA proof claims and newly merged statements
 After=network-online.target
-Wants=network-online.target
+Wants=network-online.target oma-proof-history.service
 
 [Service]
 Type=oneshot
 UMask=0077
 TimeoutStartSec=510
 ExecStart=/usr/bin/python3 /root/astra-config/scripts/oma-tools/claim_index.py
-ExecStartPost=-/usr/bin/python3 /root/astra-config/scripts/oma-tools/merged_statements.py
+ExecStartPost=-/usr/bin/timeout 150 /usr/bin/python3 /root/astra-config/scripts/oma-eval.py --warm-queue

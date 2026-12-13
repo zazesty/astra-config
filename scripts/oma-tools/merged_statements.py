@@ -1,6 +1,7 @@
 """Refresh a rolling index of new community statements on upstream main."""
 from datetime import datetime, timezone
 import subprocess
+import shutil
 import json
 from pathlib import Path
 import re
@@ -10,7 +11,7 @@ import time
 from proof_presubmit import atomic_store
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from oma_proof_history import DEFAULT_MIRROR, ProofHistory
+from oma_proof_history import DEFAULT_MIRROR, ProofHistory, maintain
 from submission_checks import github, UPSTREAM
 from tidy_superseded_prs import load_token
 
@@ -79,10 +80,29 @@ def update(snapshot, read, now, limit=75):
     return checked
 
 
+def publish(mirror, checked_at):
+    if not mirror.tip:
+        raise RuntimeError(f"Mirror unavailable: {mirror.status}")
+    added = additions(mirror, mirror.tip, checked_at)
+    snapshot = dict(added=added, as_of=checked_at, tip=mirror.tip, source="mirror")
+    STATE.mkdir(parents=True, exist_ok=True)
+    atomic_store(STATE / "merged-statements.json", json.dumps(snapshot).encode())
+    print(f"Indexed {len(added)} statements from mirror {mirror.tip[:12]}", flush=True)
+
+
 def refresh():
+    # Never stamp a failed or interrupted sync as fresh. This runs independently
+    # of the claims API so either index can advance while the other is down.
+    if shutil.disk_usage(DEFAULT_MIRROR.parent).free < 5 * 1024**3:
+        raise RuntimeError("Less than 5 GiB free for OMA mirror maintenance")
+    checked_at = int(time.time())
+    publish(maintain(DEFAULT_MIRROR), checked_at)
+
+
+def rest_backfill():
+    """Explicit recovery only. Never fan out after a scheduled Git failure."""
     STATE.mkdir(parents=True, exist_ok=True)
     path = STATE / "merged-statements.json"
-    token = load_token()
     now = int(time.time())
     try:
         snapshot = json.loads(path.read_text())
@@ -97,16 +117,27 @@ def refresh():
             except (OSError, ValueError, subprocess.SubprocessError):
                 pass
 
+    if 0 <= now - snapshot.get("as_of", 0) < 3600:
+        print("Retaining recent statement snapshot", flush=True)
+        return
+    token = load_token()
+
     def read(endpoint):
         status, data = github("GET", f"/repos/{UPSTREAM}/{endpoint}", token, timeout=10)
         if status != 200:
             raise RuntimeError(f"Statement lookup failed (HTTP {status})")
         return data
 
-    checked = update(snapshot, read, now)
+    checked = update(snapshot, read, now, limit=12)
+    snapshot["source"] = "rest"
     atomic_store(path, json.dumps(snapshot).encode())
     print(f"Indexed {len(snapshot['added'])} new statements over 24h, checked {checked} commits", flush=True)
 
 
 if __name__ == "__main__":
-    refresh()
+    if sys.argv[1:] == ["--rest-backfill"]:
+        rest_backfill()
+    elif len(sys.argv) == 1:
+        refresh()
+    else:
+        raise SystemExit("usage: merged_statements.py [--rest-backfill]")

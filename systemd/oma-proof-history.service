@@ -1,0 +1,12 @@
+[Unit]
+Description=Prepare the Left to Solve proof-history mirror
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+StateDirectory=oma-proof-history
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/bin/python3 /root/astra-config/scripts/oma-tools/merged_statements.py
+TimeoutStartSec=25min

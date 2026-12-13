@@ -61,11 +61,10 @@ export PATH="$HOME/.grok/bin:$PATH"
 [[ -r "$HOME/.grok/completions/bash/grok.bash" ]] && source "$HOME/.grok/completions/bash/grok.bash"
 # <<< grok installer <<<
 
-# Route interactive grok/codex/claude through agent-guard (nvm & ~/.grok/bin precede /usr/local/bin)
+# Route interactive agent launches through their global entry points.
 case $- in
   *i*)
     grok() { /usr/local/bin/grok "$@"; }
-    codex() { /usr/local/bin/codex "$@"; }
     claude() { /usr/local/bin/claude "$@"; }
     agy() { /usr/local/bin/agy "$@"; }
     agy-gcp() { /usr/local/bin/agy-gcp "$@"; }

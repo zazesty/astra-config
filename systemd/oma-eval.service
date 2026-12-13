@@ -5,6 +5,8 @@ After=network-online.target
 
 [Service]
 Type=oneshot
+User=root
+Environment=HOME=/root
 StateDirectory=oma-eval
 StateDirectoryMode=0700
 UMask=0077

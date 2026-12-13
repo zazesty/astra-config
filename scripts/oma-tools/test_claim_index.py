@@ -75,3 +75,14 @@ class TestIndex(unittest.TestCase):
             self.assertEqual(nightly_scout.indexed_claims(8000), {})
             self.path.write_text("broken")
             self.assertEqual(nightly_scout.indexed_claims(120), {})
+
+    def test_graphql_quota_pause_shared_across_readers(self):
+        with (patch.object(claim_index.oma_graphql, "DEADLINE", self.path),
+              patch.object(claim_index, "github", return_value=(200, {"errors": [{"type": "RATE_LIMITED"}]})) as fetch):
+            with self.assertRaises(RuntimeError):
+                claim_index.fetch_page("fixture", None, False)
+            claim_index.oma_graphql.pause(1)
+            self.assertGreater(claim_index.oma_graphql.remaining(), 50)
+            with self.assertRaises(RuntimeError):
+                claim_index.fetch_page("fixture", None, True)
+            fetch.assert_called_once()

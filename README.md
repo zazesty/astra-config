@@ -7,6 +7,9 @@ Runs the **astra MCP server** (`ad-astra` repo): 13 tools (`get_odds`, `ask_pane
 connector for Claude / Grok / GPT / Gemini. (`ask_grok` + `ask_gemini` were merged into
 `ask_panel` on 2026-06-14.)
 
+Panel synthesis uses the first second-opinion model for the caller family (Grok callers → Sonnet; Claude, OpenAI, and Google callers → Grok; unknown → Neon). Google callers skip automatic Neon grounding; explicitly forced grounding uses a non-Gemini web-grounded seat.
+
+
 **Target: clone + `setup.sh` + paste 2 keys = working box in ~30 min.**
 
 ---

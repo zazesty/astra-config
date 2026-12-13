@@ -88,3 +88,18 @@ class TestMergedStatements(unittest.TestCase):
         self.assertEqual(merged_statements.update(snapshot, read, now), 0)
         self.assertEqual(set(snapshot["added"]), {"new", "older"})
         self.assertEqual(checked, ["new", "older"])
+
+    def test_failed_sync_or_walk_preserves_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(merged_statements, "STATE", Path(tmp)):
+            path = Path(tmp) / "merged-statements.json"
+            mirror = type("Mirror", (), {"tip": "a" * 40, "status": "failed"})()
+            with patch.object(merged_statements, "additions", return_value={"mo-1": 123}):
+                merged_statements.publish(mirror, 124)
+            saved = path.read_bytes()
+            self.assertEqual(json.loads(saved)["tip"], mirror.tip)
+            with patch.object(merged_statements, "additions", side_effect=OSError), self.assertRaises(OSError):
+                merged_statements.publish(mirror, 125)
+            mirror.tip = None
+            with self.assertRaises(RuntimeError):
+                merged_statements.publish(mirror, 126)
+            self.assertEqual(saved, path.read_bytes())

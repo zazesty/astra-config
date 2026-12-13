@@ -3,6 +3,7 @@ import argparse
 import fcntl
 import json
 import sqlite3
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
@@ -10,6 +11,9 @@ from pathlib import Path
 from proof_presubmit import atomic_store
 from submission_checks import TOKENS, PROOF, UPSTREAM, github
 from tidy_superseded_prs import load_token
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import oma_graphql
 
 STATE = Path.home() / ".local/state/oma-nightly"
 SNAPSHOT = STATE / "open-claims.json"
@@ -32,10 +36,16 @@ def updated_at(row):
 
 
 def fetch_page(token, cursor, full):
+    if oma_graphql.remaining():
+        raise RuntimeError("Shared GitHub GraphQL cooldown active")
     owner, repo = UPSTREAM.split("/")
     variables = dict(owner=owner, repo=repo, after=cursor, states=["OPEN"] if full else None,
                      order="CREATED_AT" if full else "UPDATED_AT")
     status, response = github("POST", "/graphql", token, {"query": PAGE, "variables": variables}, timeout=15)
+    if status == 429 or (isinstance(response, dict) and any(
+            err.get("type") == "RATE_LIMITED" for err in response.get("errors") or [])):
+        oma_graphql.pause(60)
+        raise RuntimeError("GitHub throttled the claim index")
     if status != 200 or not isinstance(response, dict) or response.get("errors"):
         raise RuntimeError(f"GitHub claim refresh failed (HTTP {status})")
     data = response["data"]

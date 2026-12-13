@@ -25,6 +25,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
+import oma_graphql
 from oma_proof_history import DEFAULT_MIRROR, PROBLEM_ID, ProofHistory
 from oma_review_readiness import issue_finding, ReviewReadiness
 
@@ -58,8 +59,9 @@ class FetchPaused(URLError):
 class GitHubReads:
     def __init__(self):
         self.cache = {}
+        self.commit_authors = {}
         self.refresh = False
-        self.bucket_until = {"core": 0, "search": 0, "raw": 0}
+        self.bucket_until = {"core": 0, "search": 0, "raw": 0, "graphql": 0}
         self.bucket_throttles = Counter()
         self.outages = {}
         self.counts = Counter()
@@ -88,6 +90,7 @@ class GitHubReads:
         parsed = urlsplit(url)
         endpoint = re.sub(r"/\d+(?=/|$)", "/:id", parsed.path.removeprefix(f"/repos/{REPO}"))
         endpoint = re.sub(r"/commits/[a-f0-9]{40}$", "/commits/:sha", endpoint)
+        endpoint = re.sub(r"^/git/blobs/[a-f0-9]{40}$", "/git/blobs/:sha", endpoint)
         if endpoint.startswith("/contents/"):
             endpoint = "/contents/:path"
         bucket = "search" if endpoint.startswith("/search/") else "core"
@@ -96,7 +99,7 @@ class GitHubReads:
         if token:
             headers["Authorization"] = f"Bearer {token}"
         read = payload is None
-        immutable = endpoint == "/commits/:sha" or (
+        immutable = endpoint in {"/commits/:sha", "/git/blobs/:sha"} or (
             endpoint == "/contents/:path" and bool(
                 re.fullmatch(r"[a-f0-9]{40}", parse_qs(parsed.query).get("ref", [""])[0])
             )
@@ -206,6 +209,77 @@ def get_json(url):
     return json.loads(fetch(url))
 
 
+def commit_author_logins(commits):
+    if not commits:
+        return []
+    token = github_token() if github_reads is not None else ""
+    if not token:
+        rows = (get_json(f"{API}/commits/{sha}") for sha in commits)
+        return [(row.get("author") or {}).get("login", "").lower() for row in rows]
+
+    cache_dir = STATE / "http-cache"
+    authors = {} if github_reads.refresh else github_reads.commit_authors
+    for sha in dict.fromkeys(commits):
+        if not re.fullmatch(r"[0-9a-f]{40}", sha):
+            raise URLError("Invalid proof-history commit id")
+        if sha not in authors and not github_reads.refresh:
+            try:
+                login = (cache_dir / f"github-author-{sha}").read_text().strip()
+            except FileNotFoundError:
+                continue
+            if re.fullmatch(r"[A-Za-z0-9-]+(?:\[bot\])?", login):
+                authors[sha] = login.lower()
+
+    missing = [sha for sha in dict.fromkeys(commits) if sha not in authors]
+    endpoint = "/graphql:commit_authors"
+    for offset in range(0, len(missing), 20):
+        group = missing[offset:offset + 20]
+        fields = " ".join(f'c{i}: object(oid: "{sha}") {{ ... on Commit {{ oid author {{ user {{ login }} }} }} }}'
+                          for i, sha in enumerate(group))
+        owner, repository = REPO.split("/")
+        query = f'query {{ repository(owner: "{owner}", name: "{repository}") {{ {fields} }} }}'
+        url = "https://api.github.com/graphql"
+        request = Request(url, json.dumps({"query": query}).encode(), headers={
+            "Authorization": f"Bearer {token}", "Content-Type": "application/json",
+            "User-Agent": "zaz-astra/oma-eval",
+        })
+        if delay := oma_graphql.remaining():
+            github_reads.bucket_until["graphql"] = time.monotonic() + delay
+        github_reads.check_pause("graphql", endpoint)
+        github_reads.counts[f"request {endpoint}"] += 1
+        try:
+            with urlopen(request, timeout=15) as response:
+                try:
+                    payload = json.load(response)
+                except ValueError as error:
+                    raise URLError("GitHub returned invalid proof-author data") from error
+                if any(error.get("type") == "RATE_LIMITED" for error in payload.get("errors", [])):
+                    raise HTTPError(url, 429, "GitHub GraphQL rate limit", response.headers, None)
+            rows = (payload.get("data") or {}).get("repository")
+            if payload.get("errors") or rows is None:
+                raise URLError("GitHub could not resolve proof-history authors")
+        except HTTPError as error:
+            github_reads.counts[f"{error.code} {endpoint}"] += 1
+            if (delay := rate_limit_delay(error)) is not None:
+                github_reads.throttle("graphql", endpoint, error, delay)
+                oma_graphql.pause(error.cooldown_seconds)
+            raise
+        github_reads.counts[f"200 {endpoint}"] += 1
+        for i, sha in enumerate(group):
+            row = rows.get(f"c{i}") or {}
+            if row.get("oid") != sha:
+                raise URLError("GitHub returned a mismatched proof-history commit")
+            login = ((row.get("author") or {}).get("user") or {}).get("login") or ""
+            if not login:
+                commit = get_json(f"{API}/commits/{sha}")
+                login = (commit.get("author") or {}).get("login") or ""
+            authors[sha] = login.lower()
+            if login and not github_reads.refresh:
+                cache_dir.mkdir(mode=0o700, exist_ok=True)
+                write_atomic(cache_dir / f"github-author-{sha}", login)
+    return [authors[sha] for sha in commits]
+
+
 def rate_limit_delay(error):
     if not isinstance(error, HTTPError):
         return None
@@ -293,7 +367,46 @@ def issue_problem(body):
     return match[1] if match else ""
 
 
+def warm_queue():
+    # Piggyback on the ten-minute scout only immediately before a scheduled
+    # review. A disabled evaluator must generate no review traffic.
+    value = subprocess.check_output(
+        ["systemctl", "show", "--value", "-p", "NextElapseUSecRealtime", "oma-eval.timer"],
+        env={**os.environ, "LC_ALL": "C", "TZ": "UTC"}, text=True, timeout=5).strip()
+    if not value:
+        return
+    due = datetime.datetime.strptime(value, "%a %Y-%m-%d %H:%M:%S UTC").replace(
+        tzinfo=datetime.timezone.utc).timestamp()
+    if 0 < due - time.time() <= 15 * 60:
+        STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+        reports, pending = gather()
+        print(f"Prepared {len(reports)} reports and {len(pending)} proofs")
+
+
 def gather():
+    # Only the shortlist is cached. Hydration, eligibility, votes and
+    # publication continue to obtain current upstream evidence.
+    path = STATE / "review-queue.json"
+    now = int(time.time())
+    try:
+        saved = json.loads(path.read_text())
+        if (saved["repo"] == REPO and saved["reviewer"] == REVIEWER
+                and 0 <= now - saved["as_of"] <= 1200
+                and all(isinstance(saved[k], list) and all(isinstance(row, dict)
+                        and "id" in row and "problem" in row for row in saved[k])
+                        for k in ("reports", "pending"))):
+            if github_reads:
+                github_reads.counts["queue_snapshot_hit"] += 1
+            return saved["reports"], saved["pending"]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    reports, pending = fetch_queue()
+    write_atomic(path, json.dumps(dict(repo=REPO, reviewer=REVIEWER, as_of=now,
+                                       reports=reports, pending=pending)))
+    return reports, pending
+
+
+def fetch_queue():
     solved = get_json("https://lefttosolve.com/api/solved")["solved"]
     by_id = {}
     for row in solved:
@@ -394,6 +507,22 @@ def recheck_vote(candidate, vote, checker):
         return "vote_recheck_unavailable"
 
 
+def intake_history(path):
+    # Pin a single published revision for discovery. Do not wait for an
+    # in-progress fetch. A final check always calls fresh_proof_history.
+    local = ProofHistory(path, refresh=False, cache_directory=STATE / "http-cache")
+    if local.tip:
+        try:
+            snapshot = json.loads((Path.home() / ".local/state/oma-nightly/merged-statements.json").read_text())
+            if (snapshot["source"] == "mirror" and local.tip == snapshot["tip"]
+                    and 0 <= time.time() - snapshot["as_of"] <= 1200):
+                github_reads.counts["mirror_snapshot_hit"] += 1
+                return local
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    return fresh_proof_history(path)
+
+
 def fresh_proof_history(path):
     cache_directory = STATE / "http-cache"
     local = ProofHistory(path, refresh=False, cache_directory=cache_directory)
@@ -459,11 +588,12 @@ def apply_proof_authorship(item):
                 history = get_json(f"{API}/commits?{query}")
                 commits = [row.get("sha") for row in history]
                 complete = len(history) < 100
+                authors.update((row.get("author") or {}).get("login", "").lower() for row in history)
             else:
                 sources.add("local_git")
                 complete = len(commits) <= 100
-                history = [get_json(f"{API}/commits/{sha}") for sha in commits] if complete else []
-            authors.update((row.get("author") or {}).get("login", "").lower() for row in history)
+                if complete:
+                    authors.update(commit_author_logins(commits))
             if path == proof_path:
                 proof_commits = commits[:100]
             if (not complete or "" in authors or (not commits and (has_reference or reduction))
@@ -587,11 +717,11 @@ def fetch_pinned_file(url):
 
 def read_readiness_file(path):
     ref = proof_history.tip if proof_history and proof_history.tip else "main"
-    if proof_history and proof_history.tip:
-        content = proof_history.blob(ref, path)
-        if content is not None:
-            return content
     try:
+        if ref != "main":
+            if path == ".github/trusted-reviewers" and proof_history.path_object(path, ref) == "":
+                return ""
+            return pinned_content(path, ref)
         return fetch_pinned_file(f"https://raw.githubusercontent.com/{REPO}/{ref}/{path}")
     except HTTPError as error:
         if error.code == 404 and path == ".github/trusted-reviewers":
@@ -625,31 +755,66 @@ def check_issue_readiness(numbers, checker):
     return results
 
 
-@cache
-def pinned_excerpt(path, commit, maximum):
-    """Return a bounded, line-numbered excerpt from a repository revision."""
+def pinned_content(path, commit):
     content = proof_history.blob(commit, path) if proof_history and proof_history.tip else None
+    if content is not None:
+        return content
+    oid = proof_history.path_object(path, commit) if proof_history and proof_history.tip else None
+    if oid == "":
+        return None
+    cache_file = STATE / "http-cache" / f'lean-{hashlib.sha256(f"{commit}:{path}".encode()).hexdigest()}'
     try:
-        if content is None:
-            cache_file = STATE / "http-cache" / f'lean-{hashlib.sha256(f"{commit}:{path}".encode()).hexdigest()}'
-            if cache_file.exists():
-                content = cache_file.read_text()
+        existing = cache_file.read_bytes() if cache_file.is_file() else None
+        if oid:
+            if existing is not None and git_blob_id(existing) == oid:
+                return existing.decode()
+            try:
+                blob = get_json(f"{API}/git/blobs/{oid}")
+            except HTTPError as error:
+                if error.code != 404:
+                    raise
             else:
-                raw_url = f"https://raw.githubusercontent.com/{REPO}/{commit}/{path}"
-                try:
-                    content = fetch_pinned_file(raw_url)
-                except HTTPError as error:
-                    if error.code != 404:
-                        raise
-                    file = get_json(f"{API}/contents/{path}?ref={commit}")
-                    content = base64.b64decode(file["content"]).decode()
-                cache_file.parent.mkdir(mode=0o700, exist_ok=True)
-                write_atomic(cache_file, content)
+                body = base64.b64decode("".join(blob["content"].split()), validate=True)
+                if git_blob_id(body) != oid:
+                    raise URLError("GitHub blob content did not match the pinned Git tree")
+                return body.decode()
+        elif existing is not None:
+            return existing.decode()
+        raw_url = f"https://raw.githubusercontent.com/{REPO}/{commit}/{path}"
+        try:
+            content = fetch_pinned_file(raw_url)
+        except (FetchPaused, HTTPError) as error:
+            if isinstance(error, HTTPError) and error.code not in (404, 429):
+                raise
+            file = get_json(f"{API}/contents/{path}?ref={commit}")
+            body = base64.b64decode("".join(file["content"].split()), validate=True)
+            if file.get("sha") != git_blob_id(body):
+                raise URLError("GitHub contents did not match the returned blob ID")
+            content = body.decode()
+            if github_reads:
+                github_reads.counts["contents_fallback"] += 1
+        if oid and git_blob_id(content.encode()) != oid:
+            raise URLError("Fetched Lean content did not match the pinned Git tree")
+        cache_file.parent.mkdir(mode=0o700, exist_ok=True)
+        write_atomic(cache_file, content)
+        return content
     except HTTPError as error:
         if error.code != 404:
             raise
         return None
     except (KeyError, ValueError):
+        return None
+
+
+def git_blob_id(content):
+    return hashlib.sha1(f"blob {len(content)}\0".encode() + content).hexdigest()
+
+
+@cache
+def pinned_excerpt(path, commit, maximum):
+    """Return a bounded, line-numbered excerpt from a repository revision."""
+    content = pinned_content(path, commit)
+    if content is None:
         return None
     lines = content.splitlines()
     excerpt = []
@@ -695,6 +860,10 @@ def evidence_packet(candidate):
         commit = candidate["proof_history_commits"][0]
         if commit and (excerpt := pinned_excerpt(f"proofs/{problem}.lean", commit, 4800)):
             packet["proof"] = {**excerpt, "provenance": "main_proof_history"}
+    if "statement" not in packet:
+        tip = proof_history.tip if proof_history else None
+        if tip and (excerpt := pinned_excerpt(statement_path, tip, 4200)):
+            packet["statement"] = {**excerpt, "provenance": "main_statement_snapshot"}
     if "statement" not in packet:
         query = urlencode({"path": statement_path, "sha": "main", "per_page": 1})
         local = proof_history.commits(statement_path, 1) if proof_history and proof_history.tip else None
@@ -756,17 +925,27 @@ def run_codex(prompt, directory, seconds, model, effort, schema=None):
     started = time.monotonic()
     with (directory / "events.jsonl").open("w") as events:
         process = subprocess.run(command, cwd=directory, input=prompt, text=True, stdout=events,
-                       check=False, timeout=seconds)
+                       stderr=subprocess.PIPE, check=False, timeout=seconds)
     usage, errors = {}, []
     with (directory / "events.jsonl").open() as events:
         for line in events:
-            event = json.loads(line)
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
             if event.get("type") == "turn.completed":
                 usage = event.get("usage", {})
             elif event.get("type") == "error":
                 errors.append(event.get("message", "Unknown model error"))
     if process.returncode or not output.is_file() or not output.stat().st_size:
-        raise CodexError("Codex failed: " + " | ".join(errors[-2:])[:600])
+        detail = " | ".join(errors[-2:])[:600]
+        if not detail:
+            stderr_tail = " ".join((process.stderr or "").split())[-300:]
+            detail = f"rc={process.returncode}" + (f" stderr={stderr_tail}" if stderr_tail else " (no output)")
+        raise CodexError("Codex failed: " + detail)
     return output.read_text(), {"seconds": round(time.monotonic() - started, 1), **usage}
 
 
@@ -842,9 +1021,14 @@ Candidate data:
 
 
 def write_atomic(path, contents):
-    staging = path.with_suffix(".tmp")
-    staging.write_text(contents)
-    staging.replace(path)
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as output:
+        staging = Path(output.name)
+        try:
+            output.write(contents)
+            output.close()
+            staging.replace(path)
+        finally:
+            staging.unlink(missing_ok=True)
 
 
 MISMATCH = "The formal statement does not say what the problem says (mis-stated, vacuous, degenerate case, typo)"
@@ -1158,6 +1342,18 @@ def resume_lane(rows, cursor, priority):
     return deque(sorted(ordered, key=lambda row: row["id"] not in priority))
 
 
+def limit_reports(lanes, limit, seen, cohort):
+    """Select distinct eligible reports in the normal priority and cursor order."""
+    selected = {}
+    for row in lanes["issue"]:
+        if row["id"] not in cohort and candidate_key(row) in seen:
+            continue
+        selected.setdefault(row["id"], row)
+        if len(selected) == limit:
+            break
+    return {"issue": deque(selected.values()), "proof": deque()}
+
+
 def run_review(args):
     global github_reads, proof_history
     github_reads = GitHubReads()
@@ -1227,7 +1423,8 @@ def evaluate(args):
     intake_cutoff = reserve + 120
     if not args.queue_only:
         mirror_path = Path(os.environ.get("OMA_EVAL_GIT_MIRROR", str(DEFAULT_MIRROR)))
-        proof_history = fresh_proof_history(mirror_path)
+        strict = getattr(args, "check_readiness", None) or getattr(args, "replay_authorship", None)
+        proof_history = fresh_proof_history(mirror_path) if strict else intake_history(mirror_path)
     if numbers := getattr(args, "check_readiness", None):
         checker = ReviewReadiness(REPO, REVIEWER, get_json, read_readiness_file, reviewer_evidence())
         print(json.dumps(check_issue_readiness(numbers, checker), indent=2))
@@ -1286,6 +1483,12 @@ def evaluate(args):
     lanes = {name: resume_lane(rows, cursor.get(name), priority) for name, rows in (
         ("issue", reports), ("proof", pending))
     }
+    report_limit = getattr(args, "report_limit", None)
+    remaining_priority = set()
+    if report_limit:
+        lanes = limit_reports(lanes, report_limit, seen, cohort)
+        remaining_priority = priority.copy()
+        print(f"Selected {len(lanes['issue'])} existing reports (cap {report_limit}).", flush=True)
     open_report_problems = {row["problem"] for row in reports}
     deferred, ready = [], deque()
     retry_order = count()
@@ -1315,7 +1518,7 @@ def evaluate(args):
         if not args.benchmark:
             write_atomic(checkpoint, json.dumps({
                 "cursor": cursor,
-                "revisit": sorted(failed_reads | {row["id"] for _, _, row, _, _ in deferred}
+                "revisit": sorted(remaining_priority | failed_reads | {row["id"] for _, _, row, _, _ in deferred}
                                   | {candidate["id"] for candidate, _ in ready} | set(revisit)
                                   | {identifier for _, keys, _ in active.values() for identifier in keys}),
             }))
@@ -1363,6 +1566,7 @@ def evaluate(args):
                     else:
                         break
                     identifier = row["id"]
+                    remaining_priority.discard(identifier)
                     fingerprint = candidate_key(row)
                     if not attempts and fingerprint in seen and not args.benchmark and identifier not in cohort:
                         deduplicated += 1
@@ -1641,6 +1845,7 @@ def evaluate(args):
             "actionable": dict(actionable),
             "review_readiness": readiness_results,
             "vote_rechecks": vote_rechecks,
+            "report_limit": report_limit,
             "queue_mode": "retry_cohort" if cohort_file else "normal",
             "substantive": dispositions["evidence_supported"] + dispositions["new_mismatch"],
             "skipped": skipped, "deduplicated": deduplicated, "failures": failures,
@@ -1769,7 +1974,7 @@ def escalate_anomalies(date, summary, anomalies, kaizen=""):
     script = Path(__file__).with_name("standing-todos.sh")
     if not script.is_file():
         return "todo_script_missing"
-    priority = "1" if summary.get("startup_failure") else "2"
+    priority = "1" if summary.get("startup_failure") or summary.get("publication_error") else "2"
     title = f"Investigate oma-eval anomaly ({day}): " + ", ".join(anomalies[:2])
     diagnosis = " ".join((kaizen or "").split())[:240]
     plain = (
@@ -1904,8 +2109,6 @@ def completion_message(result, summary, baseline=None):
                                    "existing_or_unverified_issue_search"}
     }
     problems += len(publication_warnings)
-    problems += sum(status == "deferred_transient"
-                    for status in summary.get("candidate_results", {}).values())
     status = ("completed with warnings" if problems else "completed") if result == "success" else f"failed ({result})"
     headline = [f"{summary['reviewed']} reviewed"]
     if "authorship_verified" in summary:
@@ -1918,6 +2121,8 @@ def completion_message(result, summary, baseline=None):
                          f"{actionable.get('maintainer_review', 0)} for maintainers"])
     minutes = summary.get("total_seconds", summary.get("elapsed_seconds", 0)) // 60
     message = f"Left to Solve verifier {status}. " + " · ".join(headline) + f" · {minutes} min."
+    if limit := summary.get("report_limit"):
+        message += f" {len(summary.get('candidate_results', {}))}/{limit} reports attempted."
     if problems:
         message += f" {problems} errors or warnings."
     if baseline:
@@ -1927,29 +2132,17 @@ def completion_message(result, summary, baseline=None):
         message += f" Rate limits: {limits}, {idle}s idle."
     if publication_warnings:
         message += " Publication: " + ", ".join(sorted(publication_warnings)).replace("_", " ") + "."
-    links = summary.get("action_links") or {}
-    confirm_links = links.get("confirm") or []
-    draft_links = links.get("drafts") or []
-    if confirm_links:
-        shown = [f"{item['url']} ({item['problem']})" for item in confirm_links[:5]]
-        extra = f" (+{len(confirm_links) - 5} more)" if len(confirm_links) > 5 else ""
-        message += "\nConfirm: " + " | ".join(shown) + extra
-    if draft_links:
-        shown = [f"{item['problem']}: {item['form_url']}" for item in draft_links[:3]]
-        extra = f" (+{len(draft_links) - 3} more)" if len(draft_links) > 3 else ""
-        message += "\nFile (1-click): " + " | ".join(shown) + extra
-    if actionable.get("human_review", 0) or verified_drafts:
-        message += "\nQueue: /var/lib/oma-eval/action-queue.md"
     return message
 
 
 def notify_completion():
-    notified = STATE / "last-photon-invocation"
+    unit = os.environ.get("OMA_EVAL_ONESHOT_UNIT")
+    notified = STATE / ("last-oneshot-photon" if unit else "last-photon-invocation")
     if "SERVICE_RESULT" in os.environ:
         invocation = os.environ.get("INVOCATION_ID", "")
         result = os.environ.get("SERVICE_RESULT", "unknown")
         start = subprocess.check_output(
-            ["systemctl", "show", "oma-eval.service", "-p", "ExecMainStartTimestampMonotonic", "--value"],
+            ["systemctl", "show", unit or "oma-eval.service", "-p", "ExecMainStartTimestampMonotonic", "--value"],
             text=True, timeout=5,
         ).strip()
     else:
@@ -1993,18 +2186,25 @@ def notify_completion():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--notify-completion", action="store_true")
+    parser.add_argument("--warm-queue", action="store_true")
     parser.add_argument("--queue-only", action="store_true")
     parser.add_argument("--benchmark", action="store_true")
     parser.add_argument("--no-publish", action="store_true")
     parser.add_argument("--retry-cohort", type=Path, help="Prior metrics JSONL to sample failed reads from")
     parser.add_argument("--replay-authorship", type=Path, help="Recheck the authorship of previously reviewed rows")
     parser.add_argument("--check-readiness", type=int, action="append", help="Print read-only readiness for a GitHub issue")
+    parser.add_argument("--report-limit", type=int, help="cap distinct existing reports after deduplication")
     parser.add_argument("--workers", type=int, choices=(1, 2, 3, 4), default=3)
     parser.add_argument("--batch-size", type=int, choices=range(1, 7), default=2)
     parser.add_argument("--seconds", type=int, default=3600)
     parser.add_argument("--model", default="gpt-6.2-sol")
     parser.add_argument("--effort", choices=["default", "low", "medium", "high"], default="medium")
     args = parser.parse_args()
+    if args.report_limit is not None and args.report_limit < 1:
+        parser.error("--report-limit must be positive")
+    if args.warm_queue:
+        warm_queue()
+        return
     if args.notify_completion:
         notify_completion()
         return
