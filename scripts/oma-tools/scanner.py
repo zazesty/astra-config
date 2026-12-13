@@ -19,6 +19,7 @@ import argparse
 import gzip
 import json
 import os
+import random
 import re
 import subprocess
 import sys
@@ -86,17 +87,21 @@ def fetch_open_pr_ids(repo: str = UPSTREAM_REPO) -> set[str]:
     return ids
 
 
-def fetch_recent_statement_ages(repo_root: Path, max_commits: int = 150) -> dict[str, float]:
-    """Return {problem_id: age_hours} for recently added statements/*.lean via git log."""
+def fetch_recent_statement_ages(repo_root: Path, max_commits: int = 150, *, include_reductions=False) -> dict[str, float]:
+    """Return age in hours for recent candidate files in the checkout."""
     ages: dict[str, float] = {}
+    paths = ("statements/", "reductions/") if include_reductions else ("statements/",)
     try:
         proc = subprocess.run(
             [
                 "git", "log", f"-n{max_commits}",
+                # A shallow boundary appears to add every file in the tree.
+                # Only trust additions with a visible parent to compare against.
+                "--min-parents=1",
                 "--diff-filter=A",
                 "--name-only",
                 "--pretty=format:@TS@%ct",
-                "--", "statements/",
+                "--", *paths,
             ],
             cwd=str(repo_root),
             capture_output=True,
@@ -117,7 +122,7 @@ def fetch_recent_statement_ages(repo_root: Path, max_commits: int = 150) -> dict
                     cur_ts = float(s[4:])
                 except ValueError:
                     cur_ts = None
-            elif cur_ts is not None and s.startswith("statements/") and s.endswith(".lean"):
+            elif cur_ts is not None and s.startswith(paths) and s.endswith(".lean"):
                 pid = Path(s).stem
                 if pid not in ages:
                     ages[pid] = max(0.0, (now - cur_ts) / 3600.0)
@@ -162,10 +167,19 @@ def is_cached_skip(
     return False
 
 
+def disk_sample(files, recent_ages, limit, seed):
+    """Keep recent files first and give older files a chance on each run."""
+    files.sort(key=lambda path: (recent_ages.get(path.stem, float("inf")), path.name))
+    if seed is None or len(files) <= limit or limit < 3:
+        return files[:limit]
+    recent_count = limit - limit // 3
+    return files[:recent_count] + random.Random(seed).sample(files[recent_count:], limit - recent_count)
+
+
 def scan_candidates(
     repo_root: Path,
     tier: str = "hydrogen",
-    limit: int = 30,
+    limit: int | None = 30,
     min_points: int = 1,
     max_difficulty: int = 75,
     max_lean_bytes: int = 2500,
@@ -175,6 +189,10 @@ def scan_candidates(
     cache_path: Path | None = None,
     cooldown_days: int = 21,
     include_fc_open: bool = False,
+    disk_scan_limit: int | None = None,
+    sample_seed: int | None = None,
+    include_reductions: bool = True,
+    requested_ids: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     data_dir = repo_root / "data"
     proofs_dir = repo_root / "proofs"
@@ -200,7 +218,12 @@ def scan_candidates(
     open_pr_ids = set() if skip_gh else fetch_open_pr_ids()
 
     cache = load_attempt_cache(cache_path or (drafts_dir / "attempt_cache.json"))
-    recent_ages = fetch_recent_statement_ages(repo_root)
+    if requested_ids is not None:
+        recent_ages = {}
+    elif disk_scan_limit is None:
+        recent_ages = fetch_recent_statement_ages(repo_root)
+    else:
+        recent_ages = fetch_recent_statement_ages(repo_root, max_commits=24, include_reductions=include_reductions)
     now_ts = time.time()
 
     # Collect extra metadata for community-formalized statements
@@ -243,10 +266,14 @@ def scan_candidates(
     # 2b) freshly merged statements/*.lean on disk not yet indexed in data/statements.json
     statements_dir = repo_root / "statements"
     if statements_dir.exists():
-        for sfile in statements_dir.glob("*.lean"):
+        new_files = [p for p in statements_dir.glob("*.lean")
+                     if p.stem not in raw_items and p.stem not in existing_proofs and p.stem not in existing_drafts]
+        if requested_ids is not None:
+            new_files = [path for path in new_files if path.stem in requested_ids]
+        elif disk_scan_limit is not None:
+            new_files = disk_sample(new_files, recent_ages, disk_scan_limit, sample_seed)
+        for sfile in new_files:
             pid = sfile.stem
-            if pid in raw_items or pid in existing_proofs or pid in existing_drafts:
-                continue
             ssan = "S_" + re.sub(r"[^A-Za-z0-9]", "_", pid)
             meta = dict(extra_meta.get(pid, {}))
             meta["id"] = pid
@@ -254,7 +281,13 @@ def scan_candidates(
             meta["decl"] = f"OMA.{ssan}.main"
             meta["module"] = f"OMAStatements.{ssan}"
             try:
-                meta["lean"] = sfile.read_text(encoding="utf-8", errors="replace")[:4000]
+                content = sfile.read_text(encoding="utf-8", errors="replace")
+                if not include_reductions:
+                    # Match indexed statements: measure the theorem, not its prose header.
+                    main = re.search(r"(?m)^theorem\s+main\b", content)
+                    if main:
+                        content = content[main.start():]
+                meta["lean"] = content[:4000]
             except OSError:
                 meta["lean"] = ""
             meta["file"] = f"statements/{pid}.lean"
@@ -264,8 +297,16 @@ def scan_candidates(
 
     # 3) open reduction steps (reductions/<parent>.R<n>.lean -> <parent>.R<n>.H<k>)
     reductions_dir = repo_root / "reductions"
-    if reductions_dir.exists():
-        for rfile in sorted(reductions_dir.glob("*.lean")):
+    if include_reductions and reductions_dir.exists():
+        reduction_files = list(reductions_dir.glob("*.lean"))
+        if requested_ids is not None:
+            wanted = {pid.rpartition(".H")[0] for pid in requested_ids}
+            reduction_files = [path for path in reduction_files if path.stem in wanted]
+        elif disk_scan_limit is None:
+            reduction_files.sort()
+        else:
+            reduction_files = disk_sample(reduction_files, recent_ages, disk_scan_limit, sample_seed)
+        for rfile in reduction_files:
             rid = rfile.stem
             m = REDUCTION_FILE_RE.match(rid)
             if not m:
@@ -308,6 +349,8 @@ def scan_candidates(
 
     candidates: list[dict[str, Any]] = []
     for pid, p in raw_items.items():
+        if requested_ids is not None and pid not in requested_ids:
+            continue
         if pid in existing_proofs or pid in existing_drafts:
             continue
         if pid in solved_overrides or pid in placeholder_ids or pid in open_pr_ids:
@@ -347,9 +390,12 @@ def scan_candidates(
         # on newly merged statements/*, tractable reduction steps, and known results.
         if kind in ("open", "step") and u > max_open_utility:
             continue
-        if kind in ("open", "step") and (
+        # Deep subgoals can be elementary even when the root is famous.
+        # Nightly previously excluded the entire productive Erdos101 family.
+        nested_step = kind == "step" and tier == "neon" and pid.count(".H") >= 2
+        if kind in ("open", "step") and not nested_step and (
             p.get("prize")
-            or pid.startswith(("wp-", "opg-", "Erdos", "erdos-"))
+            or pid.startswith(("wp-", "wpc-", "opg-", "Erdos", "erdos-"))
             or str(p.get("source", "")).lower() in ("wikipedia", "open problem garden", "millennium prize")
         ):
             continue

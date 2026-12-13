@@ -5,8 +5,8 @@ Reads ~/.local/state/oma-nightly/YYYY-MM-DD.log and sends a concise 08:00 PT
 Photon summary with last night's proof count (est. ~32 pts/proof) and current
 live ranking from lefttosolve.com/contributors (noting it may lag recent merges):
   - Solved >= 1: quiet 1-line Photon summary + current rank.
-  - Solved == 0 (healthy run): parks a deduped P2 standing todo (P1 if 2+ consecutive
-    nights) + sends 1-line morning Photon status with current rank.
+  - Solved == 0: parks a deduped P1 standing todo and sends a 1-line morning
+    Photon status with current rank.
   - Hard failure: parks a deduped P1 standing todo + sends 1-line Photon alert.
 """
 
@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from submission_outcomes import log_outcomes
+from tidy_superseded_prs import tidy_open_prs
 
 LOG_DIR = Path.home() / ".local" / "state" / "oma-nightly"
 STANDING_TODOS = Path("/root/astra-config/scripts/standing-todos.sh")
@@ -42,6 +43,8 @@ def parse_log(log_path: Path) -> dict[str, Any]:
     if not log_path.exists():
         return {"status": "hard_failure", "reason": f"missing log {log_path.name}"}
     text = log_path.read_text(encoding="utf-8", errors="replace")
+    if "OMA_ABORT no confirmed full-problem check" in text:
+        return {"status": "hard_failure", "reason": "No confirmed full-problem Lean check within five minutes"}
     lines = text.splitlines()
     for line in reversed(lines):
         m = SUMMARY_RE.search(line)
@@ -54,11 +57,18 @@ def parse_log(log_path: Path) -> dict[str, Any]:
             }
         m2 = NEON_SUMMARY_RE.search(line)
         if m2:
+            what_happened = ""
+            for raw in reversed(lines):
+                wm = re.search(r"\*\*What happened:\*\*\s*(.+)$", raw)
+                if wm:
+                    what_happened = " ".join(wm.group(1).split())
+                    break
             return {
                 "status": "ok",
                 "solved": int(m2.group(1)),
                 "pts": int(m2.group(2)),
                 "detail": m2.group(3).strip(),
+                "what_happened": what_happened,
             }
     if "ERROR: SSH to lean-dev did not come up" in text:
         return {"status": "hard_failure", "reason": "SSH to lean-dev timed out"}
@@ -176,6 +186,14 @@ def fetch_leaderboard_rank() -> str:
 def evaluate_and_report(date_str: str, dry_run: bool = False) -> dict[str, Any]:
     log_path = LOG_DIR / f"{date_str}.log"
     res = parse_log(log_path)
+    if res["status"] == "ok" and log_path.exists():
+        from validation_recap import model_seconds, published_files
+        text = log_path.read_text(errors="replace")
+        seconds = model_seconds(text)
+        published = published_files(log_path, text)
+        if seconds and published is not None and "OMA_FIRST_CHECK confirmed" in text:
+            res["solved"] = len(published)
+            res["detail"] = f"{len(published) * 3600 / seconds:.1f} published proofs/hour including wrap-up"
     rank_str = fetch_leaderboard_rank()
     actions: list[str] = []
 
@@ -199,12 +217,11 @@ def evaluate_and_report(date_str: str, dry_run: bool = False) -> dict[str, Any]:
         )
         actions.append(send_photon(msg, dry_run=dry_run))
     else:
-        # 0 solved on a healthy run; check yesterday too
+        # Flag consecutive zero-proof nights in the recap.
         d = dt.date.fromisoformat(date_str)
         prev_log = LOG_DIR / f"{(d - dt.timedelta(days=1)).isoformat()}.log"
         prev = parse_log(prev_log) if prev_log.exists() else {"status": "none"}
         two_zeros = prev.get("status") == "ok" and prev.get("solved", 1) == 0
-        pri = 1 if two_zeros else 2
         actions.append(
             add_standing_todo(
                 title=f"Rework oma-nightly targeting (0 solved on {date_str})",
@@ -212,14 +229,18 @@ def evaluate_and_report(date_str: str, dry_run: bool = False) -> dict[str, Any]:
                     f"Inspect {log_path} ({res['detail']}). "
                     "Review ~/oma-kaizen/PLAYBOOK.md and targeting strategy to improve yield."
                 ),
-                priority=pri,
+                priority=1,
                 dry_run=dry_run,
             )
         )
         suffix = " (2nd zero-night, P1 todo parked)" if two_zeros else ""
+        note = (res.get("what_happened") or res.get("detail") or "").strip()
+        if len(note) > 160:
+            note = note[:157].rstrip() + "..."
+        note_part = f" — {note}" if note else ""
         actions.append(
             send_photon(
-                f"OMA nightly ({date_str}): 0 proofs{suffix} | {rank_str}.",
+                f"OMA nightly ({date_str}): 0 proofs{suffix}{note_part} | {rank_str}.",
                 dry_run=dry_run,
             )
         )
@@ -233,7 +254,20 @@ def evaluate_and_report(date_str: str, dry_run: bool = False) -> dict[str, Any]:
         }
     except (OSError, ValueError) as error:
         tracking = {"errors": [str(error)]}
-    return {"date": date_str, "parsed": res, "rank": rank_str, "actions": actions, "tracking": tracking}
+    try:
+        tidy = tidy_open_prs(dry_run=dry_run)
+    except Exception as error:
+        tidy = {"errors": [str(error)]}
+    report = {"date": date_str, "parsed": res, "rank": rank_str, "actions": actions, "tracking": tracking, "tidy": tidy}
+    if log_path.exists():
+        for line in reversed(log_path.read_text(encoding="utf-8", errors="replace").splitlines()):
+            if line.startswith("OMA_TIMING "):
+                try:
+                    report["timing"] = json.loads(line.removeprefix("OMA_TIMING "))
+                except ValueError:
+                    continue
+                break
+    return report
 
 
 def main() -> int:

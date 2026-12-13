@@ -17,12 +17,135 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import orchestrate
 import post_run_report
 import proof_presubmit
+import validation_recap
 from prepass import _run_check_with_pgkill, build_proof_skeleton, update_cache
 from scanner import is_cached_skip, scan_candidates
 from scoring import points_v2, tractability_rank, utility_of
 
 
+class TestValidationRecap(unittest.TestCase):
+    def test_codex_timing_counts_solver_wall_clock(self):
+        log = ("[2026-12-12T15:00:00-08:00] Launching codex (gpt-6.2-sol)\n"
+               "[2026-12-12T15:45:00-08:00] codex exited with code 0.\n")
+        self.assertEqual(validation_recap.model_seconds(log), 2700)
+
+    def test_recap_uses_short_status_and_observed_counts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "test.log"
+            log.write_text(
+                "[2026-12-12T14:14:16-08:00] Launching agy (test)\n"
+                "SUMMARY: total_solved=7 total_pts=7 | prs=2 | kaizen=long narrative\n"
+                "[2026-12-12T14:40:09-08:00] agy exited with code 0.\n"
+                'OMA_TIMING {"accepted":8,"opened_prs":["https://github.com/org/repo/pull/123"]}\n'
+                "[finish] OPENED oma/batch-next -> #124 https://github.com/org/repo/pull/124\n"
+                "[finish] lean-dev power after cleanup: PowerState/deallocated\n"
+            )
+            text = validation_recap.message(log, 0)
+            self.assertEqual(text, "OMA test — SUCCESS. 19 Lean proofs/hour, 2 PRs opened.")
+            self.assertIn(" — MIXED.", validation_recap.message(log, 3))
+            self.assertIn(" — FAILURE.", validation_recap.message(log, 1))
+            log.write_text(log.read_text() + "OMA_WARMUP unavailable\n")
+            self.assertIn(" — MIXED.", validation_recap.message(log, 0))
+            log.write_text('SUMMARY: total_solved=7 total_pts=7 | prs=2\nOMA_TIMING {"accepted":8,"opened_prs":[]}\n')
+            self.assertIn("Proof rate unavailable, 0 PRs opened", validation_recap.message(log, 0))
+
+
+    def test_reconcile_pruning_and_exclude_other_runs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "test.log"
+            text = ("[2026-12-12T15:00:00-08:00] Launching agy-gcp (test)\n"
+                    "[2026-12-12T15:30:00-08:00] agy-gcp exited with code 0.\n")
+            events = [
+                {"at": "2026-12-12T22:00:00Z", "status": "opened", "ids": ["old"], "url": "old"},
+                {"at": "2026-12-12T23:10:00Z", "status": "opened", "ids": ["a"], "url": "one"},
+                {"at": "2026-12-12T23:15:00Z", "status": "queued", "ids": ["b", "c"], "branch": "two"},
+            ]
+            (log.parent / "test.log.events.jsonl").write_text("\n".join(map(json.dumps, events)))
+            (log.parent / "pr-drain.log").write_text(
+                '[2026-12-12T16:00:00-08:00] OMA_PUBLISHED {"branch":"two","files":["proofs/b.lean"]}\n')
+            self.assertEqual(validation_recap.model_seconds(text), 1800)
+            self.assertEqual(validation_recap.published_files(log, text), {"a", "b"})
+
+    def test_abort_takes_precedence_over_model_summary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "test.log"
+            log.write_text("SUMMARY: total_solved=1 total_pts=1 | prs=1\n"
+                           "OMA_ABORT no confirmed full-problem check within deadline\n")
+            self.assertEqual(post_run_report.parse_log(log)["status"], "hard_failure")
+            self.assertIn("aborted", validation_recap.message(log, 124))
+
+    def test_recent_starters_only_demotes_zero_acceptance_runs(self):
+        from recent_starters import recent_starters
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for count in (0, 1):
+                (root / f"{count}.log").write_text(
+                    "[time] Nightly scout: " + json.dumps({"starter": [{"id": str(count)}]}) +
+                    "\nOMA_TIMING " + json.dumps({"accepted": count}))
+            self.assertEqual(recent_starters(root), ["0"])
+
+
 class TestProofPresubmit(unittest.TestCase):
+    def test_active_scout_gate_requires_the_current_runs_clearance(self):
+        with tempfile.TemporaryDirectory() as directory:
+            git_dir = Path(directory)
+            marker = git_dir / "oma-active-scout.json"
+            marker.write_text(json.dumps({"run_id": 2, "boot": proof_presubmit.boot_id(), "at": time.time()}))
+            state = git_dir / "oma-nightly-scout.json"
+            state.write_text(json.dumps({"run_id": 1, "base": "base", "cleared": ["mo-1"]}))
+            with self.assertRaisesRegex(ValueError, "no scout clearance"):
+                proof_presubmit.require_scout_clearance(git_dir, "base", "proofs/mo-1.lean")
+            state.write_text(json.dumps({"run_id": 2, "base": "base", "cleared": ["mo-1"]}))
+            proof_presubmit.require_scout_clearance(git_dir, "base", "proofs/mo-1.lean")
+            with self.assertRaisesRegex(ValueError, "no scout clearance"):
+                proof_presubmit.require_scout_clearance(git_dir, "base", "proofs/mo-2.lean")
+            marker.unlink()
+            proof_presubmit.require_scout_clearance(git_dir, "base", "proofs/mo-2.lean")
+
+    def test_warmup_cache_requires_success_on_current_toolchain(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            fc = repo / ".oma" / "formal-conjectures"
+            (fc / "OMAStatements").mkdir(parents=True)
+            toolchain = fc / "lean-toolchain"
+            toolchain.write_text("toolchain-one")
+            (repo / "data").mkdir()
+            (repo / "data/catalog.json").write_text('{"meta":{"upstreamCommit":"upstream"}}')
+            marker = repo / "warm"
+
+            def checker(repo, proof, verdict, deadline):
+                verdict.write_text(json.dumps({"verdict": "accepted", "file": proof}))
+                return subprocess.CompletedProcess([], 0, "", "")
+
+            with (
+                mock.patch.object(proof_presubmit, "WARMUP_MARKER", marker),
+                mock.patch.object(proof_presubmit, "git", return_value="base"),
+                mock.patch.object(proof_presubmit, "run_checker", side_effect=checker) as run,
+            ):
+                proof_presubmit.warmup(repo)
+                proof_presubmit.warmup(repo)
+                self.assertEqual(run.call_count, 1)
+                toolchain.write_text("toolchain-two")
+                proof_presubmit.warmup(repo)
+                self.assertEqual(run.call_count, 2)
+                self.assertEqual(json.loads(marker.read_text())["toolchain"], "toolchain-two")
+
+    def test_timing_counts_unique_targets_retries_and_first_acceptance(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "timing.jsonl"
+            path.write_text('{"run_id":"fixture","at":100}\n')
+            with mock.patch.object(proof_presubmit.time, "time", side_effect=[102, 104, 110, 113]):
+                proof_presubmit.record_timing(path, "proofs/mo-1.lean", "check")
+                proof_presubmit.record_timing(path, "proofs/mo-2.lean", "check")
+                proof_presubmit.record_timing(path, "proofs/mo-1.lean", "check")
+                proof_presubmit.record_timing(path, "proofs/mo-1.lean", "accepted")
+            self.assertEqual(proof_presubmit.timing_summary(path, "fixture"), {
+                "run_id": "fixture", "first_check_seconds": 2, "first_accept_seconds": 13,
+                "checks": 3, "distinct_targets": 2, "retries": 1, "accepted": 1,
+            })
+            with self.assertRaisesRegex(ValueError, "earlier run"):
+                proof_presubmit.timing_summary(path, "other")
+
     def test_managed_timeout_stops_only_one_checker_service(self):
         timeout = subprocess.CompletedProcess([], 1, "Finished with result: timeout\n", "")
         with (
@@ -404,6 +527,7 @@ class TestResilienceFixes(unittest.TestCase):
                  mock.patch.object(post_run_report, "fetch_leaderboard_rank", return_value="rank 10/500"), \
                  mock.patch.object(post_run_report, "send_photon", return_value="photon_ok:ok"), \
                  mock.patch.object(post_run_report, "log_outcomes", return_value={"cohorts": {}, "errors": []}), \
+                 mock.patch.object(post_run_report, "tidy_open_prs", return_value={"closed": [], "errors": []}), \
                  mock.patch.object(post_run_report.subprocess, "run", side_effect=fake_run):
                 out = post_run_report.evaluate_and_report("2026-12-09")
 

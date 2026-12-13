@@ -9,6 +9,7 @@ import urllib.request
 UPSTREAM = "lefttosolve2/open-math-agents"
 PROOF = re.compile(r"proofs/([A-Za-z0-9_.-]+)\.lean")
 TOKENS = re.compile(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*")
+CLAIM_QUERY_LIMIT = 235
 
 
 class LookupFailed(RuntimeError):
@@ -17,7 +18,7 @@ class LookupFailed(RuntimeError):
         self.status = status
 
 
-def github(method, path, token, payload=None):
+def github(method, path, token, payload=None, *, timeout=20):
     data = json.dumps(payload).encode() if payload is not None else None
     req = urllib.request.Request(
         f"https://api.github.com{path}", data=data, method=method,
@@ -27,7 +28,7 @@ def github(method, path, token, payload=None):
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=20) as response:
+        with urllib.request.urlopen(req, timeout=timeout) as response:
             return response.status, json.loads(response.read() or b"{}")
     except urllib.error.HTTPError as error:
         try:
@@ -38,11 +39,27 @@ def github(method, path, token, payload=None):
         return 0, {}
 
 
+def claim_query(ids):
+    terms = " OR ".join(f'"{pid}"' for pid in ids)
+    return f"repo:{UPSTREAM} is:pr is:open ({terms}) in:title,body"
+
+
+def claim_groups(ids):
+    """Keep GitHub searches small, including when IDs are long reduction paths."""
+    group = []
+    for pid in ids:
+        if group and (len(group) == 6 or len(claim_query([*group, pid])) > CLAIM_QUERY_LIMIT):
+            yield group
+            group = []
+        group.append(pid)
+    if group:
+        yield group
+
+
 def search_claims(ids, read):
     """Find exact title IDs and explicit proof paths in PR descriptions."""
-    terms = " OR ".join(f'"{pid}"' for pid in ids)
     query = urllib.parse.urlencode({
-        "q": f"repo:{UPSTREAM} is:pr is:open ({terms}) in:title,body",
+        "q": claim_query(ids),
         "advanced_search": "true", "per_page": 100,
     })
     status, response = read(f"/search/issues?{query}")

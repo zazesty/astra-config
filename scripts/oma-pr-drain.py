@@ -253,6 +253,7 @@ def drain(items: list[dict], token: str, dry_run: bool, max_per_run: int) -> lis
         if st == 200 and isinstance(data, list) and len(data) > 0:
             pr = data[0]
             log(f"ALREADY_OPENED {pid} -> #{pr.get('number')} ({pr.get('state')})")
+            log("OMA_PUBLISHED " + json.dumps({"branch": pid, "files": item["files"]}))
             continue
         if st != 200 or not isinstance(data, list):
             log(f"RETRY_LATER {pid}: pulls lookup returned HTTP {st}")
@@ -313,6 +314,7 @@ def drain(items: list[dict], token: str, dry_run: bool, max_per_run: int) -> lis
         )
         if st == 201:
             log(f"OPENED {pid} -> #{pdata.get('number')} {pdata.get('html_url')}")
+            log("OMA_PUBLISHED " + json.dumps({"branch": pid, "files": item["files"]}))
             time.sleep(2.0)
             continue
         # Transient error (502/503/504/429/403/network)

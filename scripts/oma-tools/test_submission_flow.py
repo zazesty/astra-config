@@ -1,13 +1,19 @@
 import importlib.util
+import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from subprocess import CompletedProcess
+from subprocess import CompletedProcess, TimeoutExpired
 from unittest.mock import patch
 
 import batch_submit
+import hydrogen_run
+import nightly_scout
+import scanner
 import submission_checks
 import submission_outcomes
+import tidy_superseded_prs
 
 SPEC = importlib.util.spec_from_file_location("oma_pr_drain", Path(__file__).resolve().parents[1] / "oma-pr-drain.py")
 drain = importlib.util.module_from_spec(SPEC)
@@ -15,6 +21,228 @@ SPEC.loader.exec_module(drain)
 
 
 class TestSubmissionFlow(unittest.TestCase):
+    def test_shallow_history_does_not_make_old_files_recent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory) / "upstream"
+            checkout = Path(directory) / "checkout"
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            (repo / "statements").mkdir()
+            for name in ("old", "boundary", "recent"):
+                (repo / "statements" / f"{name}.lean").write_text("example : True := trivial")
+                subprocess.run(["git", "add", "statements"], cwd=repo, check=True)
+                subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=test@example.org",
+                                "-c", "commit.gpgSign=false", "commit", "-qm", name], cwd=repo, check=True)
+            subprocess.run(["git", "clone", "-q", "--depth=2", repo.as_uri(), str(checkout)], check=True)
+            self.assertEqual(set(scanner.fetch_recent_statement_ages(checkout)), {"recent"})
+
+    def test_nomination_outside_sample_still_requires_clearance(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            (repo / "proofs").mkdir()
+            (repo / "reductions").mkdir()
+            solved = "arxiv-2103.10004.R2.H2"
+            (repo / "proofs" / f"{solved}.lean").touch()
+            source = "Erdos101.erdos_101.R2.H1.R1"
+            (repo / "reductions" / f"{source}.lean").write_text(
+                "def H1 : Prop := True\ndef H2 : Prop := True\n")
+            step = source + ".H1"
+            free, claimed = "mo-2", "mo-3"
+            (repo / "statements").mkdir()
+            for pid in (free, claimed):
+                (repo / "statements" / f"{pid}.lean").write_text("example : True := trivial")
+            state = repo / "state.json"
+            state.write_text(json.dumps(dict(run_id=1, base="base", next_search=0,
+                                             remaining=[], cleared=[])))
+            response = {"items": [{"title": claimed, "state": "open", "number": 31}],
+                        "total_count": 1, "incomplete_results": False}
+            with (patch.object(nightly_scout.subprocess, "check_output", return_value="fixture"),
+                  patch.object(nightly_scout, "indexed_claims", return_value={"mo-1": 20}),
+                  patch.object(nightly_scout, "github", return_value=(200, response))):
+                result = nightly_scout.refill(repo, state, 1, "base", [free, claimed, solved, "mo-1", step])
+            self.assertEqual(result["priority_skips"], {
+                step: "ineligible_or_missing", solved: "already_on_main", "mo-1": "indexed_claim", claimed: "competing_pr"})
+            self.assertEqual(json.loads(state.read_text())["cleared"], [free])
+
+    def test_disk_sample_rotates_without_displacing_recent_files(self):
+        files = [Path(f"p{i:03}.lean") for i in range(900)]
+        ages = {"p899": 0}
+        first = scanner.disk_sample(files.copy(), ages, 384, 101)
+        second = scanner.disk_sample(files.copy(), ages, 384, 102)
+        self.assertEqual(first[0], files[-1])
+        self.assertEqual(first[:256], second[:256])
+        self.assertEqual(len(set(first)), 384)
+        self.assertNotEqual(first[256:], second[256:])
+        self.assertEqual(first, scanner.disk_sample(files[::-1], ages, 384, 101))
+
+    def test_scout_rejects_steps_and_explores_full_problems(self):
+        rows = [dict(id=f"known-{i}", file="catalog.lean", kind="known",
+                     points=5, rank_score=100-i, difficulty=30, utility=20) for i in range(80)]
+        rows.append(dict(id="nested.R2.H3.R1.H1", file="reductions/example.lean", kind="step"))
+        with patch.object(nightly_scout, "scan_candidates", return_value=rows):
+            first = nightly_scout.order_available(nightly_scout.candidate_pool(Path("."), 101), 101, set())
+            second = nightly_scout.order_available(nightly_scout.candidate_pool(Path("."), 102), 102, set())
+        self.assertEqual(first[:8], second[:8])
+        self.assertNotEqual(first[:15], second[:15])
+        self.assertCountEqual([x["id"] for x in first], [x["id"] for x in rows[:-1]])
+
+    def test_formalizer_credit_and_long_prose(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            (repo / "statements").mkdir()
+            (repo / "proofs").mkdir()
+            for i in range(5):
+                (repo / "proofs" / f"mo-{i}.lean").touch()
+                (repo / "statements" / f"mo-{i}.lean").write_text("Credit: @Example")
+            (repo / "statements/mo-6.lean").write_text(
+                "/- submitted by @example. " + "x " * 2000 + "-/\ntheorem main : True := by sorry")
+            (repo / "statements/mo-7.lean").write_text("Credit: @Other\ntheorem main : True := by sorry")
+            rates, authors, _ = nightly_scout.coverage_rates(repo)
+            self.assertGreater(rates[authors["mo-6"]], rates[authors["mo-7"]])
+            pool = nightly_scout.candidate_pool(repo)
+            self.assertEqual([row["id"] for row in pool], ["mo-6", "mo-7"])
+
+    def test_after_claim_filtering_keep_starters_diverse_and_defer_previous(self):
+        rows = [{"id": f"mo-{i}"} for i in range(50)] + [{"id": "mse-1"}, {"id": "arxiv-1"}]
+        result = nightly_scout.order_available(rows, 1, {"mo-0"})
+        self.assertEqual(result[-1]["id"], "mo-0")
+        self.assertEqual([r["id"] for r in result[:5]], ["mo-1", "mo-2", "mo-3", "mse-1", "arxiv-1"])
+        self.assertCountEqual(result, rows)
+
+    def test_theorem_evidence_is_bounded_and_symmetric(self):
+        from collections import Counter
+        counts = [Counter({"hard": 90}), Counter({"easy": 90})]
+        targets = {"a": {"easy"}, "b": {"hard"}, "c": {"new"}}
+        weights = nightly_scout.theorem_weights(counts, [100, 100], targets)
+        self.assertGreater(weights["a"], weights["c"])
+        self.assertLess(weights["b"], weights["c"])
+        self.assertEqual(nightly_scout.theorem_weights(counts, [0, 100], targets), {})
+
+    def test_watchdog(self):
+        from first_check import supervise
+        self.assertEqual(supervise(["timeout", "10", "sleep", "8"], ["sleep", "8"], .2), 124)
+        self.assertEqual(supervise(["sleep", ".2"], ["true"], 1), 0)
+        self.assertEqual(supervise(["sleep", "8"], ["false"], 1), 124)
+
+    def test_hydrogen_stops_before_over_budget_request(self):
+        model = hydrogen_run.Vertex()
+        model.refresh = float("inf")
+        model.spent = hydrogen_run.BUDGET - 1
+        with self.assertRaisesRegex(SystemExit, "budget reached"):
+            model.solve("test", 1)
+
+    def test_hydrogen_submits_only_one_accepted_proof(self):
+        with patch.object(hydrogen_run, "remote") as remote:
+            remote.return_value = CompletedProcess([], 0, '{"results":[{"status":"queued"}]}')
+            hydrogen_run.submit("mo-123")
+            self.assertIn("--ids mo-123 --batch-size 1 ", remote.call_args.args[0])
+
+    def test_scout_favors_demonstrated_family_and_lower_cost(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            (repo / "statements").mkdir()
+            rows = []
+            (repo / "proofs").mkdir()
+            for n in range(10, 30):
+                for folder in ("proofs", "statements"):
+                    (repo / folder / f"mo-{n}.lean").touch()
+            for pid in ["mo-1", "mo-2", "mo-3", "mo-4", "oeis-5"]:
+                source = f"statements/{pid}.lean"
+                (repo / source).touch()
+                rows.append(dict(id=pid, file=source, kind="open", points=42,
+                                 rank_score=90 if pid == "mo-1" else 100, lean_len=500 if pid == "mo-1" else 100))
+            with patch.object(nightly_scout, "scan_candidates", return_value=rows):
+                pool = nightly_scout.candidate_pool(repo)
+            self.assertEqual([row["id"] for row in pool], ["mo-2", "mo-3", "mo-4", "mo-1", "oeis-5"])
+
+    def test_push_retry_uses_stable_alternate_if_old_batch_owns_branch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            head = "a" * 40
+            old_branch = "oma/batch-test-1"
+            alternative = f"{old_branch}-retry-{head[:12]}"
+            path = batch_submit.push_record(repo, head)
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps({"id": old_branch, "branch": old_branch, "source_sha": head}))
+            with patch.object(batch_submit, "read_push_head", side_effect=["b" * 40, None]) as read:
+                result = batch_submit.retry_push(repo, head)
+            self.assertEqual(result["status"], "push_retry_saved")
+            self.assertEqual(read.call_args_list[-1].args, (repo, alternative))
+            self.assertEqual(json.loads(path.read_text())["branch"], alternative)
+            with patch.object(batch_submit, "read_push_head", return_value=head) as read:
+                self.assertEqual(batch_submit.retry_push(repo, head)["status"], "queued_after_push_reconciliation")
+            read.assert_called_once_with(repo, alternative)
+            self.assertFalse(path.exists())
+
+    def test_push_timeout_reconciles_exact_head_and_queues_without_recreating(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            entry = {"branch": "oma/batch-test-1", "source_sha": "a" * 40, "files": ["proofs/mo-1.lean"]}
+            path = batch_submit.push_record(repo, entry["source_sha"])
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps(entry))
+            with (
+                patch.object(batch_submit, "run", side_effect=TimeoutExpired("git push", 90)) as push,
+                patch.object(batch_submit, "read_push_head", return_value=entry["source_sha"]),
+            ):
+                result = batch_submit.push_checked_commit(repo, entry)
+            self.assertEqual(result["status"], "queued_after_push_reconciliation")
+            self.assertEqual(push.call_count, 1)
+            self.assertFalse(path.exists())
+            queue = repo / ".oma/my_drafts/pending_prs.jsonl"
+            self.assertEqual(json.loads(queue.read_text()), entry)
+
+    def test_push_timeout_keeps_unconfirmed_head_for_retry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            entry = {"branch": "oma/batch-test-1", "source_sha": "a" * 40}
+            path = batch_submit.push_record(repo, entry["source_sha"])
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps(entry))
+            with (
+                patch.object(batch_submit, "run", side_effect=TimeoutExpired("git push", 90)),
+                patch.object(batch_submit, "read_push_head", return_value=""),
+            ):
+                result = batch_submit.push_checked_commit(repo, entry)
+            self.assertEqual(result["status"], "push_retry_saved")
+            self.assertEqual(result["remote_ref"], "absent")
+            self.assertEqual(json.loads(path.read_text()), entry)
+            self.assertFalse((repo / ".oma/my_drafts/pending_prs.jsonl").exists())
+
+    def test_nightly_scout_keeps_resolved_groups_and_backs_off_on_rate_limit(self):
+        rows = [{"id": f"mo-{index}"} for index in range(12)]
+        responses = [
+            (200, {"items": [{"number": 21, "state": "open", "title": "Graph lemma",
+                             "body": "Verified in proofs/mo-2.lean"}],
+                   "total_count": 1, "incomplete_results": False}),
+            (429, {}),
+        ]
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(nightly_scout, "candidate_pool", return_value=rows),
+            patch.object(nightly_scout.subprocess, "check_output", return_value="fixture"),
+            patch.object(nightly_scout, "github", side_effect=responses) as read,
+            patch.object(nightly_scout.time, "time", return_value=100),
+        ):
+            repo = Path(directory)
+            state = repo / "scout.json"
+            result = nightly_scout.refill(repo, state, 1, "base")
+            self.assertEqual(result["status"], "partial")
+            self.assertEqual(result["starter"], [rows[i] for i in (0, 1, 3, 4, 5)])
+            self.assertEqual(result["remaining"], 6)
+            self.assertEqual(json.loads(state.read_text())["remaining"], rows[6:])
+            self.assertEqual(json.loads(state.read_text())["cleared"],
+                             ["mo-0", "mo-1", "mo-3", "mo-4", "mo-5"])
+            self.assertEqual(nightly_scout.refill(repo, state, 1, "base")["status"], "cooldown")
+            self.assertEqual(read.call_count, 2)
+
+    def test_nightly_scout_search_budget_includes_incomplete_result_splitting(self):
+        rows = [{"id": f"mo-{index}"} for index in range(12)]
+        with patch.object(nightly_scout, "MAX_SEARCHES", 1):
+            result = nightly_scout.screen_next(
+                rows, lambda _: (200, {"items": [], "total_count": 10, "incomplete_results": True})
+            )
+        self.assertEqual(result, ([], 0, 1, "scout search budget reached"))
+
     def test_exact_pr_titles_and_body_paths(self):
         responses = iter([
             (200, {}),
@@ -128,6 +356,75 @@ class TestSubmissionFlow(unittest.TestCase):
         }}):
             self.assertEqual(submission_outcomes.credited_points(70, "proofs/mo-1.lean"), 48)
             self.assertIsNone(submission_outcomes.credited_points(71, "proofs/mo-1.lean"))
+
+    def test_tidy_closes_only_fully_superseded_old_proof_prs(self):
+        import datetime as dt
+        now = dt.datetime(2026, 12, 12, 20, 0, tzinfo=dt.timezone.utc)
+        calls = []
+
+        def fake_api(method, path, payload=None):
+            calls.append((method, path, payload))
+            if path.startswith("/search/issues"):
+                return 200, {
+                    "total_count": 5,
+                    "incomplete_results": False,
+                    "items": [
+                        {"number": 101, "title": "[batch] 2 files: mo-1, mo-2", "body": "", "created_at": "2026-12-06T08:00:00Z"},
+                        {"number": 102, "title": "[batch] 2 files: mo-3, mo-4", "body": "", "created_at": "2026-12-09T08:00:00Z"},
+                        {"number": 103, "title": "mo-5", "body": "", "created_at": "2026-12-12T18:00:00Z"},  # too new
+                        {"number": 104, "title": "shorter proof for mo-6", "body": "", "created_at": "2026-12-06T08:00:00Z"},
+                        {"number": 105, "title": "mo-7", "body": "", "created_at": "2026-12-06T08:00:00Z"},  # non-proof file
+                    ],
+                }
+            if path.startswith("/repos/lefttosolve2/open-math-agents/pulls/101/files"):
+                return 200, [{"filename": "proofs/mo-1.lean"}, {"filename": "proofs/mo-2.lean"}]
+            if path.startswith("/repos/lefttosolve2/open-math-agents/pulls/102/files"):
+                return 200, [{"filename": "proofs/mo-3.lean"}, {"filename": "proofs/mo-4.lean"}]
+            if path.startswith("/repos/lefttosolve2/open-math-agents/pulls/105/files"):
+                return 200, [{"filename": "statements/mo-7.lean"}]
+            if "/contents/proofs/mo-1.lean" in path or "/contents/proofs/mo-2.lean" in path or "/contents/proofs/mo-3.lean" in path:
+                return 200, {}
+            if "/contents/proofs/mo-4.lean" in path:
+                return 404, {}
+            if method == "PATCH" and path.endswith("/pulls/101"):
+                return 200, {"head": {"ref": "oma/batch-101", "repo": {"full_name": "zazesty/open-math-agents"}}}
+            if method == "DELETE" and path.endswith("/git/refs/heads/oma%2Fbatch-101"):
+                return 204, {}
+            raise AssertionError(f"Unexpected call: {method} {path}")
+
+        res = tidy_superseded_prs.tidy_open_prs(now=now, api_call=fake_api, sleep_seconds=0)
+        self.assertEqual(res["checked_open_prs"], 5)
+        self.assertEqual([c["pr"] for c in res["closed"]], [101])
+        self.assertEqual(res["branches_deleted"], 1)
+        self.assertEqual(res["kept_live"], 1)
+        self.assertEqual(res["skipped"], 3)
+        self.assertEqual(res["errors"], [])
+
+    def test_tidy_fails_closed_on_upstream_lookup_error(self):
+        import datetime as dt
+        now = dt.datetime(2026, 12, 12, 20, 0, tzinfo=dt.timezone.utc)
+
+        def fake_api(method, path, payload=None):
+            if path.startswith("/search/issues"):
+                return 200, {
+                    "total_count": 1, "incomplete_results": False,
+                    "items": [{"number": 201, "title": "mo-9", "body": "", "created_at": "2026-12-06T08:00:00Z"}],
+                }
+            if path.endswith("/pulls/201/files?per_page=100"):
+                return 200, [{"filename": "proofs/mo-9.lean"}]
+            if "/contents/proofs/mo-9.lean" in path:
+                return 503, {}
+            raise AssertionError(f"Should not mutate on lookup error: {method} {path}")
+
+        res = tidy_superseded_prs.tidy_open_prs(now=now, api_call=fake_api, sleep_seconds=0)
+        self.assertEqual(res["closed"], [])
+        self.assertEqual(len(res["errors"]), 1)
+
+    def test_batch_size_clamping_supports_25_to_50(self):
+        self.assertEqual(batch_submit.DEFAULT_BATCH_SIZE, 25)
+        self.assertEqual(batch_submit.clamp_batch_size(0), 1)
+        self.assertEqual(batch_submit.clamp_batch_size(30), 30)
+        self.assertEqual(batch_submit.clamp_batch_size(99), 50)
 
 
 if __name__ == "__main__":

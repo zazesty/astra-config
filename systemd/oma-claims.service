@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh the OMA open proof claim index
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+UMask=0077
+TimeoutStartSec=290
+ExecStart=/usr/bin/python3 /root/astra-config/scripts/oma-tools/claim_index.py

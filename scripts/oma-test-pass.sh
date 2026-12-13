@@ -1,36 +1,51 @@
 #!/usr/bin/env bash
-# oma-test-pass.sh — Detached brief live test for Pure Neon Medium + Self-Kaizen.
+# oma-test-pass.sh — Detached live OMA solver test.
 #
 # Self-detaches into a transient systemd unit via systemd-run if invoked from
 # an interactive shell/CLI (so SSH drops or CLI exits cannot kill the run or
 # drop its completion callback).
 #
 # Usage:
-#   oma-test-pass.sh [--minutes 25] [--notify-hermes]
+#   oma-test-pass.sh [--minutes 25] [--solver agy|agy-gcp|codex|hydrogen] [--require-preflight] [--notify-hermes]
 set -euo pipefail
 
 ACTIVE_MIN=25
+SOLVER=agy
 NOTIFY_HERMES=0
+REQUIRE_PREFLIGHT=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --minutes) ACTIVE_MIN="$2"; shift 2 ;;
+        --solver) SOLVER="$2"; shift 2 ;;
+        --require-preflight) REQUIRE_PREFLIGHT=1; shift ;;
         --notify-hermes) NOTIFY_HERMES=1; shift ;;
         *) echo "Unknown arg: $1" >&2; exit 2 ;;
     esac
 done
+case "$SOLVER" in
+    hydrogen) MODEL=gemini-4-hydrogen; MODEL_CREDIT="Gemini 4 Hydrogen High"; AGENT_CREDIT=astra; REQUIRE_PREFLIGHT=1 ;;
+    agy|agy-gcp) MODEL=gemini-4-neon-medium; MODEL_CREDIT="Gemini 4 Neon"; AGENT_CREDIT=antigravity ;;
+    codex) MODEL=gpt-6.2-sol; MODEL_CREDIT="GPT-6.2 Sol"; AGENT_CREDIT=codex ;;
+    *) echo "Unsupported OMA solver: $SOLVER" >&2; exit 2 ;;
+esac
 
 # Self-detach into systemd if not already inside a systemd unit
 if [ -z "${INVOCATION_ID:-}" ]; then
     UNIT="oma-test-pass-$(date +%Y%m%d-%H%M%S)"
-    ARGS=(--minutes "$ACTIVE_MIN")
+    ARGS=(--minutes "$ACTIVE_MIN" --solver "$SOLVER")
+    if [ "$REQUIRE_PREFLIGHT" -eq 1 ]; then
+        ARGS+=(--require-preflight)
+    fi
     if [ "$NOTIFY_HERMES" -eq 1 ]; then
         ARGS+=(--notify-hermes)
     fi
     systemd-run \
         --unit="$UNIT" \
-        --description="Detached OMA ${ACTIVE_MIN}m Pure Neon + Kaizen live test" \
+        --description="Detached OMA ${ACTIVE_MIN}m $SOLVER live test" \
         --property=TimeoutStartSec=infinity \
+        --property=RuntimeDirectory="$UNIT" \
+        --property=RuntimeDirectoryMode=0700 \
         --collect \
         /bin/bash /root/astra-config/scripts/oma-test-pass.sh "${ARGS[@]}"
     echo "Detached as systemd unit: $UNIT (check: systemctl status $UNIT)"
@@ -57,98 +72,33 @@ if ! flock -n 9; then
 fi
 
 echo "================================================================"
-echo "[$(date -Is)] Starting detached ${ACTIVE_MIN}m Pure Neon + Kaizen test (log=$LOG)"
+echo "[$(date -Is)] Starting detached ${ACTIVE_MIN}m $SOLVER test ($MODEL, log=$LOG)"
 
 VM_STARTED=0
-AGY_RC=1
-BASE_RANK=""
-BASE_PTS=""
-
-# Snapshot baseline leaderboard score/rank before the run so we only report
-# live score/rank if they actually updated before the Hermes message fires.
-read -r BASE_RANK BASE_PTS < <(/usr/bin/python3 - <<'PY' 2>/dev/null || echo " "
-import re, urllib.request
-try:
-    req = urllib.request.Request(
-        "https://lefttosolve.com/contributors",
-        headers={"User-Agent": "astra-oma-test-pass"},
-    )
-    html = urllib.request.urlopen(req, timeout=15).read().decode("utf-8", errors="replace")
-    m = re.search(
-        r'\\?"rank\\?"\s*:\s*(\d+)\s*,\s*\\?"handle\\?"\s*:\s*\\?"zazesty\\?".*?\\?"points\\?"\s*:\s*(\d+)',
-        html,
-        re.I | re.S,
-    )
-    if m:
-        print(m.group(1), m.group(2))
-except Exception:
-    pass
-PY
-) || true
-
+VM_OWNED=0
+SOLVER_RC=1
+TEMP_SOLVER_DIR=""
 send_hermes_result() {
-    if [ "$NOTIFY_HERMES" -ne 1 ]; then
-        return 0
+    if [ "$NOTIFY_HERMES" -eq 1 ]; then
+        /usr/bin/python3 "$(dirname "$0")/oma-tools/validation_recap.py" "$LOG" "$SOLVER_RC" || true
     fi
-    /usr/bin/python3 - "$LOG" "$AGY_RC" "${BASE_RANK:-}" "${BASE_PTS:-}" <<'PY' || true
-import re, sys, urllib.request
-from pathlib import Path
-
-log_path = Path(sys.argv[1])
-agy_rc = int(sys.argv[2])
-base_rank = sys.argv[3].strip()
-base_pts = sys.argv[4].strip()
-text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
-
-m_sum = re.search(r"SUMMARY:\s*total_solved=(\d+)\s+total_pts=(\d+)\s*\|\s*(.+)$", text, re.M)
-has_traceback = "Traceback (most recent call last)" in text
-has_ssh_err = "ERROR: SSH to lean-dev did not come up" in text
-
-success = (agy_rc in (0, 3)) and (not has_traceback) and (not has_ssh_err) and (m_sum is not None or agy_rc == 0)
-
-rank, points, solved_total = None, None, None
-try:
-    req = urllib.request.Request(
-        "https://lefttosolve.com/contributors",
-        headers={"User-Agent": "astra-oma-test-pass"},
-    )
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        html = resp.read().decode("utf-8", errors="replace")
-    m = re.search(
-        r'\\?"rank\\?"\s*:\s*(\d+)\s*,\s*\\?"handle\\?"\s*:\s*\\?"zazesty\\?".*?\\?"points\\?"\s*:\s*(\d+)\s*,\s*\\?"solved\\?"\s*:\s*(\d+)',
-        html,
-        re.I | re.S,
-    )
-    if m:
-        rank, points, solved_total = m.group(1), m.group(2), m.group(3)
-except Exception as e:
-    print(f"[hermes] leaderboard fetch error: {e}", flush=True)
-
-# Only include score/rank if they actually updated since the start of the run
-score_updated = bool(rank and points and (rank != base_rank or points != base_pts))
-score_suffix = f" | new score {points} pts (rank {rank}/500)" if score_updated else ""
-
-if success and m_sum:
-    n_solved, detail = int(m_sum.group(1)), m_sum.group(3).strip()
-    est_pts = n_solved * 32
-    pts_str = f" (est. ~{est_pts} pts)" if n_solved > 0 else ""
-    msg = f"OMA test done: +{n_solved} proofs{pts_str} | {detail}{score_suffix}. Ready for tonight."
-elif success:
-    pr_urls = sorted(set(re.findall(r"https://github\.com/lefttosolve2/open-math-agents/pull/\d+", text)))
-    msg = f"OMA test done ({len(pr_urls)} PRs in log, no SUMMARY line){score_suffix}. Check {log_path.name}."
-else:
-    msg = f"OMA test failed (rc={agy_rc}){score_suffix}. Check {log_path.name}."
-
-sys.path.insert(0, "/root/astra-config/budget-bot")
-from budget_bot.photon_asks import send_photon_text
-ok, detail = send_photon_text(msg)
-print(f"[hermes] sent={ok} detail={detail} msg={msg!r}", flush=True)
-PY
 }
 
 cleanup() {
     local rc=$?
     if [ "$VM_STARTED" -eq 1 ]; then
+        if [ -n "${SCOUT_RUN_ID:-}" ]; then
+            log_oma_timing "$VM_NAME"
+        fi
+        if [ "$REQUIRE_PREFLIGHT" -eq 1 ]; then
+            local events="$LOG.events.jsonl"
+            if scp -q -o ConnectTimeout=10 -o BatchMode=yes \
+                "$VM_NAME:~/open-math-agents/.oma/my_drafts/submission-events.jsonl" "$events.tmp" 2>/dev/null; then
+                mv -f "$events.tmp" "$events"
+            else
+                rm -f "$events.tmp"
+            fi
+        fi
         local pulled="$LOG_DIR/pulled_pending_prs.jsonl"
         rm -f "$pulled"
         if scp -q -o ConnectTimeout=10 -o BatchMode=yes \
@@ -163,20 +113,35 @@ cleanup() {
             rm -f "$pulled"
         fi
     fi
-    echo "[$(date -Is)] Cleanup triggered (exit=$rc, agy_rc=$AGY_RC); deallocating $VM_NAME..."
-    if ! az vm deallocate --name "$VM_NAME" --resource-group "$VM_RG" >/dev/null 2>&1; then
-        az vm deallocate --name "$VM_NAME" --resource-group "$VM_RG" --no-wait >/dev/null 2>&1 || true
+    if [ "$VM_OWNED" -eq 1 ]; then
+        echo "[$(date -Is)] Cleanup triggered (exit=$rc, solver_rc=$SOLVER_RC); deallocating $VM_NAME..."
+        if ! timeout 120s az vm deallocate --name "$VM_NAME" --resource-group "$VM_RG" >/dev/null 2>&1; then
+            timeout 20s az vm deallocate --name "$VM_NAME" --resource-group "$VM_RG" --no-wait >/dev/null 2>&1 || true
+        fi
+        power=$(timeout 20s az vm get-instance-view -g "$VM_RG" -n "$VM_NAME" \
+            --query 'instanceView.statuses[?starts_with(code, `PowerState/`)].code | [0]' -o tsv 2>/dev/null || true)
+        echo "[$(date -Is)] $VM_NAME power after cleanup: ${power:-unconfirmed}"
+        /usr/bin/python3 "$DRAIN_SCRIPT" || true
     fi
-    echo "[$(date -Is)] Deallocate complete. Running immediate off-VM PR drain..."
-    /usr/bin/python3 "$DRAIN_SCRIPT" || true
     echo "[$(date -Is)] Sending Hermes completion message..."
     send_hermes_result
+    if [ -n "$TEMP_SOLVER_DIR" ]; then
+        rmdir -- "$TEMP_SOLVER_DIR" 2>/dev/null || true
+    fi
     echo "[$(date -Is)] Detached test pass finished."
 }
 trap cleanup EXIT
+trap 'exit 143' TERM INT
 
+power=$(timeout 30s az vm get-instance-view -g "$VM_RG" -n "$VM_NAME" \
+    --query 'instanceView.statuses[?starts_with(code, `PowerState/`)].code | [0]' -o tsv)
+if [ "$power" != PowerState/deallocated ]; then
+    echo "[$(date -Is)] Refusing to claim $VM_NAME in state $power."
+    exit 1
+fi
+VM_OWNED=1
 echo "[$(date -Is)] Booting Azure VM $VM_NAME ($VM_RG)..."
-az vm start --name "$VM_NAME" --resource-group "$VM_RG" >/dev/null
+timeout 180s az vm start --name "$VM_NAME" --resource-group "$VM_RG" >/dev/null
 VM_STARTED=1
 
 SSH_OK=0
@@ -229,6 +194,19 @@ fi
 echo "[sync] HEAD=$(git log -1 --format='%h %ci %s') git_size=$(du -sh .git | awk '{print $1}')"
 SYNC_EOF
 
+source "$(dirname "$0")/oma-tools/nightly-scout.sh"
+prepare_oma_scout "$VM_NAME"
+if [ "$REQUIRE_PREFLIGHT" -eq 1 ]; then
+    if [ "$OMA_WARMUP_OK" -ne 1 ] || ! python3 -c '
+import json, sys
+scout = json.load(sys.stdin)
+sys.exit(0 if scout["status"] == "ok" and scout["starter"] else 1)
+' <<<"$SCOUT_SHORTLIST"; then
+        echo "[$(date -Is)] Scout or Lean warmup failed the required preflight."
+        exit 1
+    fi
+fi
+
 START_EPOCH=$(date +%s)
 WRAP_EPOCH=$((START_EPOCH + ACTIVE_MIN * 60))
 WRAP_TIME=$(date -d "@$WRAP_EPOCH" "+%H:%M %Z")
@@ -238,14 +216,13 @@ OUTER_MIN=$((ACTIVE_MIN + 25))
 
 read -r -d '' PROMPT <<EOF || true
 Work on lean-dev (via ssh lean-dev) in ~/open-math-agents (already freshly synced to upstream/main).
-This is a brief ${ACTIVE_MIN}-minute live test of our Pure Neon Medium + Self-Kaizen nightly setup.
+This is a ${ACTIVE_MIN}-minute live OMA publishing benchmark using $SOLVER with $MODEL. Do the proof work yourself through SSH on lean-dev. Keep the solver working until the wrap-up time shown below.
 
 1. **Orientation (<1 min):** Read \`~/oma-kaizen/PLAYBOOK.md\` and \`~/oma-kaizen/tools/\` on lean-dev.
 
 2. **Fast High-Yield Solving (until ${WRAP_TIME}):**
-   - Scout freshly merged community \`statements/*\` (short, 0 open PRs on \`lefttosolve2/open-math-agents\`, absent on \`upstream/main\`), \`known\` theorems, or \`reductions/*\` steps. Skip famous open conjectures and stale \`oeis-a*\` brick walls immediately.
-   - Draft and check proofs in parallel with \`tools/oma.sh check <id>\` (truncate output to last 40 lines). Cap any stubborn target at ~6 min.
-   - Back up every \`ACCEPTED\` proof to \`.oma/my_drafts/<id>.lean\`. Submit verified proofs in **FIFO batches of 3–8 files (~5 ideal)** (grouping by family is fine if already ready together, but never hold finished proofs waiting for a match; branch off \`upstream/main\` as \`oma/batch-${TODAY//-/}-test-<n>\`, title \`[batch] N files: id1, id2, ...\`, push to \`origin\`, open PRs SERIALLY with 1–2s spacing crediting \`@zazesty\`, \`Agent: antigravity\`, \`Model: Gemini 4 Neon\`). If \`POST /pulls\` hits 502/504/429 after 2–3 retries, queue to \`.oma/my_drafts/pending_prs.jsonl\` so zaz-astra drains it off-VM.
+$(oma_scout_guidance)
+   - Submit verified proofs in **FIFO batches of 3–8 files (~5 ideal)** with \`OMA_USE_CHECKER_CGROUP=1 python3 ~/.local/share/astra-oma/batch_submit.py --ids ID1,ID2,... --batch-size 8 --agent "$AGENT_CREDIT" --model "$MODEL_CREDIT"\`. Run the submitter on main after any active checker finishes. It rechecks competition before opening the PR and can queue a pushed batch for off-VM screening.
 
 3. **Wrap-Up & Self-Kaizen (at ${WRAP_TIME}, ~10 min):**
    - Reset \`~/open-math-agents\` cleanly to \`main\` (\`git clean -fd proofs/\`).
@@ -257,14 +234,33 @@ This is a brief ${ACTIVE_MIN}-minute live test of our Pure Neon Medium + Self-Ka
    \`SUMMARY: total_solved=<N> total_pts=<P> | prs=<K> | kaizen=<1-line summary>\`
 EOF
 
-echo "[$(date -Is)] Launching agy (gemini-4-neon-medium, wrap-up+kaizen cue at $WRAP_TIME, print-timeout ${PRINT_MIN}m)..."
+echo "[$(date -Is)] Launching $SOLVER ($MODEL, wrap-up+kaizen cue at $WRAP_TIME, run budget ${PRINT_MIN}m)..."
 set +e
-timeout "${OUTER_MIN}m" /root/astra-config/scripts/agy-wrapper.sh \
-    -p "$PROMPT" \
-    --model gemini-4-neon-medium \
-    --print-timeout "${PRINT_MIN}m" \
-    --output-format text
-AGY_RC=$?
+if [ "$SOLVER" = hydrogen ]; then
+    run_oma_solver timeout --kill-after=20s "${OUTER_MIN}m" python3 -u "$(dirname "$0")/oma-tools/hydrogen_run.py" \
+        "$SCOUT_RUN_ID" "$WRAP_EPOCH" <<<"$SCOUT_SHORTLIST"
+    SOLVER_RC=$?
+elif [ "$SOLVER" = codex ]; then
+    solver_dir="${RUNTIME_DIRECTORY:-}"
+    if [ -z "$solver_dir" ]; then
+        TEMP_SOLVER_DIR=$(mktemp -d /tmp/oma-codex-solver.XXXXXX)
+        solver_dir="$TEMP_SOLVER_DIR"
+    fi
+    run_oma_solver timeout --kill-after=12s "${PRINT_MIN}m" /root/astra-config/scripts/codex-wrapper.sh exec \
+        --model "$MODEL" --ephemeral --ignore-user-config --skip-git-repo-check \
+        --cd "$solver_dir" --sandbox workspace-write --color never --enable shell_tool \
+        -c 'approval_policy="never"' -c 'sandbox_workspace_write.network_access=true' \
+        -c 'model_reasoning_effort="medium"' - <<<"$PROMPT"
+    SOLVER_RC=$?
+else
+    launcher=/root/astra-config/scripts/agy-wrapper.sh
+    if [ "$SOLVER" = agy-gcp ]; then
+        launcher=/usr/local/bin/agy-gcp
+    fi
+    run_oma_solver timeout "${OUTER_MIN}m" "$launcher" \
+        -p "$PROMPT" --model "$MODEL" --print-timeout "${PRINT_MIN}m" --output-format text
+    SOLVER_RC=$?
+fi
 set -e
-echo "[$(date -Is)] agy exited with code $AGY_RC."
-exit "$AGY_RC"
+echo "[$(date -Is)] $SOLVER exited with code $SOLVER_RC."
+exit "$SOLVER_RC"

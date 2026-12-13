@@ -39,6 +39,9 @@ DRAIN_SCRIPT="/root/astra-config/scripts/oma-pr-drain.py"
 cleanup() {
     local rc=$?
     if [ "$VM_STARTED" -eq 1 ]; then
+        if [ -n "${SCOUT_RUN_ID:-}" ]; then
+            log_oma_timing "$VM_NAME"
+        fi
         local pulled="$LOG_DIR/pulled_pending_prs.jsonl"
         local events="$LOG_DIR/pulled_submission_events.jsonl"
         if scp -q -o ConnectTimeout=10 -o BatchMode=yes \
@@ -145,8 +148,8 @@ else
     # Prune old local oma/* branches so .git/shallow and packs never bloat
     git branch --list 'oma/*' | xargs -r git branch -D >/dev/null 2>&1 || true
     GIT_KB=$(du -sk .git | awk '{print $1}')
-    if [ "${GIT_KB:-0}" -gt 3000000 ]; then
-        echo "[sync] .git size ${GIT_KB}KB > 3.0GB; triggering auto-reclone."
+    if [ "${GIT_KB:-0}" -gt 1500000 ]; then
+        echo "[sync] .git size ${GIT_KB}KB > 1.5GB; triggering auto-reclone."
         reclone_shallow
     elif ! timeout 480 git fetch --depth=20 upstream main --no-tags; then
         echo "[sync] Shallow fetch failed/timed out; triggering auto-reclone."
@@ -159,14 +162,8 @@ cd ~/open-math-agents
 echo "[sync] HEAD=$(git log -1 --format='%h %ci %s') git_size=$(du -sh .git | awk '{print $1}')"
 SYNC_EOF
 
-# Install the session's proof-only pre-push guard on the scheduled VM.
-ssh -o ConnectTimeout=10 -o BatchMode=yes "$VM_NAME" 'mkdir -p ~/.local/share/astra-oma'
-scp -q -o ConnectTimeout=10 -o BatchMode=yes \
-    "$(dirname "$0")/oma-tools/proof_presubmit.py" \
-    "$(dirname "$0")/oma-tools/batch_submit.py" \
-    "$(dirname "$0")/oma-tools/submission_checks.py" "$VM_NAME:.local/share/astra-oma/"
-ssh -o ConnectTimeout=10 -o BatchMode=yes "$VM_NAME" \
-    'cd ~/open-math-agents && python3 ~/.local/share/astra-oma/proof_presubmit.py install'
+source "$(dirname "$0")/oma-tools/nightly-scout.sh"
+prepare_oma_scout "$VM_NAME"
 
 START_EPOCH=$(date +%s)
 WRAP_EPOCH=$((START_EPOCH + 5400)) # +1.5h (90m) active problem-solving
@@ -180,11 +177,9 @@ You are running an autonomous nightly high-yield OMA session on Gemini 4 Neon Me
 1. **Orientation (<2 min):** Read \`~/oma-kaizen/PLAYBOOK.md\`, check the last 5 lines of \`~/oma-kaizen/METRICS.jsonl\`, and inspect \`~/oma-kaizen/tools/\` on lean-dev. Use (and improve) the tools and veins that actually produce verified proofs.
 
 2. **Adaptive Scouting & Solving (until ${WRAP_TIME}):**
-   - Maximize **verified leaderboard points per minute** (Scoring v2: fresh community \`statements/*\`, tractable \`known\` theorems, and \`reductions/*\` steps — skip famous open conjectures like Ryser/Reed/Erdős/Collatz/ZFC-independent brick walls in seconds).
-   - Run \`~/oma-kaizen/tools/scout_clean.py\` on lean-dev before drafting community statements. It filters by statement size, formalizer, existing proofs and drafts, and searches GitHub across open PR titles for each candidate. Use output from the current scout invocation. If it returns a partial list, use the checked candidates and defer the rest. While a lookup is unavailable, keep processing drafts already verified. Re-sync \`git fetch --depth=50 upstream main --no-tags && git reset --hard upstream/main\` mid-session if fresh veins dry up, then rerun scouting.
-   - Run \`~/oma-kaizen/tools/check_batch.sh <id1> <id2> ...\` to check candidate proofs. It uses the upstream Lean checker and records acceptance receipts during the first check. Cap single stubborn targets at ~10–12 min / 3 strategies before moving on.
+$(oma_scout_guidance)
    - The pre-push hook accepts proof-only batches and rechecks any proof whose receipt is missing or stale. Fix or remove blocked proofs before retrying the batch.
-   - Submit verified proofs in FIFO batches of **3–8 files (~5 ideal)** using \`OMA_USE_CHECKER_CGROUP=1 python3 ~/.local/share/astra-oma/batch_submit.py --ids ID1,ID2,... --batch-size 8 --model "Gemini 4 Neon"\` on lean-dev. Pass only a ready batch. Run it on main after any active checker finishes and never overlap submissions. The helper pushes, rechecks competition immediately before opening the PR, and queues unavailable checks or contested batches for off-VM pruning. Keep working through later candidates while a batch is queued.
+   - Submit verified proofs in FIFO batches of **20–30 files (~25 ideal; flush roughly every 25–30 min and at wrap-up)** using \`OMA_USE_CHECKER_CGROUP=1 python3 ~/.local/share/astra-oma/batch_submit.py --ids ID1,ID2,... --batch-size 30 --model "Gemini 4 Neon"\` on lean-dev. Pass only a ready batch. Run it on main after any active checker finishes and never overlap submissions. The helper pushes, rechecks competition immediately before opening the PR, and queues unavailable checks or contested batches for off-VM pruning. Keep working through later candidates while a batch is queued.
 
 3. **Wrap-Up & Mandatory Self-Kaizen (starting at ${WRAP_TIME}, ~20–25 min):**
    - Finish/push/queue any in-progress verified proofs and reset \`~/open-math-agents\` cleanly to \`main\` (\`git clean -fd proofs/\`).
@@ -199,7 +194,7 @@ EOF
 
 echo "[$(date -Is)] Launching agy (gemini-4-neon-medium, wrap-up+kaizen cue at $WRAP_TIME, print-timeout 1h55m)..."
 set +e
-timeout 130m /root/astra-config/scripts/agy-wrapper.sh \
+run_oma_solver timeout 130m /root/astra-config/scripts/agy-wrapper.sh \
     -p "$PROMPT" \
     --model gemini-4-neon-medium \
     --print-timeout 1h55m \
@@ -207,3 +202,5 @@ timeout 130m /root/astra-config/scripts/agy-wrapper.sh \
 AGY_RC=$?
 set -e
 echo "[$(date -Is)] agy exited with code $AGY_RC."
+
+exit "$AGY_RC"

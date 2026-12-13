@@ -1,26 +1,37 @@
 # oma-tools — Durable Left to Solve / Open Math Agents Toolkit
 
-Reusable, zero-dependency Python toolkit synced to `lean-dev:~/oma-tools/` before every nightly run (and runnable manually anytime `lean-dev` is up).
+The scheduled and short runs copy the checker, scout and submission helpers to `lean-dev:~/.local/share/astra-oma/` before solving.
+
+## Nightly recovery checks
+
+- Only full problems qualify. The scout favors community statements using the fraction of each formalizer’s statements already proved (falling back to the source family) on the pinned checkout, freshness, difficulty and statement size. A neutral prior dampens small samples. Size approximates check cost. The scout compares Lean terms in proved and unproved statements, then diversifies the first eight after filtering indexed claims. Random exploration starts in the reserve. Recent starter lists from runs with zero acceptances move behind new candidates for seven days. Live competition clearance still applies.
+- `first_check.py` supervises the solver process group from launch, after VM sync and checker warmup. A fresh batch check for this run must start within 300 seconds. A cached receipt, preflight warmup or draft alone cannot satisfy the deadline. Missing confirmation stops the solver with exit 124 and leaves the outer cleanup trap responsible for deallocation and queue reconciliation.
+- Measure distinct published proof files over solver wall time including wrap-up. Count opened PRs and confirmed drain results after screening. A pending branch contributes nothing until opened. The recovery target is 63 files per hour. Credited leaderboard points are tracked separately.
 
 ## Modules
 
 - **`scoring.py`** — Exact port of `lefttosolve2/open-math-agents` `lib/points.ts` (Scoring v2: `D^1.5`, curated Utility `U`, `open` 1.5× multiplier) plus tier-aware tractability ranking.
 - **`scanner.py`** — Deterministic scanner across `data/catalog.json` and `data/statements.json` (+ `extra*.json[.gz]`). Filters out solved proofs, `status_overrides.json`, `placeholders.json`, active upstream PRs, and recently failed targets in `.oma/my_drafts/attempt_cache.json`.
+- **`nightly_scout.py`** — Prepares the scheduled and short runs' starter and reserve targets. It bounds the disk scan and shares the submitter's title and proof-path competition checks.
+- **`claim_index.py`** — On zaz-astra, `oma-claims.timer` refreshes GitHub PR changes every ten minutes and reconciles all open PRs weekly. SQLite checkpoints and the atomic snapshot live under `~/.local/state/oma-nightly/`. At preflight, the VM receives the snapshot of title IDs and explicit proof paths. Matches exclude candidates. Missing, malformed or two-hour-old snapshots fall back to live checks. Every remaining candidate still requires live clearance.
 - **`prepass.py`** — Zero-token Lean 4 tactic pre-pass (`simp`, `omega`, `linarith`, `norm_num`, `ring`, `decide`, `tauto`, `positivity`, `nlinarith`, `aesop`, plus quick `OMA.disproof` for `open` targets) checked directly with `tools/oma.sh check`.
-- **`batch_submit.py`** — FIFO proof batch submitter. It screens candidates against upstream before pushing and again before opening the PR. The off-VM drainer screens queued batches and, if necessary, publishes a subset branch using the original checked blobs.
+- **`batch_submit.py`** — FIFO proof batch submitter (default 25 files, cap 50, to minimize upstream's 1-batch-per-author-per-pass wait). It screens candidates against upstream before pushing and again before opening the PR. The off-VM drainer screens queued batches and, if necessary, publishes a subset branch using the original checked blobs.
+  After a push error, the submitter compares the fork ref with the intended commit. Matching heads go to the drainer. The VM keeps other commits in `.oma/my_drafts/pending_pushes/`; use `batch_submit.py --retry-push <sha>` from main to retry the exact commit.
+- **`tidy_superseded_prs.py`** — Daily PR/branch cleaner wired into `post_run_report.py` (`oma-post-run.timer`). Closes open proof-only PRs (≥6h old, non-replacement) whose files are all verified on live `upstream/main` and deletes their fork branches.
 - **`submission_outcomes.py`** — Logs a rolling 14-day view of submissions, merges, credited points, merge delay and observed superseded proofs from the 08:00 post-run service.
 - **`proof_presubmit.py`** — The nightly batch checker records the upstream accepted verdict against the checked Git base and proof blob during its first successful pass. For `oma/*` pushes from the nightly VM, its pre-push hook enforces a proof-only diff and checks missing or stale receipts. The nightly startup installs the hook and preserves an existing repository-local pre-push hook. On lean-dev, numbered proof deadlines run Lean in a collected transient systemd service under the existing VM user, with control-group cleanup and a five-second stop grace.
+  Preflight warms the checker with a bounded check of a merged proof. The run log records `OMA_TIMING` with the first actual Lean check and acceptance, counts of distinct targets, and repeat checks.
 - **`orchestrate.py`** — Runs on `zaz-astra`: syncs tools to `lean-dev`, executes Phase 1 (zero-token pre-pass) → Phase 2 (Sweep 1: Vertex Hydrogen via `agy-gcp` in fresh per-target context windows) → Phase 3 (Sweep 2: AI Pro Neon Medium via `agy-wrapper.sh` escalated to `>= 35 pt` targets).
 
 ## Evaluator on zaz-astra
 
-The scheduled reviewer uses [`../oma_proof_history.py`](../oma_proof_history.py) to inspect proof changes on a full-history, blob-filtered copy of upstream `main`. The evaluator resolves each matching commit to its GitHub account and supplies the verdict, pinned Lean excerpts, and current vote evidence to Codex. The helper also supports direct inspection:
+The scheduled reviewer uses [`../oma_proof_history.py`](../oma_proof_history.py) to inspect proof changes on a full-history, blob-filtered copy of upstream `main`. The evaluator batches GitHub account lookups for exact commit IDs and supplies the verdict, pinned Lean excerpts, and current vote evidence to Codex. An unmapped commit author keeps the review's independence unresolved. The helper also supports direct inspection:
 
 ```bash
 python3 /root/astra-config/scripts/oma_proof_history.py --refresh oeis-a289761
 ```
 
-A shallow clone cannot establish that an earlier author had no involvement. The evaluator keeps review evidence local when it cannot verify independence. The mirror can be rebuilt from GitHub using `git clone --bare --single-branch --branch main --no-tags --filter=blob:none` followed by `git commit-graph write --reachable --changed-paths` inside the bare repository. The default path is `/var/lib/oma-proof-history/main.git`.
+The evaluator keeps review evidence local when it cannot verify independence. `oma-proof-history.service` prepares `/var/lib/oma-proof-history/main.git` before the scheduled evaluator runs. It bootstraps a full-history, blob-filtered clone when missing. Refreshes index the fetched revision before advancing the mirror's main ref. Complete cached histories can be reused across fast-forwards after a full-history check for changes to the exact path. To fill a cold path cache during maintenance, use `oma_proof_history.py --cache-directory /var/lib/oma-eval/http-cache --history-timeout 240 PROBLEM_ID`.
 
 The evaluator checks vote readiness separately from mathematical evidence. It applies the latest commands, distinct confirmation and objection eligibility rules, holds, and maintainer routing. Run a local check for a GitHub issue with `python3 /root/astra-config/scripts/oma-eval.py --check-readiness ISSUE_NUMBER`. A confirmable status means the review procedure has room for an eligible reviewer. The finding still needs independent human assessment.
 
