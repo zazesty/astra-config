@@ -14,6 +14,12 @@ OUTPUT_LIMIT = 6144
 # Global on-demand USD per million tokens. Reserve above input list price,
 # count reasoning as output, and leave room for the preliminary model probe.
 BUDGET = 14_900_000
+try:  # Never exceed what the shared Vertex hard cap still allows.
+    sys.path.insert(0, __import__("os").path.dirname(__file__))
+    import vertex_spend_guard
+    BUDGET = min(BUDGET, int(max(0, vertex_spend_guard.remaining()[2] - 0.5) * 1e6))
+except Exception as exc:  # noqa: BLE001 - fail closed
+    raise SystemExit(f"Vertex hard cap unavailable: {exc}")
 
 
 class Vertex:

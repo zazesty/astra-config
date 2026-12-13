@@ -122,6 +122,15 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 143' TERM INT
 
+VERTEX_GUARD=(python3 -u "$(dirname "$0")/oma-tools/vertex_spend_guard.py")
+if [ "$SOLVER" = agy-gcp ] || [ "$SOLVER" = hydrogen ]; then
+    # Do not boot the VM unless the GCP hard cap leaves room for a useful run.
+    if ! "${VERTEX_GUARD[@]}" check 3; then
+        echo "[$(date -Is)] Vertex hard cap leaves too little for a $SOLVER run; not booting."
+        exit 75
+    fi
+fi
+
 power=$(timeout 30s az vm get-instance-view -g "$VM_RG" -n "$VM_NAME" \
     --query 'instanceView.statuses[?starts_with(code, `PowerState/`)].code | [0]' -o tsv)
 if [ "$power" != PowerState/deallocated ]; then
@@ -241,11 +250,11 @@ elif [ "$SOLVER" = codex ]; then
         -c 'model_reasoning_effort="medium"' - <<<"$PROMPT"
     SOLVER_RC=$?
 else
-    launcher=/root/astra-config/scripts/agy-wrapper.sh
+    launcher=(/root/astra-config/scripts/agy-wrapper.sh)
     if [ "$SOLVER" = agy-gcp ]; then
-        launcher=/usr/local/bin/agy-gcp
+        launcher=("${VERTEX_GUARD[@]}" run -- /usr/local/bin/agy-gcp)
     fi
-    run_oma_solver timeout "${OUTER_MIN}m" "$launcher" \
+    run_oma_solver timeout "${OUTER_MIN}m" "${launcher[@]}" \
         -p "$PROMPT" --model "$MODEL" --print-timeout "${PRINT_MIN}m" --output-format text
     SOLVER_RC=$?
 fi
