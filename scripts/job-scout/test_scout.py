@@ -282,7 +282,7 @@ check("Aerotek setup uses named recruiter + direct phone",
 check("Aerotek warm lead uses named recruiter + direct phone",
       "Joseline Estrada" in aero_warm["title"] and aero_warm["phone"] == "510-394-8211" and "Hi Joseline," in aero_warm["script"])
 
-# 2. Weekday (2..6 items, <=60m, no 1/day call cap) vs Weekend (0 calls/warm)
+# 2. Weekday (2..7 items, <=60m, no 1/day call cap) vs Weekend (0 calls/warm)
 fake_online = [
     {"id": f"job-{i}", "kind": "online", "source": "greenhouse", "title": f"Forklift Helper {i}",
      "company": "MedCo (Alameda)", "action": "Apply", "resume": "Manufacturing",
@@ -318,9 +318,17 @@ operator = scout.classify_job("Operator", "Fremont", "Machine Shop",
     "Run CNC mills. Inspect parts. Learn setups and tooling alongside machinists.")
 handler = scout.classify_job("Material Handler", "Fremont", "Machine Shop", hybrid_body)
 check("hybrid production and trained operator outrank dock shipping", handler["score"] > operator["score"] > clerk["score"])
+check("standing cap is seven", scout.MAX_ITEMS == 7)
+check("South Bay manufacturing searched", "sby/mnu" in dict(scout.CRAIGSLIST_BOARDS))
+ads = [{**fake_online[i], "url": f"https://www.craigslist.org/view/d/santa-clara-deburr/{i}",
+        "source": "craigslist", "posted_timestamp": t} for i,t in enumerate((1000,1071,2000))]
+def pick_ads(records):
+    return scout.select_daily_items(ads, {"items": records}, sat, setup_tasks=[])
+check("near-simultaneous duplicate retains stronger ad", pick_ads({}) == [ads[0], ads[2]])
+check("completed duplicate stays hidden", pick_ads({"job-0": {**ads[0], "status":"done"}}) == [ads[2]])
 fri_items = scout.select_daily_items(fake_online, empty_state, fri, cfg=test_cfg)
 fri_ids = [i["id"] for i in fri_items]
-check("weekday hard cap <= 6 items", 2 <= len(fri_items) <= 6)
+check("weekday hard cap <= 7 items", 2 <= len(fri_items) <= 7)
 check("weekday <= 60 min", sum(i["est_min"] for i in fri_items) <= 60)
 check("Friday includes Aerotek, CEG and PeopleReady without Express",
       {"setup-aerotek-phone", "setup-ceg-onboard", "setup-peopleready-screen"}.issubset(set(fri_ids)) and "setup-express-onboard" not in fri_ids
@@ -335,13 +343,13 @@ check("walk-in reminder shown starting Dec 17",
 sat_items = scout.select_daily_items(fake_online, empty_state, sat, cfg=test_cfg)
 check("Saturday has 0 phone calls / warm leads",
       all(i["kind"] not in ("call", "warm") and not i.get("weekday_only") for i in sat_items))
-check("Saturday cap <= 6 items and <= 60 min",
-      2 <= len(sat_items) <= 6 and sum(i["est_min"] for i in sat_items) <= 60)
+check("Saturday cap <= 7 items and <= 60 min",
+      2 <= len(sat_items) <= 7 and sum(i["est_min"] for i in sat_items) <= 60)
 
 # 2a. Weekday with 0 online matches fills multiple named calls (NO 1/day cap, NO vague fallbacks)
 fri_no_online = scout.select_daily_items([], empty_state, fri, setup_tasks=[], warm_leads=[], cfg=test_cfg)
 check("weekday with 0 online matches fills multiple named calls (no 1/day cap)",
-      len(fri_no_online) == 6 and sum(1 for i in fri_no_online if i["kind"] == "call") == 6)
+      len(fri_no_online) == 7 and sum(1 for i in fri_no_online if i["kind"] == "call") == 7)
 check("weekday with 0 online matches <= 60 min", sum(i["est_min"] for i in fri_no_online) <= 60)
 check("all shop call items have phone and verbatim script",
       all(i.get("phone") and i.get("script") for i in fri_no_online if i["kind"] == "call"))
@@ -349,8 +357,8 @@ check("no vague fallback items", all(i["kind"] != "fallback" for i in fri_no_onl
 
 wed = scout.now_pt("2026-12-16")  # Wednesday
 wed_items = scout.select_daily_items(fake_online, empty_state, wed, cfg=test_cfg)
-check("Wednesday behaves as normal weekday (2..6 items, <=60m)",
-      2 <= len(wed_items) <= 6 and sum(i["est_min"] for i in wed_items) <= 60)
+check("Wednesday behaves as normal weekday (2..7 items, <=60m)",
+      2 <= len(wed_items) <= 7 and sum(i["est_min"] for i in wed_items) <= 60)
 
 # 2a-bis. Online leads rank by evidence and schedule rather than role title family.
 mixed_online = (
@@ -363,8 +371,8 @@ mixed_online = (
 )
 mixed_pick = scout.select_daily_items(mixed_online, empty_state, sat, setup_tasks=[], warm_leads=[], shop_targets=[])
 tier_counts = {t: sum(1 for i in mixed_pick if i.get("tier") == t) for t in ("A", "B", "C")}
-check("6-item online pool selects the six highest scores",
-      tier_counts == {"A": 5, "B": 1, "C": 0})
+check("7-item online pool selects the seven highest scores",
+      tier_counts == {"A": 5, "B": 2, "C": 0})
 c_overflow_pick = scout.select_daily_items(mixed_online[:2] + mixed_online[5:6] + mixed_online[10:], empty_state, sat, setup_tasks=[], warm_leads=[], shop_targets=[])
 check("lower-scoring CNC jobs fill available slots",
       sum(1 for i in c_overflow_pick if i.get("tier") == "C") == 3 and len(c_overflow_pick) == 6)
@@ -426,6 +434,12 @@ check("Wednesday snooze_until makes warm-aerotek eligible", "warm-aerotek" in we
 
 # 3. Email rendering: no status/progress report, has tel: links, verbatim script, Done/Snooze/Skip links
 cfg = scout.load_or_init_config()
+try:
+    scout.render_email(fake_online[:8], cfg, fri)
+except ValueError:
+    check("manual email cannot exceed seven", True)
+else:
+    check("manual email cannot exceed seven", False)
 subj, html_body, text_body = scout.render_email(fri_items, cfg, fri)
 check("email inherits text and background together", all(x not in html_body for x in ("color:", "background:", "bgcolor=", "color-scheme")))
 for title in ("Warehouse Forklift", "Material Handler", "Shipping and Receiving Clerk"):

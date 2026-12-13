@@ -38,7 +38,7 @@ LOCK_PATH = STATE_DIR / "state.lock"
 METRICS_PATH = STATE_DIR / "metrics.jsonl"
 ENV_FILE = Path(os.environ.get("NOTIFY_ENV", "/etc/grok-mcp.env"))
 
-MAX_ITEMS = 6
+MAX_ITEMS = 7
 MIN_ITEMS = 2
 MAX_MINUTES = 60
 STALE_DAYS = 29
@@ -87,11 +87,14 @@ WORKDAY_BOARDS = [
 BAMBOOHR_BOARDS = [("southbaysolutions", "South Bay Solutions")]
 EXPRESS_BOARDS = []  # Agency is handling placements. Keep only the due follow-up.
 
-# Craigslist East Bay static HTML boards (filtered strictly via classify_job)
+# Search both regions, retaining the same city and schedule filters.
 CRAIGSLIST_BOARDS = [
     ("eby/mnu", "Craigslist East Bay (Mfg)"),
     ("eby/trd", "Craigslist East Bay (Trades)"),
     ("eby/lab", "Craigslist East Bay (Labor/Forklift)"),
+    ("sby/mnu", "Craigslist South Bay (Mfg)"),
+    ("sby/trd", "Craigslist South Bay (Trades)"),
+    ("sby/lab", "Craigslist South Bay (Labor/Forklift)"),
 ]
 
 AVAIL_BLURB = (
@@ -1244,7 +1247,8 @@ def parse_craigslist_html(body: str, source_label: str, fetch_body=None) -> list
                 continue
         res = classify_job(title, slug_loc, source_label, body=post_body)
         if res:
-            results.append(online_job("craigslist", "cl-", title, loc or "East Bay", source_label, url, res))
+            region = "South Bay" if "South Bay" in source_label else "East Bay"
+            results.append(online_job("craigslist", "cl-", title, loc or region, source_label, url, res))
     return results
 
 
@@ -1477,18 +1481,24 @@ def fetch_online_jobs(now_dt: dt.datetime, source_stats: dict | None = None):
             stats["ashby"]["err"] += 1
             continue
 
+    cl_dates = {}
+
     def _fetch_cl_body(post_url: str) -> str:
         page = _http_text(post_url, timeout=8)
         date = re.search(r'"datePosted"\s*:\s*"([^"]+)"', page)
         if not date:
             date = re.search(r'<time\b[^>]*\bdatetime="([^"]+)"', page)
-        return extract_craigslist_body(page) if date and recent_posting(date[1], now_dt) else ""
+        if not date or not recent_posting(date[1], now_dt):
+            return ""
+        cl_dates[post_url] = dt.datetime.fromisoformat(date[1].replace("Z", "+00:00")).timestamp()
+        return extract_craigslist_body(page)
 
     for board, label in CRAIGSLIST_BOARDS:
         try:
             body = _http_text(f"https://sfbay.craigslist.org/search/{board}")
             stats["craigslist"]["ok"] += 1
             for item in parse_craigslist_html(body, label, fetch_body=_fetch_cl_body):
+                item["posted_timestamp"] = cl_dates.get(item["url"])
                 _add(item, "craigslist")
         except Exception:
             stats["craigslist"]["err"] += 1
@@ -1548,6 +1558,16 @@ def _not_before_waiting(item: dict, now_dt: dt.datetime) -> bool:
     return now_dt.date().isoformat() < nb
 
 
+def same_cl_post(a, b):
+    """Two versions of the same local ad posted within three minutes."""
+    if not (a.get("source") == b.get("source") == "craigslist"
+            and a.get("posted_timestamp") and b.get("posted_timestamp")
+            and abs(a["posted_timestamp"] - b["posted_timestamp"]) <= 180):
+        return False
+    slug = urllib.parse.urlsplit(a["url"]).path.rsplit("/", 1)[0]
+    return "/view/d/" in slug and slug == urllib.parse.urlsplit(b["url"]).path.rsplit("/", 1)[0]
+
+
 def _item_dedupe_key(item: dict) -> str:
     return item.get("dedupe_key") or item.get("id") or ""
 
@@ -1590,7 +1610,7 @@ def select_daily_items(
     setup_tasks=None,
     cfg: dict | None = None,
 ):
-    """Pick up to 6 distinct actionable items within <=60 min.
+    """Pick up to 7 distinct actionable items within <=60 min.
 
     - Weekdays: setup/reminders + due warm staffers + filtered online postings + named metal/shop calls (no 1/day call cap).
     - Weekends: 0 phone calls / warm leads; online postings + non-call setup/reminders only.
@@ -1680,7 +1700,11 @@ def select_daily_items(
 
     # 3. Lead with the strongest learning and schedule fit in the actual postings.
     eligible_online = []
+    hidden_ads = [it for it in tracked.values() if it.get("source") == "craigslist" and
+                  (it.get("status") in ("done", "skipped") or is_snoozed_and_waiting(it, now_dt))]
     for job in online_jobs:
+        if any(same_cl_post(job, other) for other in hidden_ads):
+            continue
         rec = tracked.get(job["id"])
         if rec and rec.get("status") in ("done", "skipped"):
             continue
@@ -1695,12 +1719,12 @@ def select_daily_items(
         employer = (job.get("employer") or "").casefold()
         if employer and employer in featured_employers and not is_foundational(job):
             continue
-        if can_add(job):
+        if can_add(job) and not any(same_cl_post(job, other) for other in selected):
             add_item(job)
             if employer:
                 featured_employers.add(employer)
 
-    # 4. Weekdays only: fill remaining slots (up to 6 items / 60 min) with named local metal/shop calls (~60% A / ~40% B)
+    # 4. Weekdays only: fill remaining slots (up to 7 items / 60 min) with named local metal/shop calls (~60% A / ~40% B)
     if not weekend and len(selected) < MAX_ITEMS:
         shop_ranked = []
         for idx, s in enumerate(shop_targets):
@@ -1739,6 +1763,8 @@ def select_daily_items(
 
 def render_email(items: list[dict], cfg: dict, now_dt: dt.datetime):
     """Render concise HTML + text email: idiot-proof action checklist ONLY (no status/progress report)."""
+    if len(items) > MAX_ITEMS:
+        raise ValueError("Job Scout digest exceeds the seven-item cap")
     if any(not permitted(item, now_dt) for item in items):
         raise ValueError("Job Scout refused an excluded employer or paused action")
     day_label = now_dt.strftime("%a %b %-d")

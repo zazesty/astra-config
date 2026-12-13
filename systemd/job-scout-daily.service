@@ -1,5 +1,5 @@
 [Unit]
-Description=Daily East Bay Job Scout email (<=5 items, <=30m)
+Description=Daily Job Scout email (up to 7 items, 60 minutes)
 After=network-online.target job-scout-web.service
 
 [Service]
