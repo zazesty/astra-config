@@ -21,8 +21,8 @@ SITE_SCREEN_LIMIT = 120
 REFILL_INTERVAL = 60
 ERROR_BACKOFF = 120
 STARTER_SIZE = 8
-STMTS_PER_BLOCK = 5
-STEPS_PER_BLOCK = 2
+STEPS_PER_BLOCK = 5
+STMTS_PER_BLOCK = 2
 KNOWN_PER_BLOCK = 1
 KNOWN_MAX_DIFFICULTY = 65
 NON_MO_STATEMENT_PREFIXES = ("arxiv-", "mse-", "oeis-")
@@ -189,9 +189,9 @@ def candidate_pool(repo, run_id=None, requested_ids=None, *, tier=1):
     if tier >= 3:
         steps.sort(key=lambda row: (row.get("difficulty", 45), row.get("remaining_hyps", 9), row.get("lean_len", 0), row["id"]))
     else:
-        steps.sort(key=lambda row: (row.get("remaining_hyps", 9), row.get("difficulty", 45), row.get("lean_len", 0), row["id"]))
+        steps.sort(key=lambda row: (row.get("difficulty", 45), row.get("remaining_hyps", 9), row.get("lean_len", 0), row["id"]))
     known.sort(key=lambda row: (-row["rank_score"], row.get("difficulty", 45), row.get("lean_len", 0), row["id"]))
-    pool = stmts + steps + known
+    pool = steps + stmts + known
     return [
         {key: row[key] for key in ("id", "file", "kind", "points", "difficulty", "rank_score", "age_hours", "remaining_hyps", "solved_hyps", "root_id", "root_kind")
          if row.get(key) is not None}
@@ -234,7 +234,7 @@ def _order_non_mo_statements(stmts, head_limit):
     """Balance arxiv/mse (up to 3 of 5) with compact oeis (up to 2 of 5) in opening starters."""
     non_oeis = [r for r in stmts if not r["id"].startswith("oeis-")]
     oeis = [r for r in stmts if r["id"].startswith("oeis-")]
-    oeis_quota = min(2, len(oeis)) if non_oeis else min(head_limit, len(oeis))
+    oeis_quota = min(max(1, head_limit // 2), len(oeis)) if non_oeis else min(head_limit, len(oeis))
     non_oeis_head = min(max(0, head_limit - oeis_quota), len(non_oeis))
     oeis_head = min(head_limit - non_oeis_head, len(oeis))
     leaders = non_oeis[:non_oeis_head] + oeis[:oeis_head]
@@ -243,7 +243,7 @@ def _order_non_mo_statements(stmts, head_limit):
 
 
 def order_available(pool, run_id, previous):
-    """Lead with non-MO statements (5/8) + proved-root reduction steps (2/8) + known theorems (1/8)."""
+    """Lead with proved-root reduction steps (5/8) + non-MO statements (2/8) + known theorems (1/8)."""
     merged, stmts, steps, known, deferred = [], [], [], [], []
     for row in pool:
         if row.get("age_hours", 25) <= 24 and row.get("file", "").startswith("statements/"):
@@ -258,35 +258,38 @@ def order_available(pool, run_id, previous):
             stmts.append(row)
     rng = random.Random(run_id)
     # Allocate deterministic opening starter quotas (fill any shortfall from other lanes)
-    stmts_head = min(STMTS_PER_BLOCK, len(stmts))
     steps_head = min(STEPS_PER_BLOCK, len(steps))
+    stmts_head = min(STMTS_PER_BLOCK, len(stmts))
     known_head = min(KNOWN_PER_BLOCK, len(known))
-    shortfall = max(0, STARTER_SIZE - (stmts_head + steps_head + known_head))
+    shortfall = max(0, STARTER_SIZE - (steps_head + stmts_head + known_head))
     for _ in range(shortfall):
-        if stmts_head < len(stmts):
-            stmts_head += 1
-        elif steps_head < len(steps):
+        if steps_head < len(steps):
             steps_head += 1
+        elif stmts_head < len(stmts):
+            stmts_head += 1
         elif known_head < len(known):
             known_head += 1
+    steps = _diversify_leaders(
+        steps, max(steps_head, STEPS_PER_BLOCK), 2,
+        lambda r: r.get("root_id") or r["id"].rpartition(".H")[0],
+    )
     stmts = _order_non_mo_statements(stmts, stmts_head)
-    steps = _diversify_leaders(steps, max(steps_head, STEPS_PER_BLOCK), 1, lambda r: r["id"].rpartition(".H")[0])
     known = _diversify_leaders(known, max(known_head, KNOWN_PER_BLOCK), 2, _group_key)
-    for rows, head_keep in ((stmts, stmts_head), (steps, steps_head), (known, known_head)):
+    for rows, head_keep in ((steps, steps_head), (stmts, stmts_head), (known, known_head)):
         for pos in range(head_keep, min(36, len(rows) // 2), 3):
             other = rng.randrange(pos, len(rows))
             rows[pos], rows[other] = rows[other], rows[pos]
     ordered = []
-    si = ti = ki = 0
-    while si < len(stmts) or ti < len(steps) or ki < len(known):
-        take_s = stmts[si:si + STMTS_PER_BLOCK]
-        si += len(take_s)
+    ti = si = ki = 0
+    while ti < len(steps) or si < len(stmts) or ki < len(known):
         take_t = steps[ti:ti + STEPS_PER_BLOCK]
         ti += len(take_t)
+        take_s = stmts[si:si + STMTS_PER_BLOCK]
+        si += len(take_s)
         take_k = known[ki:ki + KNOWN_PER_BLOCK]
         ki += len(take_k)
-        ordered.extend(take_s)
         ordered.extend(take_t)
+        ordered.extend(take_s)
         ordered.extend(take_k)
     merged.sort(key=lambda row: (int(row["age_hours"]), row["id"] in previous))
     return merged + ordered + deferred

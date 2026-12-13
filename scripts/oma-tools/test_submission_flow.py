@@ -105,9 +105,15 @@ class TestSubmissionFlow(unittest.TestCase):
             dict(id="OpenStep.R1.H2", file="reductions/OpenStep.R1.lean", kind="step", root_id="OpenStep", root_kind="open",
                  points=22, difficulty=30, lean_len=150, solved_hyps=1, remaining_hyps=1),
             dict(id="KnownA.R1.H2", file="reductions/KnownA.R1.lean", kind="step", root_id="KnownA", root_kind="known",
-                 points=18, difficulty=30, lean_len=150, solved_hyps=1, remaining_hyps=1),
+                 points=18, difficulty=20, lean_len=150, solved_hyps=1, remaining_hyps=1),
             dict(id="KnownB.R1.H1.R1.H2", file="reductions/KnownB.R1.H1.R1.lean", kind="step", root_id="KnownB", root_kind="known",
-                 points=9, difficulty=25, lean_len=150, solved_hyps=0, remaining_hyps=2),
+                 points=9, difficulty=20, lean_len=150, solved_hyps=0, remaining_hyps=2),
+            dict(id="KnownC.R1.H2", file="reductions/KnownC.R1.lean", kind="step", root_id="KnownC", root_kind="known",
+                 points=5, difficulty=22, lean_len=140, solved_hyps=1, remaining_hyps=1),
+            dict(id="KnownD.R1.H2", file="reductions/KnownD.R1.lean", kind="step", root_id="KnownD", root_kind="known",
+                 points=4, difficulty=22, lean_len=160, solved_hyps=1, remaining_hyps=1),
+            dict(id="KnownE.R1.H2", file="reductions/KnownE.R1.lean", kind="step", root_id="KnownE", root_kind="known",
+                 points=3, difficulty=25, lean_len=170, solved_hyps=1, remaining_hyps=1),
         ])
         with patch.object(nightly_scout, "scan_candidates", return_value=rows):
             pool = nightly_scout.candidate_pool(Path("."), 101)
@@ -120,10 +126,8 @@ class TestSubmissionFlow(unittest.TestCase):
         self.assertIn("KnownA.R1.H2", ids)
         self.assertIn("KnownB.R1.H1.R1.H2", ids)
         self.assertEqual(first[:8], second[:8])
-        self.assertEqual(sum(1 for x in first[:8] if x["kind"] == "open"), 5)
-        self.assertEqual(sum(1 for x in first[:8] if x["id"].startswith("arxiv-")), 3)
-        self.assertEqual(sum(1 for x in first[:8] if x["id"].startswith("oeis-")), 2)
-        self.assertEqual(sum(1 for x in first[:8] if x["kind"] == "step"), 2)
+        self.assertEqual(sum(1 for x in first[:8] if x["kind"] == "step"), 5)
+        self.assertEqual(sum(1 for x in first[:8] if x["kind"] == "open"), 2)
         self.assertEqual(sum(1 for x in first[:8] if x["kind"] == "known"), 1)
         self.assertNotEqual(first[:24], second[:24])
 

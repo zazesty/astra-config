@@ -69,7 +69,7 @@ run_oma_solver() {
 oma_orientation() {
     local warmup="unconfirmed"
     if [ "$OMA_WARMUP_OK" = 1 ]; then warmup="passed"; fi
-    echo "1. Start with the cleared targets below (non-MO full statements arxiv/mse/oeis primary, proved-root reduction steps secondary, closure-filtered known theorems tertiary; MO and open-conjecture reductions excluded). Checker warmup $warmup. Pick the cleanest compact target and launch your first Lean check within 3-4 minutes. After launching the first Lean check, consult ~/oma-kaizen/PLAYBOOK.md, recent METRICS.jsonl or tool sources only as needed. Verify old advice against the current checkout."
+    echo "1. Start with the cleared targets below (Tier 1 primary: proved-root reduction steps first, plus fresh/compact non-MO statements and closure-filtered known theorems; Tier 2 MO and Tier 3 open-root steps are strict fallbacks after Tier 1 empties or stalls). Checker warmup $warmup. Pick the cleanest compact target and launch your first Lean check within 3-4 minutes. After launching the first Lean check, consult ~/oma-kaizen/PLAYBOOK.md, recent METRICS.jsonl or tool sources only as needed. Verify old advice against the current checkout."
     python3 -c '
 import json, sys
 data = json.load(sys.stdin)
@@ -101,8 +101,8 @@ oma_scout_guidance() {
     cat <<EOF
    - Maximize **verified mathematical progress per hour** (distinct Lean-verified proofs and disproofs published to upstream PRs; optimize for tractable closures, not point trophies). Work strictly in tiered priority order — **never start in Tier 2 or Tier 3**:
      - **Tier 1 (Primary — always start and stay here while productive):**
-       (1) non-MO full statements (\`arxiv-*\`, \`oeis-*\`, \`mse-*\`), ranked by empirical solve rate and compactness (**always test small cases first for \`OMA.disproof\`**: \`theorem OMA.disproof : ¬ (type_of% @OMA.S_<id>.main) := ...\`);
-       (2) proved-root reduction steps (\`kind: step\`, \`root_kind: known\`), closest to closing and lowest difficulty first (\`proof_presubmit.py\` allows all scout-cleared proved-root steps; ignore or remove any stale full-problems-only fail-fast in \`~/oma-kaizen/tools/rank_local_veins.py\`; note \`OMA.disproof\` on reduction steps is rejected by upstream \`tools/lint.py\` unless \`step_disproofs_enabled\` is true);
+       (1) proved-root reduction steps (\`kind: step\`, \`root_kind: known\`), lowest difficulty and closest to closing first — leverage small sibling proof templates via \`~/oma-kaizen/tools/rank_local_veins.py --mode sibling-steps\` (\`proof_presubmit.py\` allows all scout-cleared steps; note \`OMA.disproof\` on reduction steps is rejected by upstream \`tools/lint.py\` unless \`step_disproofs_enabled\` is true);
+       (2) fresh/compact non-MO full statements (\`arxiv-*\`, \`oeis-*\`, \`mse-*\`), ranked by empirical solve rate and compactness (**always test small cases first for \`OMA.disproof\`**: \`theorem OMA.disproof : ¬ (type_of% @OMA.S_<id>.main) := ...\`);
        (3) closure-filtered \`kind: known\` theorems (\`FormalConjectures\`, lowest difficulty and most compact first).
      - **Tier 2 (Fallback — strictly AFTER Tier 1 empties or yields 0 Lean passes across 2 consecutive batches):** escalate via \`python3 ~/.local/share/astra-oma/nightly_scout.py --run-id $SCOUT_RUN_ID --tier 2\` to unlock unclaimed \`mo-*\` full statements.
      - **Tier 3 (Deep fallback — strictly AFTER Tiers 1 & 2 empty or stall):** escalate via \`--tier 3\` to unlock nested open-conjecture reduction steps so the run never stalls out idle.
