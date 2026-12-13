@@ -47,10 +47,10 @@ check("mfg forklift San Leandro included -> Manufacturing",
 check("metal service center forklift Hayward INCLUDED -> Manufacturing",
       (scout.classify_job("Warehouse Forklift Operator", "Hayward, CA", "Bay Metal Service Center") or {}).get("resume") == "Manufacturing")
 check("Fremont core city included",
-      scout.classify_job("Material Handler / Forklift", "Fremont, CA", "MedTech OEM") is not None)
-fork_score = (scout.classify_job("Forklift / Material Handler", "Hayward, CA", "Bay Fab") or {}).get("score", 0)
-helper_score = (scout.classify_job("Machine Shop Helper", "Hayward, CA", "Bay Fab") or {}).get("score", 0)
-cnc_op_score = (scout.classify_job("CNC Operator", "Hayward, CA", "Bay Fab") or {}).get("score", 0)
+      scout.classify_job("Material Handler / Forklift", "Fremont, CA", "MedTech Manufacturing") is not None)
+fork_score = (scout.classify_job("Forklift / Material Handler", "Hayward, CA", "Bay Metal Fabrication") or {}).get("score", 0)
+helper_score = (scout.classify_job("Machine Shop Helper", "Hayward, CA", "Bay Metal Fabrication") or {}).get("score", 0)
+cnc_op_score = (scout.classify_job("CNC Operator", "Hayward, CA", "Bay Metal Fabrication") or {}).get("score", 0)
 check("priority: forklift/material handling > shop helper > CNC operator",
       fork_score > helper_score > cnc_op_score > 0)
 check("CMM / QC inspector excluded",
@@ -85,7 +85,7 @@ for schedule in (
           scout.classify_job("Handyman, Installers , Sheet metal", "Hayward", "Belaire", schedule) is None)
 for schedule in ("7:30 am to 5:25 pm", "5:30 am to 2 pm", "1:30 am to 5:30 am"):
     check(f"schedule without a late finish stays eligible: {schedule}",
-          scout.classify_job("Forklift Operator", "Hayward", "Bay Fab", schedule) is not None)
+          scout.classify_job("Forklift Operator", "Hayward", "Bay Metal Fabrication", schedule) is not None)
 check("Spanish-only job description excluded even with English title",
       scout.classify_job("CNC Machine Operator", "Oakland", "Bay Fab", spanish_body) is None)
 check("bilingual description stays eligible",
@@ -114,7 +114,7 @@ hybrid_body = (
     "Qualifications:\nExperience operating CNC mills preferred."
 )
 hybrid_fit = scout.classify_job("Stockroom Clerk", "Hayward", "Bay Fab", hybrid_body)
-generic_fit = scout.classify_job("Material Handler", "Hayward", "Bay Fab", "Count boxes. Forklift certification preferred.")
+generic_fit = scout.classify_job("Material Handler", "Hayward", "Bay Metal Fabrication", "Count boxes. Forklift certification preferred.")
 check("stockroom title qualifies when duties are in production",
       hybrid_fit is not None and hybrid_fit["tier"] == "A")
 check("hybrid lift and shop-floor duties outrank a certification mention",
@@ -152,7 +152,7 @@ sample_cl_html = """
   </a>
 </li>
 """
-cl_parsed = scout.parse_craigslist_html(sample_cl_html, "Craigslist East Bay (Mfg)")
+cl_parsed = scout.parse_craigslist_html(sample_cl_html, "Craigslist East Bay (Mfg)", fetch_body=lambda _: english_body)
 check("Craigslist parser keeps 1st-shift Hayward forklift and drops swing shift",
       len(cl_parsed) == 1 and cl_parsed[0]["source"] == "craigslist" and "Forklift" in cl_parsed[0]["title"])
 cl_filtered = scout.parse_craigslist_html(
@@ -401,7 +401,15 @@ check("Wednesday snooze_until makes warm-aerotek eligible", "warm-aerotek" in we
 # 3. Email rendering: no status/progress report, has tel: links, verbatim script, Done/Snooze/Skip links
 cfg = scout.load_or_init_config()
 subj, html_body, text_body = scout.render_email(fri_items, cfg, fri)
-check("email has a solid background behind text", '<td bgcolor="#ffffff"' in html_body and "background-color:#ffffff;color:#202124" in html_body)
+check("email inherits text and background together", all(x not in html_body for x in ("color:", "background:", "bgcolor=", "color-scheme")))
+for title in ("Warehouse Forklift", "Material Handler", "Shipping and Receiving Clerk"):
+    check(title + " needs production evidence", scout.classify_job(title, "Fremont", "Express",
+        "Operate forklifts and pallet jacks. Pick orders and organize inventory for distribution.\nQualifications:\nManufacturing experience preferred.") is None)
+check("Hayward production staging retained", scout.classify_job("Material Handler", "Hayward", "Express",
+    "Stage raw materials to support production schedules. Operate forklifts.") is not None)
+direct = [{**job, "employer": "Shop A" if i < 4 else "Shop B"} for i, job in enumerate(fake_online[:5])]
+digest = scout.select_daily_items(direct[::-1], empty_state, sat, setup_tasks=[])
+check("top role per direct employer", [j["id"] for j in digest] == ["job-0", "job-4"])
 job_id = "11111111-2222-3333-4444-555555555555"
 posting = {**fake_online[0], "url": scout.FOUNDATIONAL_BOARD + job_id}
 _, markup, plain = scout.render_email([posting], cfg, fri)

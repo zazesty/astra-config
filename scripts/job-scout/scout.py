@@ -661,11 +661,10 @@ HIGH_EXP_RE = re.compile(
 )
 # Positive manufacturing/shop/forklift context required when filtering generic warehouse S&R bodies
 MFG_CONTEXT_RE = re.compile(
-    r"\b("
-    r"manufactur\w*|machin\w*|metal|sheet\s*metal|fabricat\w*|cnc\b|forklift|pallet\s*jack|"
-    r"shop\s*floor|raw\s*material|production|medtech|medical|biotech|iso\s*13485|gmp\b|aerospace|semiconductor|hardware|factory|steel|aluminum"
-    r")\b",
-    re.I,
+    r"\b(?:metal service|steel supply|metal fab\w*|sheet metal|bar stock|steel plate|"
+    r"machine shop|cnc|machined parts|factory|fabrication shop|production (?:team|support|"
+    r"schedules?|materials?|equipment|areas?|operations?|workers?|cells?)|"
+    r"(?:support\w*|supply\w*|for|to|feed\w*) (?:the )?production|line replenishment)\b", re.I,
 )
 MEDTECH_RE = re.compile(
     r"\b(medtech|medical|biotech|iso\s*13485|gmp|clinical|surgical|diagnostic|healthcare|therapeutics|genomics|bioscience|optical)\b",
@@ -941,7 +940,7 @@ def day_schedule(title: str, body: str) -> tuple[str, int | None] | None:
     return ("Day shift, hours unlisted" if day_advertised else "", None)
 
 
-def learning_duties(body: str) -> tuple[int, list[str]]:
+def duty_text(body: str) -> str:
     duties = []
     in_requirements = False
     for line in body.splitlines():
@@ -951,7 +950,11 @@ def learning_duties(body: str) -> tuple[int, list[str]]:
             in_requirements = True
         if not in_requirements and not REQUIREMENT_LINE_RE.search(line):
             duties.append(line)
-    action_text = "\n".join(duties)
+    return "\n".join(duties)
+
+
+def learning_duties(body: str) -> tuple[int, list[str]]:
+    action_text = duty_text(body)
     signals = [
         (FORKLIFT_DUTY_RE, 23, "Operate a forklift or powered lift"),
         (SHOP_DUTY_RE, 22, "Run shop equipment or work directly on parts"),
@@ -1016,11 +1019,12 @@ def classify_job(title: str, location: str, company: str, body: str = ""):
     if re.search(r"\bcnc programmer\b", title, re.I) and not re.search(r"\b(?:trainee|apprentice)\b", title, re.I):
         return None
 
-    # Drop plain warehouse S&H / kitting postings with no manufacturing/metal/forklift context in body
-    if body and is_mfg_handling and not is_machining:
-        if "labor/forklift" in company.lower() or "warehouse" in title.lower():
-            if not MFG_CONTEXT_RE.search(f"{title} {body}"):
-                return None
+    # A lift, pallet jack or warehouse title alone says nothing about production.
+    if is_mfg_handling and not is_machining:
+        context = f"{title} {company} {duty_text(body)}"
+        if not (MFG_CONTEXT_RE.search(context) or PRODUCTION_SITE_RE.search(context)
+                or SHOP_DUTY_RE.search(duty_text(body))):
+            return None
 
     score = duty_score + (12 if in_core else 6)
     if MEDTECH_RE.search(blob):
@@ -1124,6 +1128,7 @@ def online_job(source: str, prefix: str, title: str, loc: str, company: str, url
         "id": prefix + hashlib.sha1(url.encode()).hexdigest()[:12],
         "kind": "online",
         "source": source,
+        "employer": company if source not in ("craigslist", "express") else "",
         "title": title,
         "company": f"{company} ({loc})",
         "action": f"Apply with {fit['resume']} resume. Confirm the shift gets you to Laney by 6 PM.",
@@ -1610,11 +1615,17 @@ def select_daily_items(
             continue
         eligible_online.append(express_guidance(job))
     eligible_online.sort(key=lambda job: job.get("score", 0), reverse=True)
+    featured_employers = set()
     for job in eligible_online:
         if len(selected) >= MAX_ITEMS:
             break
+        employer = (job.get("employer") or "").casefold()
+        if employer and employer in featured_employers:
+            continue
         if can_add(job):
             add_item(job)
+            if employer:
+                featured_employers.add(employer)
 
     # 4. Weekdays only: fill remaining slots (up to 7 items / 60 min) with named local metal/shop calls (~60% A / ~40% B)
     if not weekend and len(selected) < MAX_ITEMS:
@@ -1682,7 +1693,7 @@ def render_email(items: list[dict], cfg: dict, now_dt: dt.datetime):
         notes_u = notes_url(cfg, it["id"]) if it.get("notes_form") else ""
 
         link_html = (
-            f'<a href="{html.escape(url)}" style="color:#0b57d0;font-weight:600;text-decoration:none;">{title_e}</a>'
+            f'<a href="{html.escape(url)}" style="font-weight:600;text-decoration:underline;">{title_e}</a>'
             if url
             else f"<strong>{title_e}</strong>"
         )
@@ -1691,27 +1702,27 @@ def render_email(items: list[dict], cfg: dict, now_dt: dt.datetime):
             tel = _tel_digits(phone)
             win_txt = f" · {html.escape(call_win)}" if call_win else ""
             phone_html = (
-                f'<div style="font-size:13px;margin:4px 0;">'
-                f'Call: <a href="tel:{html.escape(tel)}" style="color:#0b57d0;font-weight:600;">{html.escape(phone)}</a>'
-                f'<span style="color:#555;">{win_txt}</span></div>'
+                f'<div style="font-size:14px;margin:4px 0;">'
+                f'Call: <a href="tel:{html.escape(tel)}" style="font-weight:600;">{html.escape(phone)}</a>'
+                f'<span>{win_txt}</span></div>'
             )
         script_html = ""
         if script:
             script_html = (
-                f'<div style="font-size:12.5px;background:#f8f9fa;border-left:3px solid #1a73e8;'
-                f'padding:6px 10px;margin:6px 0 8px 0;color:#202124;">'
+                f'<div style="font-size:14px;border-left:3px solid #1a73e8;'
+                f'padding:6px 10px;margin:6px 0 8px 0;">'
                 f'<strong>Say:</strong> &ldquo;{html.escape(script)}&rdquo;</div>'
             )
         notes_html = ""
         if notes:
             notes_html = (
-                f'<div style="font-size:12.5px;background:#fef7e0;border-left:3px solid #f6c343;'
-                f'padding:6px 10px;margin:6px 0 8px 0;color:#202124;">'
+                f'<div style="font-size:14px;border-left:3px solid #f6c343;'
+                f'padding:6px 10px;margin:6px 0 8px 0;">'
                 f'<strong>Saved notes:</strong> {html.escape(notes)}</div>'
             )
         notes_btn_html = (
-            f'<a href="{html.escape(notes_u)}" style="display:inline-block;padding:5px 12px;background:#1a73e8;color:#fff;'
-            f'text-decoration:none;border-radius:4px;font-size:13px;margin-right:8px;">Log answers</a>'
+            f'<a href="{html.escape(notes_u)}" style="display:inline-block;padding:5px 12px;'
+            f'text-decoration:underline;border:1px solid;border-radius:4px;font-size:14px;margin-right:8px;">Log answers</a>'
             if notes_u
             else ""
         )
@@ -1740,35 +1751,33 @@ def render_email(items: list[dict], cfg: dict, now_dt: dt.datetime):
 
         html_rows.append(
             f"""<li style="margin-bottom:16px;padding-bottom:14px;border-bottom:1px solid #eee;">
-  <div>{link_html} <span style="color:#555;">— {comp_e}</span></div>
+  <div>{link_html} <span>— {comp_e}</span></div>
   {phone_html}
-  <div style="font-size:13px;color:#333;margin:4px 0 6px 0;">{act_e} <em>(~{est}m · Resume: {res_e})</em></div>
-  {f'<div style="font-size:13px;margin-bottom:4px;"><strong>Duties listed:</strong> {html.escape(duties)}</div>' if duties else ''}
-  {f'<div style="font-size:13px;margin-bottom:4px;"><strong>Shift:</strong> {html.escape(schedule)}</div>' if schedule else ''}
+  <div style="font-size:14px;margin:4px 0 6px 0;">{act_e} <em>(~{est}m · Resume: {res_e})</em></div>
+  {f'<div style="font-size:14px;margin-bottom:4px;"><strong>Duties listed:</strong> {html.escape(duties)}</div>' if duties else ''}
+  {f'<div style="font-size:14px;margin-bottom:4px;"><strong>Shift:</strong> {html.escape(schedule)}</div>' if schedule else ''}
   {script_html}
   {notes_html}
   <div>
     {notes_btn_html}
-    <a href="{html.escape(done_u)}" style="display:inline-block;padding:5px 12px;background:#188038;color:#fff;text-decoration:none;border-radius:4px;font-size:13px;margin-right:8px;">Done</a>
-    <a href="{html.escape(snooze_u)}" style="display:inline-block;padding:5px 12px;background:#fef7e0;color:#834600;border:1px solid #f6c343;text-decoration:none;border-radius:4px;font-size:13px;margin-right:8px;">Snooze</a>
-    <a href="{html.escape(skip_u)}" style="display:inline-block;padding:5px 12px;background:#e8eaed;color:#333;text-decoration:none;border-radius:4px;font-size:13px;">Skip</a>
+    <a href="{html.escape(done_u)}" style="display:inline-block;padding:5px 12px;text-decoration:underline;border:1px solid;border-radius:4px;font-size:14px;margin-right:8px;">Done</a>
+    <a href="{html.escape(snooze_u)}" style="display:inline-block;padding:5px 12px;text-decoration:underline;border:1px solid;border-radius:4px;font-size:14px;margin-right:8px;">Snooze</a>
+    <a href="{html.escape(skip_u)}" style="display:inline-block;padding:5px 12px;text-decoration:underline;border:1px solid;border-radius:4px;font-size:14px;">Skip</a>
   </div>
 </li>"""
         )
 
     text_lines.append(f"Checklist page: {chk_url}")
+    # Inherit the mail client’s foreground and background together, including inside Gmail.
     html_body = f"""<!doctype html>
-<html><head><meta name="color-scheme" content="light">
-<meta name="supported-color-schemes" content="light"></head>
-<body bgcolor="#ffffff" style="margin:0;background-color:#ffffff;color:#202124;">
-<table role="presentation" width="100%" cellspacing="0" cellpadding="0" bgcolor="#ffffff" style="max-width:640px;margin:0 auto;background-color:#ffffff;">
-<tr><td bgcolor="#ffffff" style="background-color:#ffffff;color:#202124;padding:16px;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;">
+<html><body>
+<div style="max-width:640px;margin:0 auto;padding:16px;line-height:1.45;">
   <h3 style="margin:0 0 12px 0;">Today's job actions ({len(items)} items, ~{total_min}m)</h3>
   <ol style="padding-left:20px;margin:0;">
     {''.join(html_rows)}
   </ol>
-  <p style="margin-top:16px;font-size:13px;"><a href="{html.escape(chk_url)}" style="color:#0b57d0;">Open clickable checklist</a></p>
-</td></tr></table></body></html>"""
+  <p style="margin-top:16px;font-size:14px;"><a href="{html.escape(chk_url)}">Open clickable checklist</a></p>
+</div></body></html>"""
     return subject, html_body, "\n".join(text_lines) + "\n"
 
 
