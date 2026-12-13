@@ -39,11 +39,13 @@ class TestSolverGuidance(unittest.TestCase):
             self.assertIn("batch_submit.py", info["present"])
 
     def test_scheduled_and_short_run(self):
-        for launcher, batch in [("oma-nightly.sh", 1), ("oma-test-pass.sh", 1)]:
+        for launcher in ("oma-nightly.sh", "oma-test-pass.sh"):
             with self.subTest(launcher=launcher):
                 prompt = render(launcher)
-                self.assertIn(f"--batch-size {batch}", prompt)
+                self.assertIn("--batch-size 1", prompt)
+                self.assertIn("--batch-size 4", prompt)
                 self.assertIn("single-proof PR", prompt)
+                self.assertIn("Standing batch-size rule (adaptive k)", prompt)
                 self.assertIn("five minutes without a fresh Lean check", prompt)
                 self.assertIn("Build or adapt helpers", prompt)
                 self.assertIn("Mandatory Reflection", prompt)
