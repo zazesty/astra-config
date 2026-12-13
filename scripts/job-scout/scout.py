@@ -584,7 +584,7 @@ PRODUCTION_SUPPORT_ROLE_RE = re.compile(
 )
 SHOP_SUPPORT_ROLE_RE = re.compile(
     r"\b(?:shop (?:assistant|hand)|fabrication (?:helper|assistant)|finishing technician|"
-    r"metal finisher|sawyer|machine operator)\b",
+    r"metal finisher|sawyer|machine operator)\b|^operator$",
     re.I,
 )
 MACHINING_ROLE_RE = re.compile(
@@ -709,6 +709,11 @@ NONUNIFORM_DUTY_RE = re.compile(
 MEASUREMENT_DUTY_RE = re.compile(
     r"\b(?:read\w*|interpret\w*|us(?:e|ing)|verif\w*|measur\w*)\b[^.!?\n]{0,85}\b"
     r"(?:blueprints?|engineering drawings?|calipers?|micrometers?|part dimensions?)\b",
+    re.I,
+)
+TRAINING_DUTY_RE = re.compile(
+    r"\b(?:learn\w*|train\w*|shadow\w*|coach\w*|mentor\w*)\b[^.!?\n]{0,85}\b"
+    r"(?:setups?|tooling|programming|programs|machin\w*|metrology|shop equipment)\b",
     re.I,
 )
 DUTY_SECTION_RE = re.compile(
@@ -928,6 +933,7 @@ def learning_duties(body: str) -> tuple[int, list[str]]:
         (STAGING_DUTY_RE, 20, "Stage, kit, or organize materials"),
         (STOCK_DUTY_RE, 10, "Receive, check, or move material by hand"),
         (MEASUREMENT_DUTY_RE, 8, "Read prints or measure parts"),
+        (TRAINING_DUTY_RE, 12, "Learn setup, tooling, or machining on the job"),
     ]
     score = 0
     labels = []
@@ -968,9 +974,12 @@ def classify_job(title: str, location: str, company: str, body: str = ""):
     is_mfg_handling = bool(MFG_HANDLING_ROLE_RE.search(title))
     is_machining = bool(MACHINING_ROLE_RE.search(title))
     duty_score, duties = learning_duties(body)
-    if duty_score and PRODUCTION_SITE_RE.search(body):
+    shop_evidence = SHOP_DUTY_RE.search(body)
+    if duty_score and (PRODUCTION_SITE_RE.search(blob) or shop_evidence):
         is_mfg_handling = is_mfg_handling or bool(PRODUCTION_SUPPORT_ROLE_RE.search(title))
-        is_machining = is_machining or bool(SHOP_SUPPORT_ROLE_RE.search(title))
+        shop_support = SHOP_SUPPORT_ROLE_RE.search(title)
+        if shop_support and (title.lower() != "operator" or shop_evidence):
+            is_machining = True
     if not (is_mfg_handling or is_machining):
         return None
     if body and is_spanish_only(body):
@@ -1009,7 +1018,7 @@ def classify_job(title: str, location: str, company: str, body: str = ""):
         resume = "Manufacturing"
         category = "mfg-handling"
         tier = "A"
-    elif CNC_OPERATOR_ONLY_RE.search(title):
+    elif CNC_OPERATOR_ONLY_RE.search(title) or title.lower() == "operator":
         score += 3
         resume = "Machining"
         category = "cnc-operator"
@@ -1234,6 +1243,7 @@ def fetch_workday_records(root: str, now: dt.datetime):
 def fetch_express_records(office: str, now: dt.datetime):
     index = _http_text(f"https://www.expresspros.com/{office}/search-jobs", timeout=8)
     links = re.findall(r'<a\s+href="[^"]*job-detail\?jobId=(\d+)"[^>]*>([^<]+)</a>', index, re.I)
+    requisitions = {}
     for job_id, title in dict.fromkeys(links):
         title = html.unescape(title).strip()
         if not potential_role(title):
@@ -1255,7 +1265,19 @@ def fetch_express_records(office: str, now: dt.datetime):
             address = (posting.get("jobLocation") or {}).get("address") or {}
             loc = ", ".join(filter(None, (address.get("addressLocality"), address.get("addressRegion"))))
             if local_job_location(loc):
-                yield title, loc, url, posting_html_to_text(posting.get("description") or "")
+                body = posting_html_to_text(posting.get("description") or "")
+                salary = (posting.get("baseSalary") or {}).get("value") or {}
+                pay_range = tuple(float(value) for value in re.findall(r"\d+(?:\.\d+)?", str(salary.get("value", ""))))
+                # Recruiters can publish a revised requisition for the same placement.
+                specialty = re.search(r"\b(?:chemicals?|semiconductor|cold storage|food production|sheet metal)\b", body, re.I)
+                key = url
+                if pay_range and specialty:
+                    key = (title.casefold(), " ".join(loc.lower().split()), pay_range, specialty[0].lower().rstrip("s"))
+                previous = requisitions.get(key)
+                if previous is None or posted > previous[0]:
+                    requisitions[key] = (posted, (title, loc, url, body))
+    for _, record in requisitions.values():
+        yield record
 
 
 def fetch_added_board(source: str, prefix: str, board: str, company: str, now: dt.datetime):

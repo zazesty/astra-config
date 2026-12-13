@@ -121,6 +121,13 @@ check("hybrid lift and shop-floor duties outrank a certification mention",
       hybrid_fit["score"] > generic_fit["score"] and generic_fit["duty_score"] == 0)
 check("qualifications do not claim machine tool experience as an actual duty",
       "Run shop equipment or work directly on parts" not in hybrid_fit["duties"])
+operator_fit = scout.classify_job(
+    "Operator", "Fremont", "Machine shop",
+    "Run CNC mills and deburr the parts. Learn setups and tooling alongside experienced machinists.",
+)
+check("an operator title needs evidenced shop duties, and hands-on training counts",
+      operator_fit is not None and "Learn setup, tooling, or machining on the job" in operator_fit["duties"]
+      and scout.classify_job("Operator", "Fremont", "Machine shop", "Answer calls and greet customers.") is None)
 check("5+ years laser operator excluded",
       scout.classify_job("Laser Operator (Precision Sheet metal)", "Fremont, CA", "Craigslist East Bay (Mfg)",
                          body="5+ years experience running Lasers. Knows Fanuc Controls.") is None)
