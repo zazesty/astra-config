@@ -6,7 +6,7 @@
 # Timing budget (2026-12-11, Pure Neon Medium + Self-Healing Sync + Self-Kaizen):
 #   - Pre-flight: self-healing shallow sync of upstream/main (auto-reclone if bloated/stuck)
 #   - 1h30m (1.5h) active problem-solving (00:30 -> 02:00 PT) with full toolkit & adaptive scouting
-#   - ~25m wrap-up + mandatory 1-item Kaizen commit to ~/oma-kaizen/ (--print-timeout 1h55m)
+#   - ~25m wrap-up + mandatory reflection in ~/oma-kaizen/METRICS.jsonl (--print-timeout 1h55m)
 #   - 2h10m outer timeout (130m -> 02:40 PT) + EXIT trap deallocates lean-dev
 #   - 04:30 PT Azure auto-shutdown (shutdown-computevm-lean-dev) as dead-man's switch
 #
@@ -181,15 +181,13 @@ $(oma_scout_guidance)
    - The pre-push hook accepts proof-only batches and rechecks any proof whose receipt is missing or stale. Fix or remove blocked proofs before retrying the batch.
    - Submit verified proofs in FIFO batches of **20–30 files (~25 ideal; flush roughly every 25–30 min and at wrap-up)** using \`OMA_USE_CHECKER_CGROUP=1 python3 ~/.local/share/astra-oma/batch_submit.py --ids ID1,ID2,... --batch-size 30 --model "Gemini 4 Neon"\` on lean-dev. Pass only a ready batch. Run it on main after any active checker finishes and never overlap submissions. The helper pushes, rechecks competition immediately before opening the PR, and queues unavailable checks or contested batches for off-VM pruning. Keep working through later candidates while a batch is queued.
 
-3. **Wrap-Up & Mandatory Self-Kaizen (starting at ${WRAP_TIME}, ~20–25 min):**
+3. **Wrap-Up & Mandatory Reflection (starting at ${WRAP_TIME}, ~20–25 min):**
    - Finish/push/queue any in-progress verified proofs and reset \`~/open-math-agents\` cleanly to \`main\` (\`git clean -fd proofs/\`).
-   - Append one JSON line to \`~/oma-kaizen/METRICS.jsonl\`:
-     \`{"date":"${TODAY}","solved":N,"pts":P,"prs":K,"top_veins":"...","bottleneck":"..."}\`
-   - **Author 1 concrete, tested kaizen improvement** in \`~/oma-kaizen/\` (either sharpen \`PLAYBOOK.md\` with tonight's empirical vein/formalizer/tactic findings OR add/upgrade a helper script in \`~/oma-kaizen/tools/\`). Smoke-test any script edit, then \`git -C ~/oma-kaizen add -A && git -C ~/oma-kaizen commit -m "kaizen(${TODAY}): <short summary>"\`.
+$(oma_reflection_guidance)
    - Safety rail: do NOT modify \`oma-nightly.sh\`, systemd units, or anything on zaz-astra — only \`~/oma-kaizen/\` and \`~/open-math-agents/\` on lean-dev. Do not send emails or notifications.
 
 4. **Final Output (exact last line required for daily evaluator):**
-   \`SUMMARY: total_solved=<N> total_pts=<P> | prs=<K> | kaizen=<1-line summary of tonight's kaizen commit>\`
+   \`SUMMARY: total_solved=<N> total_pts=<P> | prs=<K> | kaizen=<one-line improvement or reflection>\`
 EOF
 
 echo "[$(date -Is)] Launching agy (gemini-4-neon-medium, wrap-up+kaizen cue at $WRAP_TIME, print-timeout 1h55m)..."

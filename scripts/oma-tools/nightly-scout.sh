@@ -72,10 +72,18 @@ oma_scout_guidance() {
    - Scout in bulk. Start with newly merged community statements, favoring compact claims with a concrete proof plan. Pick any cleared starter or reserve. If a family looks hard, switch immediately. If a tactic works, look for similar full problems. Use older full problems when fresh ones run dry.
    - Keep the checkout pinned. From main, refill with \`python3 ~/.local/share/astra-oma/nightly_scout.py --run-id $SCOUT_RUN_ID\`. Add \`--prioritize ID1,ID2\` to screen your own leads, including IDs outside the sample. Only draft targets cleared for this run. Honor cooldowns and use partial results.
    - Run \`~/oma-kaizen/tools/check_batch.sh <id1> <id2> ...\` on ready drafts. Draft or scout the next group while Lean checks the last one. Fix clear errors, save stalled work under \`.oma/nightly-near-misses/\` and pivot when the next step is speculative.
-   - Check \`date +%s\` against the active deadline $WRAP_EPOCH before wrap-up. Keep solving until then. Defer tooling changes and playbook edits until wrap-up.
+   - Check \`date +%s\` against the active deadline $WRAP_EPOCH before wrap-up. Keep solving until then.
+   - Build or adapt helpers in \`~/oma-kaizen/tools/\` on lean-dev whenever they unblock active proof work or speed up this run. Smoke-test before use. Preserve clearance, the upstream checker, receipts and publication checks. Save unrelated maintenance for wrap-up.
    - Count only opened upstream PR URLs as publications. List URLs, queued branches, skipped proofs, Lean receipts and credited points separately.
    - A submitter result of \`queued_after_push_reconciliation\` means the host will handle the confirmed remote commit. A \`push_retry_saved\` result preserves the exact commit locally. Keep solving, and if time permits retry it once at wrap-up with \`OMA_USE_CHECKER_CGROUP=1 python3 ~/.local/share/astra-oma/batch_submit.py --retry-push SHA\` from main.
 
    Preflight shortlist: $SCOUT_SHORTLIST
+EOF
+}
+
+oma_reflection_guidance() {
+    cat <<EOF
+   - Review the run against actual checker and submission results. Identify the most useful improvement and apply it in ~/oma-kaizen/ when supported by evidence. Count improvements already made during solving. Test changed helpers and commit only your intentional changes.
+   - Append one JSON line to ~/oma-kaizen/METRICS.jsonl with date ($TODAY), solved, pts, prs, top_veins, bottleneck and reflection. Record the change and evidence in reflection. If no change was justified, explain why there. Never manufacture an edit or an empty commit.
 EOF
 }

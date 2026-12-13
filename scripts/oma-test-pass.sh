@@ -213,14 +213,13 @@ This is a ${ACTIVE_MIN}-minute live OMA publishing benchmark using $SOLVER with 
 $(oma_scout_guidance)
    - Submit verified proofs in **FIFO batches of 3–8 files (~5 ideal)** with \`OMA_USE_CHECKER_CGROUP=1 python3 ~/.local/share/astra-oma/batch_submit.py --ids ID1,ID2,... --batch-size 8 --agent "$AGENT_CREDIT" --model "$MODEL_CREDIT"\`. Run the submitter on main after any active checker finishes. It rechecks competition before opening the PR and can queue a pushed batch for off-VM screening.
 
-3. **Wrap-Up & Self-Kaizen (at ${WRAP_TIME}, ~10 min):**
+3. **Wrap-Up & Mandatory Reflection (at ${WRAP_TIME}, ~10 min):**
    - Reset \`~/open-math-agents\` cleanly to \`main\` (\`git clean -fd proofs/\`).
-   - Append one JSON line to \`~/oma-kaizen/METRICS.jsonl\`.
-   - Author 1 concrete, tested kaizen improvement in \`~/oma-kaizen/\` (\`PLAYBOOK.md\` or a helper script in \`tools/\`) and \`git -C ~/oma-kaizen commit\`.
+$(oma_reflection_guidance)
    - Do NOT touch anything on zaz-astra. Do not send emails or notifications.
 
 4. **Final Output (exact last line):**
-   \`SUMMARY: total_solved=<N> total_pts=<P> | prs=<K> | kaizen=<1-line summary>\`
+   \`SUMMARY: total_solved=<N> total_pts=<P> | prs=<K> | kaizen=<one-line improvement or reflection>\`
 EOF
 
 echo "[$(date -Is)] Launching $SOLVER ($MODEL, wrap-up+kaizen cue at $WRAP_TIME, run budget ${PRINT_MIN}m)..."

@@ -4,6 +4,8 @@ The scheduled and short runs copy the checker, scout and submission helpers to `
 
 ## Nightly recovery checks
 
+Scheduled and short interactive solver prompts allow tested helper changes on lean-dev during solving when they help the active run. Preserve the checker, clearance and publication safeguards. At wrap-up the solver must review the evidence and record its reflection in METRICS.jsonl. An improvement made during solving counts. A reasoned decision that no change is warranted requires no code or playbook commit.
+
 Short validation runs write their completion recap only to the local run log. The scheduled morning report remains enabled.
 
 - Only full problems qualify. Recent additions go first by hour. Within each hour prefer formalizers with a good solve history (or source history when unknown), then compact statements. The solver can change families, work on any cleared target or nominate a batch outside the sample for screening. The reserve explores other sources. Previously unproductive starters move back for seven days. Older full problems remain available. Live competition clearance applies throughout.
