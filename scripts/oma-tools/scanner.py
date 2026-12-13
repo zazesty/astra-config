@@ -193,6 +193,7 @@ def scan_candidates(
     sample_seed: int | None = None,
     include_reductions: bool = True,
     requested_ids: set[str] | None = None,
+    merged_ages: dict[str, float] | None = None,
 ) -> list[dict[str, Any]]:
     data_dir = repo_root / "data"
     proofs_dir = repo_root / "proofs"
@@ -224,6 +225,8 @@ def scan_candidates(
         recent_ages = fetch_recent_statement_ages(repo_root)
     else:
         recent_ages = fetch_recent_statement_ages(repo_root, max_commits=24, include_reductions=include_reductions)
+    for pid, age in (merged_ages or {}).items():
+        recent_ages[pid] = min(age, recent_ages.get(pid, age))
     now_ts = time.time()
 
     # Collect extra metadata for community-formalized statements
@@ -271,7 +274,12 @@ def scan_candidates(
         if requested_ids is not None:
             new_files = [path for path in new_files if path.stem in requested_ids]
         elif disk_scan_limit is not None:
-            new_files = disk_sample(new_files, recent_ages, disk_scan_limit, sample_seed)
+            if merged_ages is not None:
+                fresh = [p for p in new_files if recent_ages.get(p.stem, 25) <= 24]
+                older = [p for p in new_files if recent_ages.get(p.stem, 25) > 24]
+                new_files = fresh + disk_sample(older, recent_ages, max(0, disk_scan_limit - len(fresh)), sample_seed)
+            else:
+                new_files = disk_sample(new_files, recent_ages, disk_scan_limit, sample_seed)
         for sfile in new_files:
             pid = sfile.stem
             ssan = "S_" + re.sub(r"[^A-Za-z0-9]", "_", pid)

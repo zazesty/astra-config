@@ -21,6 +21,13 @@ prepare_oma_scout() {
             echo "OMA scout: snapshot transfer failed, using prior fresh claims and live checks"
         fi
     fi
+    local additions="$HOME/.local/state/oma-nightly/merged-statements.json"
+    if [ -s "$additions" ]; then
+        if ! timeout 15s ssh -o ConnectTimeout=6 -o BatchMode=yes "$vm" \
+            'cd ~/.local/share/astra-oma && cat > merged.tmp && mv merged.tmp merged-statements.json' < "$additions"; then
+            echo "OMA scout: new statement history transfer failed, using local history"
+        fi
+    fi
     if ! python3 "$tools_dir/recent_starters.py" | timeout 15s ssh -o ConnectTimeout=6 -o BatchMode=yes "$vm" \
         'cd ~/.local/share/astra-oma && cat > recent.tmp && mv recent.tmp recent.json'; then
         echo "OMA scout: recent starters unavailable"
@@ -61,7 +68,7 @@ run_oma_solver() {
 
 oma_scout_guidance() {
     cat <<EOF
-   - Inspect at most eight cleared targets before starting a draft. Launch a genuine Lean attempt within five minutes. Full problems only. Never scout, draft or submit reductions, including sibling steps, regardless of playbook guidance. The host aborts at five minutes without a fresh checker launch. Start with a cleared community statement with a concrete short proof plan. Skip expensive certificate searches. Spend at most two minutes scouting between attempts and four minutes per target before pivoting. Save unfinished work. If nothing is cleared, refill after cooldown and report the blockage. Never bypass clearance.
+   - Inspect at most eight cleared targets before starting a draft. Launch a genuine Lean attempt within five minutes. Full problems only. Never scout, draft or submit reductions, including sibling steps, regardless of playbook guidance. The host aborts at five minutes without a fresh checker launch. Start with newly merged, cleared community statements (age_hours at most 24, newest hour first). Prefer a concrete short proof plan. Use older full problems when no tractable new target is available. Skip expensive certificate searches. Spend at most two minutes scouting between attempts and four minutes per target before pivoting. Save unfinished work. If nothing is cleared, refill after cooldown and report the blockage. Never bypass clearance.
    - Check \`date +%s\` against the active deadline $WRAP_EPOCH before wrap-up. Keep solving until then. Defer tooling changes and playbook edits until wrap-up.
    - Count only opened upstream PR URLs as publications. Report queued branches, skipped proofs and Lean receipts separately. Include the actual PR URLs before the final summary.
    - Maximize distinct verified full proofs published per hour. Track credited points separately. The shortlist favors frequently solved statement families, freshness, estimated difficulty and check cost. GitHub screening covers exact IDs in open PR titles and explicit proof paths in their bodies.

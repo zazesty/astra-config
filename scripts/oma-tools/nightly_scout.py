@@ -22,6 +22,17 @@ STARTER_SIZE = 8
 CLAIMS_PATH = Path(__file__).with_name("open-claims.json")
 
 
+def merged_ages(now):
+    try:
+        data = json.loads(Path(__file__).with_name("merged-statements.json").read_text())
+        if 0 <= now - data["as_of"] <= 7200:
+            return {pid: (now - ts) / 3600 for pid, ts in data["added"].items()
+                    if isinstance(ts, int) and 0 <= now - ts <= 86400}
+    except (OSError, KeyError, ValueError, TypeError, AttributeError):
+        pass
+    return {}
+
+
 def indexed_claims(now):
     """An absent or stale snapshot always falls back to live screening."""
     try:
@@ -93,7 +104,7 @@ def coverage_rates(repo):
 def candidate_pool(repo, run_id=None, requested_ids=None):
     ranked = scan_candidates(repo, tier="neon", limit=None, skip_gh=True,
                              disk_scan_limit=1024, sample_seed=run_id, requested_ids=requested_ids,
-                             include_reductions=False)
+                             include_reductions=False, merged_ages=merged_ages(time.time()))
     rates, authors, form = coverage_rates(repo) if requested_ids is None else ({}, {}, {})
     statements, known = [], []
     for row in ranked:
@@ -114,16 +125,19 @@ def candidate_pool(repo, run_id=None, requested_ids=None):
     statements.sort(key=lambda row: -row["rank_score"])
     pool = statements + known
     return [
-        {key: row[key] for key in ("id", "file", "kind", "points", "rank_score")}
+        {key: row[key] for key in ("id", "file", "kind", "points", "rank_score", "age_hours")
+         if row.get(key) is not None}
         for row in pool
     ]
 
 
 def order_available(pool, run_id, previous):
     """Preserve the best surviving starters. Explore in the reserve only."""
-    fresh, known, deferred = [], [], []
+    merged, fresh, known, deferred = [], [], [], []
     for row in pool:
-        if row["id"] in previous:
+        if row.get("age_hours", 25) <= 24 and row.get("file", "").startswith("statements/"):
+            merged.append(row)
+        elif row["id"] in previous:
             deferred.append(row)
         elif row.get("kind") == "known":
             known.append(row)
@@ -149,7 +163,10 @@ def order_available(pool, run_id, previous):
     for i in range(max(len(known), math.ceil(len(fresh) / STARTER_SIZE))):
         ordered.extend(fresh[i * STARTER_SIZE:(i + 1) * STARTER_SIZE])
         ordered.extend(known[i:i + 1])
-    return ordered + deferred
+    # Recent additions win even over highly ranked older statements. Within
+    # each hour favor untried targets, then preserve the tractability ranking.
+    merged.sort(key=lambda row: (int(row["age_hours"]), row["id"] in previous))
+    return merged + ordered + deferred
 
 
 def screen_next(pool, read):
@@ -279,6 +296,7 @@ def refill(repo, state_path, run_id, base, prioritize=()):
         state["next_search"] = int(time.time()) + ERROR_BACKOFF
     write_state(state_path, state)
     result = {"status": "partial" if error and screened else "unavailable" if error else "ok",
+              "merged_24h_cleared": sum(row.get("age_hours", 25) <= 24 for row in ready),
               "starter": ready[:STARTER_SIZE], "reserve": ready[STARTER_SIZE:],
               "indexed_skips": skipped, "priority_skips": reasons, "searches": searches, "screened": screened,
               "remaining": len(state["remaining"])}

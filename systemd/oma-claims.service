@@ -1,10 +1,11 @@
 [Unit]
-Description=Refresh the OMA open proof claim index
+Description=Refresh OMA proof claims and newly merged statements
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=oneshot
 UMask=0077
-TimeoutStartSec=290
+TimeoutStartSec=510
 ExecStart=/usr/bin/python3 /root/astra-config/scripts/oma-tools/claim_index.py
+ExecStartPost=-/usr/bin/python3 /root/astra-config/scripts/oma-tools/merged_statements.py
