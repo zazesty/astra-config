@@ -87,7 +87,7 @@ def render_checklist_page(cfg: dict, state: dict, banner: str = "", undo_url: st
     return f"""<!doctype html>
 <html><head><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Job Checklist</title></head>
-<body style="font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;max-width:560px;margin:0 auto;padding:18px;color:#202124;">
+<body style="font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;max-width:560px;margin:0 auto;padding:18px;background-color:#fff;color:#202124;">
   {banner_html}
   <h3 style="margin-top:0;">Today's Checklist</h3>
   <ol style="padding-left:20px;">{body_list}</ol>
@@ -110,7 +110,7 @@ def render_snooze_page(cfg: dict, iid: str, it: dict, sig: str, error: str = "")
     return f"""<!doctype html>
 <html><head><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Snooze Job Action</title></head>
-<body style="font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;max-width:520px;margin:0 auto;padding:18px;color:#202124;">
+<body style="font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;max-width:520px;margin:0 auto;padding:18px;background-color:#fff;color:#202124;">
   {err_html}
   <h3 style="margin-top:0;">Snooze Task</h3>
   <p style="margin:0 0 16px 0;"><strong>{title_e}</strong> <span style="color:#555;">— {comp_e}</span></p>
@@ -149,7 +149,7 @@ def render_notes_page(cfg: dict, iid: str, it: dict, sig: str, error: str = "") 
     return f"""<!doctype html>
 <html><head><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Log Answers</title></head>
-<body style="font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;max-width:560px;margin:0 auto;padding:18px;color:#202124;">
+<body style="font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;max-width:560px;margin:0 auto;padding:18px;background-color:#fff;color:#202124;">
   {err_html}
   <h3 style="margin-top:0;">Log Answers &amp; Status</h3>
   <p style="margin:0 0 12px 0;"><strong>{title_e}</strong> <span style="color:#555;">— {comp_e}</span></p>
@@ -207,6 +207,18 @@ def make_handler(cfg: dict):
 
             # Tailscale Funnel may strip or keep the mount prefix depending on config; support both.
             rel = path[len(mount):] if path.startswith(mount) else path
+
+            if rel.startswith("/apply/"):
+                job_id = rel[len("/apply/"):]
+                if not scout.POSTING_ID.fullmatch(job_id):
+                    self._send(404, "Unknown posting", "text/plain")
+                    return
+                self.send_response(302)
+                self.send_header("Location", scout.FOUNDATIONAL_BOARD + job_id + "/application")
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                return
 
             if rel == "/list":
                 sig = (qs.get("sig") or [""])[0]

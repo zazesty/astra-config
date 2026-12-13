@@ -401,6 +401,18 @@ check("Wednesday snooze_until makes warm-aerotek eligible", "warm-aerotek" in we
 # 3. Email rendering: no status/progress report, has tel: links, verbatim script, Done/Snooze/Skip links
 cfg = scout.load_or_init_config()
 subj, html_body, text_body = scout.render_email(fri_items, cfg, fri)
+check("email has a solid background behind text", '<td bgcolor="#ffffff"' in html_body and "background-color:#ffffff;color:#202124" in html_body)
+job_id = "11111111-2222-3333-4444-555555555555"
+posting = {**fake_online[0], "url": scout.FOUNDATIONAL_BOARD + job_id}
+_, markup, plain = scout.render_email([posting], cfg, fri)
+check("both email versions keep the board space out of the link",
+      all("/apply/" + job_id in body and "%20" not in body for body in (markup, plain)))
+express_job = {**fake_online[0], "source": "express", "url": "https://jobs.expresspros.com/job/14623126"}
+_, markup, plain = scout.render_email([scout.express_guidance(express_job)], cfg, fri)
+check("Express uses recruiter follow-up", "follow-up" in markup and "View posting" in plain and "Apply:" not in plain)
+sent_state = {"items": {"setup-express-onboard": {"resume_sent": True, "status": "snoozed", "snooze_until": "2026-12-14"}}}
+monday = scout.select_daily_items([], sent_state, scout.now_pt("2026-12-14"), cfg=test_cfg)
+check("after resume submission the reminder follows up", any(i["title"] == "Follow up with Express Fremont" for i in monday))
 check("email has clickable tel: link", 'href="tel:5102379470"' in html_body)
 check("email has verbatim Say: script", "<strong>Say:</strong>" in html_body and 'Say: "' in text_body)
 check("email has Done links", ">Done</a>" in html_body and "/act?" in html_body)

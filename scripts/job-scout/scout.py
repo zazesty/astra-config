@@ -812,6 +812,31 @@ def verify_token(secret: str, payload: str, sig: str) -> bool:
     return hmac.compare_digest(expected, sig or "")
 
 
+# Keep the original posting URL as the stable identity for Done/Snooze.
+# Mail clients can rewrite the space in this board name. Only accept a UUID.
+FOUNDATIONAL_BOARD = "https://jobs.ashbyhq.com/Foundational%20Industries/"
+POSTING_ID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
+
+
+def email_link(cfg, url):
+    if url.startswith(FOUNDATIONAL_BOARD):
+        job_id = url[len(FOUNDATIONAL_BOARD):].rstrip("/").removesuffix("/application")
+        if POSTING_ID.fullmatch(job_id):
+            return f"{cfg['funnel_base_url']}{cfg['funnel_path']}/apply/{job_id}"
+    return url
+
+
+def express_guidance(item):
+    if item.get("source") != "express":
+        return item
+    number = item["url"].rstrip("/").split("/")[-1]
+    action = {
+        "14623126": "At your next Express follow-up, ask about Hayward #14623126. You already sent your résumé and preferences. This role stages materials for production and involves chemicals. Confirm weekday hours and the commute to Laney before agreeing to a referral.",
+        "14592044": "Skip Fremont #14592044 unless Express confirms it supports manufacturing. The posting focuses on order picking and distribution.",
+    }.get(number, f"Ask your Express contact about #{number} using the résumé on file. Confirm production work and first-shift hours. Apply separately only if requested.")
+    return {**item, "action": action, "est_min": 2, "resume": "On file"}
+
+
 def action_url(cfg: dict, item_id: str, action: str) -> str:
     sig = sign_token(cfg["hmac_secret"], f"{item_id}:{action}")
     q = urllib.parse.urlencode({"id": item_id, "do": action, "sig": sig})
@@ -1539,6 +1564,13 @@ def select_daily_items(
             continue
         if is_snoozed_and_waiting(rec, now_dt):
             continue
+        if task["id"] == "setup-express-onboard" and (rec or {}).get("resume_sent"):
+            if weekend:
+                continue
+            task = {**task, "title": "Follow up with Express Fremont", "url": "",
+                    "action": "If you haven’t heard back, confirm receipt and ask about next steps.",
+                    "script": "Hi, I sent my résumé and preferences on Friday. Could you check whether Hayward Material Handler #14623126 is still open and confirm the shift hours? Can you refer me with my existing profile?",
+                    "resume": "On file", "est_min": 5, "call_window": "8 AM–4:30 PM weekdays"}
         if can_add(task):
             add_item(task)
 
@@ -1576,7 +1608,7 @@ def select_daily_items(
             continue
         if is_snoozed_and_waiting(rec, now_dt):
             continue
-        eligible_online.append(job)
+        eligible_online.append(express_guidance(job))
     eligible_online.sort(key=lambda job: job.get("score", 0), reverse=True)
     for job in eligible_online:
         if len(selected) >= MAX_ITEMS:
@@ -1640,7 +1672,7 @@ def render_email(items: list[dict], cfg: dict, now_dt: dt.datetime):
         act_e = html.escape(it["action"])
         res_e = html.escape(it.get("resume", "Manufacturing"))
         est = int(it.get("est_min", 6))
-        url = it.get("url") or ""
+        url = email_link(cfg, it.get("url") or "")
         phone = it.get("phone") or ""
         call_win = it.get("call_window") or ""
         script = it.get("script") or ""
@@ -1697,7 +1729,8 @@ def render_email(items: list[dict], cfg: dict, now_dt: dt.datetime):
         if notes:
             text_lines.append(f"   Saved notes: {notes}")
         if url:
-            text_lines.append(f"   Apply: {url}")
+            label = "View posting" if it.get("source") == "express" else "Apply"
+            text_lines.append(f"   {label}: {url}")
         if notes_u:
             text_lines.append(f"   Log answers: {notes_u}")
         text_lines.append(f"   Done: {done_u}")
@@ -1717,7 +1750,7 @@ def render_email(items: list[dict], cfg: dict, now_dt: dt.datetime):
   <div>
     {notes_btn_html}
     <a href="{html.escape(done_u)}" style="display:inline-block;padding:5px 12px;background:#188038;color:#fff;text-decoration:none;border-radius:4px;font-size:13px;margin-right:8px;">Done</a>
-    <a href="{html.escape(snooze_u)}" style="display:inline-block;padding:5px 12px;background:#fef7e0;color:#b06000;border:1px solid #f6c343;text-decoration:none;border-radius:4px;font-size:13px;margin-right:8px;">Snooze</a>
+    <a href="{html.escape(snooze_u)}" style="display:inline-block;padding:5px 12px;background:#fef7e0;color:#834600;border:1px solid #f6c343;text-decoration:none;border-radius:4px;font-size:13px;margin-right:8px;">Snooze</a>
     <a href="{html.escape(skip_u)}" style="display:inline-block;padding:5px 12px;background:#e8eaed;color:#333;text-decoration:none;border-radius:4px;font-size:13px;">Skip</a>
   </div>
 </li>"""
@@ -1725,13 +1758,17 @@ def render_email(items: list[dict], cfg: dict, now_dt: dt.datetime):
 
     text_lines.append(f"Checklist page: {chk_url}")
     html_body = f"""<!doctype html>
-<html><body style="font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;max-width:640px;margin:0 auto;padding:16px;color:#202124;">
+<html><head><meta name="color-scheme" content="light">
+<meta name="supported-color-schemes" content="light"></head>
+<body bgcolor="#ffffff" style="margin:0;background-color:#ffffff;color:#202124;">
+<table role="presentation" width="100%" cellspacing="0" cellpadding="0" bgcolor="#ffffff" style="max-width:640px;margin:0 auto;background-color:#ffffff;">
+<tr><td bgcolor="#ffffff" style="background-color:#ffffff;color:#202124;padding:16px;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;">
   <h3 style="margin:0 0 12px 0;">Today's job actions ({len(items)} items, ~{total_min}m)</h3>
   <ol style="padding-left:20px;margin:0;">
     {''.join(html_rows)}
   </ol>
   <p style="margin-top:16px;font-size:13px;"><a href="{html.escape(chk_url)}" style="color:#0b57d0;">Open clickable checklist</a></p>
-</body></html>"""
+</td></tr></table></body></html>"""
     return subject, html_body, "\n".join(text_lines) + "\n"
 
 
@@ -1961,6 +1998,7 @@ def run_daily(
                 prev = state["items"].get(it["id"], {})
                 state["items"][it["id"]] = {
                     **it,
+                    **({"resume_sent": True} if prev.get("resume_sent") else {}),
                     "status": "pending",
                     "first_shown_at": prev.get("first_shown_at") or ts,
                     "last_shown_at": ts,
