@@ -351,6 +351,9 @@ def section_job_scout(state_dir: Path = JOB_SCOUT_STATE_DIR) -> str:
             f"- Last {len(recent)} runs: avg {avg_cnt:.1f} items/day (min {min(counts)}, max {max(counts)}); "
             f"under-2-item days: {', '.join(low_days) if low_days else 'none'}"
         )
+        if any("new_online" in row for row in recent):
+            new_online = sum(int(row.get("new_online", 0)) for row in recent)
+            lines.append(f"- First-time online opportunities emailed in tracked runs: {new_online}")
         if src_agg:
             src_parts = [
                 f"{s}: {v['hits']} hits ({v['ok']} ok / {v['err']} err)"

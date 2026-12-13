@@ -20,7 +20,7 @@ say() { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
 # -----------------------------------------------------------------------------
 say "1/10  APT packages (curl, git, tailscale)"
 apt-get update -qq
-apt-get install -y curl git python3 poppler-utils tmux
+apt-get install -y curl git python3 python3-langdetect poppler-utils tmux
 if ! command -v tailscale >/dev/null; then
   curl -fsSL https://pkgs.tailscale.com/stable/debian/trixie.noarmor.gpg \
     | tee /usr/share/keyrings/tailscale-archive-keyring.gpg >/dev/null

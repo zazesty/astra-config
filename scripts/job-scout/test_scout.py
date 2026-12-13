@@ -8,7 +8,7 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
-from contextlib import redirect_stderr
+from contextlib import nullcontext, redirect_stderr
 from http.server import ThreadingHTTPServer
 from io import StringIO
 from pathlib import Path
@@ -47,7 +47,7 @@ check("mfg forklift San Leandro included -> Manufacturing",
 check("metal service center forklift Hayward INCLUDED -> Manufacturing",
       (scout.classify_job("Warehouse Forklift Operator", "Hayward, CA", "Bay Metal Service Center") or {}).get("resume") == "Manufacturing")
 check("Fremont core city included",
-      (scout.classify_job("Material Handler / Forklift", "Fremont, CA", "MedTech OEM") or {}).get("score", 0) >= 55)
+      scout.classify_job("Material Handler / Forklift", "Fremont, CA", "MedTech OEM") is not None)
 fork_score = (scout.classify_job("Forklift / Material Handler", "Hayward, CA", "Bay Fab") or {}).get("score", 0)
 helper_score = (scout.classify_job("Machine Shop Helper", "Hayward, CA", "Bay Fab") or {}).get("score", 0)
 cnc_op_score = (scout.classify_job("CNC Operator", "Hayward, CA", "Bay Fab") or {}).get("score", 0)
@@ -70,6 +70,57 @@ check("non-East-Bay excluded",
 check("9am-6pm shift in body excluded (Laney conflict)",
       scout.classify_job("Warehouse Shipping & Receiving Staff", "Fremont, CA", "Craigslist East Bay (Labor/Forklift)",
                          body="Work hours: Mon-Fri: 9:00 am - 6:00 pm. Forklift and manufacturing.") is None)
+spanish_body = (
+    "Estamos buscando un operador de máquina CNC para trabajar en una empresa que fabrica muebles. "
+    "Se requiere experiencia previa y capacidad para leer planos. Envíe su nombre y experiencia laboral."
+)
+english_body = "Operate a forklift and stage materials for the production team. Day shift 7am to 3:30pm."
+for schedule in (
+    "Tuesday through Friday - 7:30 am to 5:30.",
+    "Shift ends at 5:30 p.m.",
+    "Hours 07:30–17:30.",
+    f"{'Production duties. ' * 80} Shift: 7:30–5:30",
+):
+    check(f"late finish excluded: {schedule[-55:]}",
+          scout.classify_job("Handyman, Installers , Sheet metal", "Hayward", "Belaire", schedule) is None)
+for schedule in ("7:30 am to 5:25 pm", "5:30 am to 2 pm", "1:30 am to 5:30 am"):
+    check(f"schedule without a late finish stays eligible: {schedule}",
+          scout.classify_job("Forklift Operator", "Hayward", "Bay Fab", schedule) is not None)
+check("Spanish-only job description excluded even with English title",
+      scout.classify_job("CNC Machine Operator", "Oakland", "Bay Fab", spanish_body) is None)
+check("bilingual description stays eligible",
+      scout.classify_job("Operador CNC", "Oakland", "Bay Fab", f"{spanish_body}\n{english_body}") is not None)
+alternate_hours = "Day shift: 8:00 AM – 4:30 PM\nSwing shift: 2:00 PM – 10:30 PM"
+check("explicit day shift stays eligible when swing is separately offered",
+      scout.day_schedule("Material Handler", alternate_hours) == ("8:00 AM – 4:30 PM", 16 * 60 + 30))
+check("rotating day and swing job stays excluded",
+      scout.day_schedule("Material Handler", f"{alternate_hours}\nMust work both shifts.") is None)
+check("a separately advertised 5:30 PM day shift stays excluded",
+      scout.day_schedule("Material Handler", alternate_hours.replace("4:30 PM", "5:30 PM")) is None)
+check("mixed shifts with ambiguous daytime hours stay excluded",
+      scout.day_schedule("Material Handler", "Day shift or swing shift; 8 to 10 hours.") is None)
+check("implicit 6 PM and afternoon-to-midnight finishes stay excluded",
+      scout.day_schedule("Material Handler", "Shift: 8am to 6:00") is None
+      and scout.day_schedule("Material Handler", "Schedule: 3:30 PM to 12:10 AM") is None)
+
+dated_today = scout.now_pt("2026-12-12")
+check("postings exactly 29 days old are eligible and day 30 is excluded",
+      scout.recent_posting("2026-11-13", dated_today) and not scout.recent_posting("2026-11-12", dated_today))
+check("postings with missing dates are unverified",
+      not scout.recent_posting(None, dated_today))
+hybrid_body = (
+    "Responsibilities:\nOperate forklifts to move sheet metal.\n"
+    "Stage materials and fixtures for the production line.\nReceive shipments and unload trucks.\n"
+    "Qualifications:\nExperience operating CNC mills preferred."
+)
+hybrid_fit = scout.classify_job("Stockroom Clerk", "Hayward", "Bay Fab", hybrid_body)
+generic_fit = scout.classify_job("Material Handler", "Hayward", "Bay Fab", "Count boxes. Forklift certification preferred.")
+check("stockroom title qualifies when duties are in production",
+      hybrid_fit is not None and hybrid_fit["tier"] == "A")
+check("hybrid lift and shop-floor duties outrank a certification mention",
+      hybrid_fit["score"] > generic_fit["score"] and generic_fit["duty_score"] == 0)
+check("qualifications do not claim machine tool experience as an actual duty",
+      "Run shop equipment or work directly on parts" not in hybrid_fit["duties"])
 check("5+ years laser operator excluded",
       scout.classify_job("Laser Operator (Precision Sheet metal)", "Fremont, CA", "Craigslist East Bay (Mfg)",
                          body="5+ years experience running Lasers. Knows Fanuc Controls.") is None)
@@ -103,6 +154,81 @@ cl_filtered = scout.parse_craigslist_html(
     fetch_body=lambda _u: "Work hours: Mon-Fri 9:00 am - 6:00 pm",
 )
 check("Craigslist body fetch drops 9am-6pm posting", len(cl_filtered) == 0)
+check("Craigslist skips postings whose full description is unavailable",
+      not scout.parse_craigslist_html(sample_cl_html, "Craigslist East Bay (Mfg)", fetch_body=lambda _u: ""))
+
+# The online sources must supply their description to the same screen.
+def source_fixture(title, body, index):
+    url = f"https://example.test/{index}"
+    today = scout.now_pt()
+    return (
+        {"title": title, "location": {"name": "Oakland"}, "absolute_url": url,
+         "content": f"&lt;p&gt;{body}&lt;/p&gt;", "updated_at": today.isoformat()},
+        {"text": title, "categories": {"location": "Oakland"}, "hostedUrl": url,
+         "lists": [{"content": f"<li>{body}</li>"}], "createdAt": int(today.timestamp() * 1000)},
+        {"title": title, "location": "Oakland", "jobUrl": url, "descriptionPlain": body,
+         "publishedAt": today.isoformat()},
+    )
+
+
+gh, lever, ashby = zip(
+    source_fixture("Forklift Operator", "Schedule 7:30 am to 5:30", "late"),
+    source_fixture("CNC Machine Operator", spanish_body, "spanish"),
+    source_fixture("Forklift Operator", english_body, "day"),
+)
+with (
+    patch.object(scout, "GREENHOUSE_BOARDS", [("test", "Greenhouse")]),
+    patch.object(scout, "LEVER_BOARDS", [("test", "Lever")]),
+    patch.object(scout, "ASHBY_BOARDS", [("test", "Ashby")]),
+    patch.object(scout, "CRAIGSLIST_BOARDS", []),
+    patch.object(scout, "WORKDAY_BOARDS", []),
+    patch.object(scout, "BAMBOOHR_BOARDS", []),
+    patch.object(scout, "EXPRESS_BOARDS", []),
+    patch.object(scout, "_http_json", side_effect=[
+        {"jobs": gh},
+        [{**j, "hostedUrl": j["hostedUrl"] + "/lever"} for j in lever],
+        {"jobs": [{**j, "jobUrl": j["jobUrl"] + "/ashby"} for j in ashby]},
+    ]) as source_requests,
+):
+    source_matches = scout.fetch_online_jobs(scout.now_pt())
+check("Greenhouse requests full descriptions", source_requests.call_args_list[0].args[0].endswith("?content=true"))
+check("all ATS sources retain early forklift jobs and reject late or Spanish-only postings",
+      {j["url"] for j in source_matches} == {
+          "https://example.test/day", "https://example.test/day/lever", "https://example.test/day/ashby",
+      })
+
+with patch.object(scout, "_http_json", side_effect=[
+    {"result": [{"id": 42, "jobOpeningName": "Stockroom Clerk", "location": {"city": "Hayward", "state": "CA"}}]},
+    {"result": {"jobOpening": {"jobOpeningStatus": "Open", "datePosted": "2026-11-13",
+                               "description": f"<p>{hybrid_body}</p>"}}},
+]):
+    bamboo = list(scout.fetch_bamboohr_records("factory", dated_today))
+check("BambooHR returns full duties from an active listing at the inclusive 29-day limit",
+      len(bamboo) == 1 and bamboo[0][1] == "Hayward, CA" and "Operate forklifts" in bamboo[0][3])
+
+workday_page = {"jobPostings": [
+    {"title": "Material Handler (Day Shift)", "locationsText": "Fremont, CA",
+     "externalPath": "/job/handling", "postedOn": "Posted 22 Days Ago"},
+    {"title": "Material Handler", "locationsText": "Fremont, CA",
+     "externalPath": "/job/old", "postedOn": "Posted 30+ Days Ago"},
+]}
+workday_info = {"jobPostingInfo": {"startDate": "2026-11-20", "location": "Fremont, CA",
+                                  "jobDescription": hybrid_body, "externalUrl": "https://example.test/handling"}}
+with patch.object(scout, "_http_json", side_effect=[workday_page, workday_info, {}, {}, {}]) as workday_http:
+    workday = list(scout.fetch_workday_records("https://example.test", dated_today))
+check("Workday resolves the recent listed role and skips fetching the expired candidate",
+      len(workday) == 1 and workday[0][2] == "https://example.test/handling" and workday_http.call_count == 5)
+
+express_index = '<h3><a href="https://example.test/job-detail?jobId=42">Material Handler</a></h3>'
+express_page = (
+    '<script type="application/ld+json">{"@type":"JobPosting","datePosted":"11/30/2026",'
+    '"jobLocation":{"address":{"addressLocality":"Hayward","addressRegion":"CA"}},'
+    '"description":"Operate forklifts on a production line."}</script>'
+)
+with patch.object(scout, "_http_text", side_effect=[express_index, express_page]):
+    express = list(scout.fetch_express_records("test", dated_today))
+check("Express uses the live requisition description and structured date",
+      len(express) == 1 and express[0][2] == "https://jobs.expresspros.com/job/42")
 
 # Greenhouse errors identify the board and leave later boards fetchable.
 greenhouse_stats = {}
@@ -115,6 +241,9 @@ with (
     patch.object(scout, "LEVER_BOARDS", []),
     patch.object(scout, "ASHBY_BOARDS", []),
     patch.object(scout, "CRAIGSLIST_BOARDS", []),
+    patch.object(scout, "WORKDAY_BOARDS", []),
+    patch.object(scout, "BAMBOOHR_BOARDS", []),
+    patch.object(scout, "EXPRESS_BOARDS", []),
     patch.object(scout, "_http_json", side_effect=[
         urllib.error.HTTPError("https://example.com/missing", 404, "Not Found", None, None),
         urllib.error.HTTPError("https://example.com/unavailable", 503, "Unavailable", None, None),
@@ -190,7 +319,7 @@ wed_items = scout.select_daily_items(fake_online, empty_state, wed, cfg=test_cfg
 check("Wednesday behaves as normal weekday (2..7 items, <=60m)",
       2 <= len(wed_items) <= 7 and sum(i["est_min"] for i in wed_items) <= 60)
 
-# 2a-bis. ~60% Pri A / ~40% Pri B mix, Pri C overflow-only
+# 2a-bis. Online leads rank by evidence and schedule rather than role title family.
 mixed_online = (
     [{"id": f"a-{i}", "kind": "online", "tier": "A", "title": f"Forklift {i}", "company": "Co",
       "action": "Apply", "resume": "Manufacturing", "est_min": 6, "url": f"https://ex.com/a{i}", "score": 80 - i} for i in range(5)]
@@ -201,11 +330,16 @@ mixed_online = (
 )
 mixed_pick = scout.select_daily_items(mixed_online, empty_state, sat, setup_tasks=[], warm_leads=[], shop_targets=[])
 tier_counts = {t: sum(1 for i in mixed_pick if i.get("tier") == t) for t in ("A", "B", "C")}
-check("7-item A/B/C pool picks 4A + 3B + 0C (C overflow-only)",
-      tier_counts == {"A": 4, "B": 3, "C": 0})
+check("7-item online pool selects the seven highest scores",
+      tier_counts == {"A": 5, "B": 2, "C": 0})
 c_overflow_pick = scout.select_daily_items(mixed_online[:2] + mixed_online[5:6] + mixed_online[10:], empty_state, sat, setup_tasks=[], warm_leads=[], shop_targets=[])
-check("Pri C appears only as overflow when A+B < 7",
+check("lower-scoring CNC jobs fill available slots",
       sum(1 for i in c_overflow_pick if i.get("tier") == "C") == 3 and len(c_overflow_pick) == 6)
+best_cnc = {**mixed_online[10], "score": 120}
+shop_pick = scout.select_daily_items(mixed_online[:10] + [best_cnc], empty_state, sat,
+                                    setup_tasks=[], warm_leads=[], shop_targets=[])
+check("high-value shop duties can outrank the forklift title tier",
+      shop_pick[0]["id"] == best_cnc["id"])
 
 # 2b. Snooze eligibility rules (delayed until not-before date, subject to usual email rules)
 mon = scout.now_pt("2026-12-07")  # Monday
@@ -417,6 +551,29 @@ try:
         scout.evaluate_peopleready_answers = _orig_eval
 finally:
     httpd.shutdown()
+
+# 8. One-time delivery waits for the requested time and records an idempotent receipt.
+target = dated_today.replace(hour=17, minute=0)
+delivery_state = {"items": {}}
+with (
+    patch.object(scout, "state_lock", return_value=nullcontext()),
+    patch.object(scout, "load_state", return_value=delivery_state),
+    patch.object(scout, "load_or_init_config", return_value=cfg),
+    patch.object(scout, "save_state"),
+    patch.object(scout, "fetch_online_jobs", return_value=[]),
+    patch.object(scout, "select_daily_items", return_value=[]),
+    patch.object(scout, "record_run_metrics"),
+    patch.object(scout.time, "time", side_effect=[target.timestamp() - 2, target.timestamp(), target.timestamp()]),
+    patch.object(scout.time, "sleep") as scheduled_sleep,
+    patch.object(scout, "send_resend_email", return_value=True) as scheduled_send,
+):
+    first = scout.run_daily(send_at=target, delivery_key="test-delivery", send_empty=True)
+    second = scout.run_daily(send_at=target, delivery_key="test-delivery", send_empty=True)
+check("scheduled send waits for the target and sends an explicit empty digest",
+      first == 0 and scheduled_sleep.call_args.args == (2,)
+      and "No eligible" in scheduled_send.call_args.args[2])
+check("one-time email receipt prevents resending on an invocation retry",
+      second == 0 and scheduled_send.call_count == 1 and "test-delivery" in delivery_state["deliveries"])
 
 print(f"\njob-scout tests: {passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)

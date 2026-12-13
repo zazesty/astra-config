@@ -17,12 +17,18 @@ import os
 import re
 import secrets
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from zoneinfo import ZoneInfo
+
+from langdetect import DetectorFactory, LangDetectException, detect_langs
+
+DetectorFactory.seed = 0
 
 PT = ZoneInfo("America/Los_Angeles")
 STATE_DIR = Path(os.environ.get("JOB_SCOUT_STATE_DIR", "/root/.local/state/job-scout"))
@@ -35,7 +41,7 @@ ENV_FILE = Path(os.environ.get("NOTIFY_ENV", "/etc/grok-mcp.env"))
 MAX_ITEMS = 7
 MIN_ITEMS = 2
 MAX_MINUTES = 60
-STALE_DAYS = 14
+STALE_DAYS = 29
 WARM_COOLDOWN_DAYS = 7
 SHOP_COOLDOWN_DAYS = 14
 
@@ -56,6 +62,7 @@ GREENHOUSE_BOARDS = [
     ("xometry", "Xometry"),
     ("fictiv", "Fictiv"),
     ("flyzipline", "Zipline"),
+    ("oldcastlebuildingenvelope", "Oldcastle BuildingEnvelope"),
 ]
 
 LEVER_BOARDS = [
@@ -68,7 +75,17 @@ ASHBY_BOARDS = [
     ("machina-labs", "Machina Labs"),
     ("bedrock-robotics", "Bedrock Robotics"),
     ("span", "SPAN"),
+    ("1x", "1X"),
+    ("Foundational Industries", "Foundational Industries"),
 ]
+
+WORKDAY_BOARDS = [
+    ("https://synnex.wd5.myworkdayjobs.com/wday/cxs/synnex/hyvecareers", "Hyve Solutions"),
+    ("https://bloomenergy.wd1.myworkdayjobs.com/wday/cxs/bloomenergy/BloomEnergyCareers", "Bloom Energy"),
+    ("https://peets.wd12.myworkdayjobs.com/wday/cxs/peets/Peets", "Peet's Coffee"),
+]
+BAMBOOHR_BOARDS = [("southbaysolutions", "South Bay Solutions")]
+EXPRESS_BOARDS = [("us-california-fremont", "Express Employment Professionals")]
 
 # Craigslist East Bay static HTML boards (filtered strictly via classify_job)
 CRAIGSLIST_BOARDS = [
@@ -557,6 +574,19 @@ MFG_HANDLING_ROLE_RE = re.compile(
     r")\b",
     re.I,
 )
+PRODUCTION_SUPPORT_ROLE_RE = re.compile(
+    r"\b(?:materials? (?:coordinator|specialist|technician)|stockroom|stock clerk|stores clerk"
+    r"|inventory (?:control|clerk|specialist|coordinator|associate)|kit(?:ter|ting)|material runner|tugger"
+    r"|(?:shipping|receiving) (?:associate|clerk|coordinator)|ship\s*/\s*receiving"
+    r"|warehouseperson|water spider|warehouse (?:technician|clerk|worker)"
+    r"|production (?:associate|clerk|operator|technician|worker))\b",
+    re.I,
+)
+SHOP_SUPPORT_ROLE_RE = re.compile(
+    r"\b(?:shop (?:assistant|hand)|fabrication (?:helper|assistant)|finishing technician|"
+    r"metal finisher|sawyer|machine operator)\b",
+    re.I,
+)
 MACHINING_ROLE_RE = re.compile(
     r"\b("
     r"cnc|machinist|machine\s*shop|shop\s*helper|deburr\w*|saw\s*op\w*|mill\s*op\w*|lathe\s*op\w*|"
@@ -596,7 +626,32 @@ BAD_SHIFT_RE = re.compile(
 )
 # Schedules ending at 5:30 PM or later conflict with 6:00 PM Laney class in Oakland
 LATE_END_RE = re.compile(
-    r"(?:[-–—]|\bto\b|\buntil\b)\s*(?:5:[3-5]\d|[6-9](?::\d{2})?|1[0-1](?::\d{2})?)\s*p\.?m\.?\b",
+    r"(?:[-–—]|\b(?:to|until|ends?(?:\s+at)?|off\s+(?:at|by))\b)\s*"
+    r"(?:(?:0?5:[3-5]\d|(?:0?[6-9]|1[01])(?::[0-5]\d)?)\s*p(?:\.?m)?\b"
+    r"|(?:17:[3-5]\d|(?:1[89]|2[0-3]):[0-5]\d)\b)",
+    re.I,
+)
+# Ads sometimes give a daytime start but leave the end's PM implicit.
+IMPLICIT_LATE_END_RE = re.compile(
+    r"(?:\b(?:0?[1-9]|1[0-2])(?::[0-5]\d)?\s*(?:[ap](?:\.?m\.?)?\s*)?(?:[-–—]|\bto\b)"
+    r"|\b(?:until|ends?(?:\s+at)?|off\s+(?:at|by))\b)"
+    r"\s*0?5:[3-5]\d\b(?!\s*[ap](?:\.?m)?\b)",
+    re.I,
+)
+DAY_SHIFT_RE = re.compile(r"\b(?:day(?:time)?|first|1st)\s+shift\b", re.I)
+SHIFT_CONTEXT_RE = re.compile(
+    r"\b(?:shift|schedule|hours|mon(?:day)?\s*(?:[-–—]|to|through|thru)\s*fri(?:day)?)\b",
+    re.I,
+)
+ROTATING_SHIFT_RE = re.compile(
+    r"\b(?:rotating shifts?|rotate (?:between|through) shifts?|"
+    r"(?:must|required to)\s+(?:be able to\s+|be available to\s+)?work\s+(?:all|both|any) shifts?)\b",
+    re.I,
+)
+CLOCK_RANGE_RE = re.compile(
+    r"(?<![\w./])(?P<start>[0-2]?\d(?::[0-5]\d)?)\s*(?P<start_period>[ap](?:\.?m\.?)?)?"
+    r"\s*(?:[-–—]|\bto\b)\s*"
+    r"(?P<end>[0-2]?\d(?::[0-5]\d)?)\s*(?P<end_period>[ap](?:\.?m\.?)?)?(?![\w:])",
     re.I,
 )
 # Machining/laser roles requiring 3+ years experience are out of reach for entry Machine Tech student
@@ -614,6 +669,62 @@ MFG_CONTEXT_RE = re.compile(
 )
 MEDTECH_RE = re.compile(
     r"\b(medtech|medical|biotech|iso\s*13485|gmp|clinical|surgical|diagnostic|healthcare|therapeutics|genomics|bioscience|optical)\b",
+    re.I,
+)
+PRODUCTION_SITE_RE = re.compile(
+    r"\b(?:manufactur\w*|fabricat\w*|machine shop|shop floor|production (?:line|floor)|"
+    r"semiconductor|food processing|roasting plant|raw materials|finished goods|gmp)\b",
+    re.I,
+)
+FORKLIFT_DUTY_RE = re.compile(
+    r"\b(?:operat\w*|driv\w*|us(?:e|ing)|load\w*|unload\w*|mov\w*)\b"
+    r"[^.!?\n]{0,85}\b(?:fork\s*lift\w*|reach truck\w*|powered industrial trucks?)\b"
+    r"|\bfork\s*lifts?\b[^.!?\n]{0,30}\b(?:operat\w*|driv\w*)\b"
+    r"|\bfork\s*lift (?:operation|operating|driving)\b",
+    re.I,
+)
+STAGING_DUTY_RE = re.compile(
+    r"\b(?:stag\w*|kit(?:s|ting)?|replenish\w*|issu\w*|deliver\w*|pull\w*|bring\w*|"
+    r"supply\w*|supplies|organize\w*)\b[^.!?\n]{0,110}\b"
+    r"(?:materials?|parts|components|tooling|fixtures|production|work orders?|assemblies)\b"
+    r"|\b(?:material staging|production kitting|line replenishment)\b",
+    re.I,
+)
+STOCK_DUTY_RE = re.compile(
+    r"\b(?:receiv\w*|verif\w*|inspect\w*|unload\w*|pack\w*|pick\w*)\b"
+    r"[^.!?\n]{0,90}\b(?:parts|components|materials?|shipments?|freight|orders?|trucks?|stock)\b",
+    re.I,
+)
+SHOP_DUTY_RE = re.compile(
+    r"\b(?:set\s*up|operat\w*|us(?:e|ing)|utiliz\w*|run\w*|adjust\w*)\b[^.!?\n]{0,85}\b"
+    r"(?:saws?|lathes?|mills?|press brakes?|cnc|machine tools?)\b"
+    r"|\b(?:deburr\w*|cut(?:ting)? stock|cut raw material|tool changes?)\b",
+    re.I,
+)
+NONUNIFORM_DUTY_RE = re.compile(
+    r"\b(?:sheet (?:metal|plate)|bar stock|tooling|fixtures|steel plate|oversi[sz]ed loads|"
+    r"irregular loads|prototype parts|raw steel|glass racks|bar and plate|tubing)\b",
+    re.I,
+)
+MEASUREMENT_DUTY_RE = re.compile(
+    r"\b(?:read\w*|interpret\w*|us(?:e|ing)|verif\w*|measur\w*)\b[^.!?\n]{0,85}\b"
+    r"(?:blueprints?|engineering drawings?|calipers?|micrometers?|part dimensions?)\b",
+    re.I,
+)
+DUTY_SECTION_RE = re.compile(
+    r"^\s*(?:qualifications?|requirements?|education|experience|what (?:you.ll bring|we.look for)|"
+    r"minimum (?:requirements|qualifications)|preferred (?:skills|qualifications)|skills|competencies|benefits)(?:\s|:|$)",
+    re.I,
+)
+DUTY_HEADING_RE = re.compile(
+    r"^\s*(?:responsibilities|duties|what you(?:.ll| will) do|what to expect|essential functions|"
+    r"the job you will perform|role overview|job (?:summary|duties)|summary)(?:\s|:|$)",
+    re.I,
+)
+REQUIREMENT_LINE_RE = re.compile(
+    r"\b(?:experience|certification|certified|license|licen[cs]ure|familiarity)\b"
+    r"[^.!?\n]{0,45}\b(?:preferred|required|needed|a plus|desirable)\b"
+    r"|^\s*[-•*]?\s*(?:experience|certification|ability|knowledge|familiarity)\b",
     re.I,
 )
 
@@ -720,6 +831,124 @@ def checklist_url(cfg: dict) -> str:
     return f"{cfg['funnel_base_url']}{cfg['funnel_path']}/list?{q}"
 
 
+def posting_language(text: str) -> str:
+    try:
+        likely = detect_langs(text)[0]
+    except LangDetectException:
+        return ""
+    return likely.lang if likely.prob >= 0.85 else ""
+
+
+def is_spanish_only(body: str) -> bool:
+    if posting_language(body) != "es":
+        return False
+    # A bilingual posting can have a Spanish majority and still give usable English details.
+    for section in re.split(r"\n+|(?<=[.!?])\s+", body):
+        if len(section.split()) >= 6 and posting_language(section) == "en":
+            return False
+    return True
+
+
+def _clock_minutes(value: str, period: str | None) -> int | None:
+    hour, _, minute = value.partition(":")
+    hours = int(hour)
+    if period:
+        if not 1 <= hours <= 12:
+            return None
+        hours = hours % 12 + (12 if period.lower().startswith("p") else 0)
+    if hours > 23:
+        return None
+    return hours * 60 + int(minute or "0")
+
+
+def day_schedule(title: str, body: str) -> tuple[str, int | None] | None:
+    """Return a usable shift and end time, or None when the known hours conflict."""
+    text = f"{title}\n{body}"
+    if ROTATING_SHIFT_RE.search(text):
+        return None
+    conflict = any(pattern.search(text) for pattern in (BAD_SHIFT_RE, LATE_END_RE, IMPLICIT_LATE_END_RE))
+    day_advertised = bool(DAY_SHIFT_RE.search(text))
+    choices = []
+    day_choices = []
+    previous_heading = ""
+    for section in re.split(r"[;|\n]+|\s+\bor\b\s+", text, flags=re.I):
+        if not section.strip():
+            continue
+        heading = previous_heading
+        previous_heading = section.strip() if section.rstrip().endswith(":") else ""
+        named_day = bool(DAY_SHIFT_RE.search(f"{heading} {section}"))
+        if BAD_SHIFT_RE.search(f"{heading} {section}") and not named_day:
+            continue
+        if not (named_day or SHIFT_CONTEXT_RE.search(f"{heading} {section}") or DAY_SHIFT_RE.search(title)):
+            continue
+        for clock in CLOCK_RANGE_RE.finditer(section):
+            start, end = clock["start"], clock["end"]
+            start_period, end_period = clock["start_period"], clock["end_period"]
+            if not (start_period or end_period or (":" in start and ":" in end)):
+                continue
+            start_minutes = _clock_minutes(start, start_period)
+            end_minutes = _clock_minutes(end, end_period)
+            if start_minutes is None or end_minutes is None:
+                continue
+            if not end_period and end_minutes <= start_minutes:
+                end_minutes += 12 * 60
+            if start_minutes >= 12 * 60 or end_minutes >= 17 * 60 + 30:
+                conflict = True
+                continue
+            if end_minutes <= start_minutes:
+                continue
+            # A time window for contacting a recruiter is not evidence of a full work shift.
+            if end_minutes - start_minutes < 6 * 60:
+                continue
+            choice = (clock.group().strip(), end_minutes)
+            choices.append(choice)
+            if named_day:
+                day_choices.append(choice)
+    if conflict:
+        return min(day_choices, key=lambda choice: choice[1]) if day_choices else None
+    if choices:
+        return min(choices, key=lambda choice: choice[1])
+    return ("Day shift, hours unlisted" if day_advertised else "", None)
+
+
+def learning_duties(body: str) -> tuple[int, list[str]]:
+    duties = []
+    in_requirements = False
+    for line in body.splitlines():
+        if DUTY_HEADING_RE.match(line):
+            in_requirements = False
+        elif DUTY_SECTION_RE.match(line):
+            in_requirements = True
+        if not in_requirements and not REQUIREMENT_LINE_RE.search(line):
+            duties.append(line)
+    action_text = "\n".join(duties)
+    signals = [
+        (FORKLIFT_DUTY_RE, 23, "Operate a forklift or powered lift"),
+        (SHOP_DUTY_RE, 22, "Run shop equipment or work directly on parts"),
+        (STAGING_DUTY_RE, 20, "Stage, kit, or organize materials"),
+        (STOCK_DUTY_RE, 10, "Receive, check, or move material by hand"),
+        (MEASUREMENT_DUTY_RE, 8, "Read prints or measure parts"),
+    ]
+    score = 0
+    labels = []
+    for pattern, points, label in signals:
+        if pattern.search(action_text):
+            score += points
+            labels.append(label)
+    if FORKLIFT_DUTY_RE.search(action_text) and (STAGING_DUTY_RE.search(action_text) or STOCK_DUTY_RE.search(action_text)):
+        score += 16
+    if labels and NONUNIFORM_DUTY_RE.search(action_text):
+        score += 9
+        labels.append("Handle stock, fixtures, or non-uniform parts")
+    return score, labels
+
+
+def potential_role(title: str) -> bool:
+    return any(pattern.search(title) for pattern in (
+        MFG_HANDLING_ROLE_RE, MACHINING_ROLE_RE, PRODUCTION_SUPPORT_ROLE_RE, SHOP_SUPPORT_ROLE_RE,
+    ))
+
+
 def classify_job(title: str, location: str, company: str, body: str = ""):
     """Return dict(score, resume, category) if job passes all filters, else None."""
     blob = f"{title} {company} {location} {body}"
@@ -727,9 +956,8 @@ def classify_job(title: str, location: str, company: str, body: str = ""):
         return None
     if EXCLUDED_NICHE_RE.search(title) or EXCLUDED_NICHE_RE.search(company):
         return None
-    if BAD_SHIFT_RE.search(title) or BAD_SHIFT_RE.search(body[:800]):
-        return None
-    if LATE_END_RE.search(title) or (body and LATE_END_RE.search(body[:1200])):
+    schedule = day_schedule(title, body)
+    if schedule is None:
         return None
 
     in_core = bool(CORE_CITIES_RE.search(location))
@@ -739,11 +967,19 @@ def classify_job(title: str, location: str, company: str, body: str = ""):
 
     is_mfg_handling = bool(MFG_HANDLING_ROLE_RE.search(title))
     is_machining = bool(MACHINING_ROLE_RE.search(title))
+    duty_score, duties = learning_duties(body)
+    if duty_score and PRODUCTION_SITE_RE.search(body):
+        is_mfg_handling = is_mfg_handling or bool(PRODUCTION_SUPPORT_ROLE_RE.search(title))
+        is_machining = is_machining or bool(SHOP_SUPPORT_ROLE_RE.search(title))
     if not (is_mfg_handling or is_machining):
+        return None
+    if body and is_spanish_only(body):
         return None
 
     # Drop veteran-only machining/laser postings (3+ yrs required)
     if is_machining and not is_mfg_handling and HIGH_EXP_RE.search(f"{title} {body}"):
+        return None
+    if re.search(r"\bcnc programmer\b", title, re.I) and not re.search(r"\b(?:trainee|apprentice)\b", title, re.I):
         return None
 
     # Drop plain warehouse S&H / kitting postings with no manufacturing/metal/forklift context in body
@@ -752,36 +988,51 @@ def classify_job(title: str, location: str, company: str, body: str = ""):
             if not MFG_CONTEXT_RE.search(f"{title} {body}"):
                 return None
 
-    score = 30 if in_core else 10
+    score = duty_score + (12 if in_core else 6)
     if MEDTECH_RE.search(blob):
-        score += 25
+        score += 8
     if METAL_SERVICE_RE.search(blob):
-        score += 20
+        score += 6
+
+    schedule_text, end_minutes = schedule
+    if end_minutes is not None:
+        desired_end = 16 * 60 + (30 if re.search(r"\b(?:oakland|alameda|emeryville)\b", location, re.I) else 0)
+        score += max(-10, 12 - abs(end_minutes - desired_end) // 8)
+    elif schedule_text:
+        score += 4
 
     # Priority: Pri A = hybrid mfg forklift / material handling FIRST;
     # Pri B = entry machining / shop helper / sheet metal / mold SECOND;
     # Pri C = pure CNC operator (overflow only).
     if is_mfg_handling:
-        score += 25
+        score += 14
         resume = "Manufacturing"
         category = "mfg-handling"
         tier = "A"
     elif CNC_OPERATOR_ONLY_RE.search(title):
-        score += 8
+        score += 3
         resume = "Machining"
         category = "cnc-operator"
         tier = "C"
     else:
-        score += 18
+        score += 10
         resume = "Machining"
         category = "machining/fab/mold"
         tier = "B"
 
-    return {"score": score, "resume": resume, "category": category, "tier": tier}
+    return {
+        "score": score, "resume": resume, "category": category, "tier": tier,
+        "duties": duties, "duty_score": duty_score, "schedule": schedule_text,
+    }
 
 
-def _http_json(url: str, timeout: int = 8):
-    req = urllib.request.Request(url, headers={"User-Agent": "astra-job-scout/2.0"})
+def _http_json(url: str, timeout: int = 8, query: dict | None = None):
+    headers = {"User-Agent": "astra-job-scout/2.0", "Accept": "application/json"}
+    payload = None
+    if query is not None:
+        headers["Content-Type"] = "application/json"
+        payload = json.dumps(query).encode()
+    req = urllib.request.Request(url, headers=headers, data=payload)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.load(r)
 
@@ -800,15 +1051,57 @@ def _http_text(url: str, timeout: int = 12) -> str:
         return r.read().decode("utf-8", errors="ignore")
 
 
+def posting_html_to_text(markup: str) -> str:
+    """Keep line breaks between blocks so descriptions can be screened by section."""
+    markup = html.unescape(markup)
+    markup = re.sub(r"<(?:br\b[^>]*|/(?:p|div|li|h[1-6]|tr))>", "\n", markup, flags=re.I)
+    markup = html.unescape(re.sub(r"<[^>]+>", " ", markup))
+    return "\n".join(" ".join(line.split()) for line in markup.splitlines()).strip()
+
+
 def extract_craigslist_body(post_html: str) -> str:
     """Extract plain text from Craigslist <section id='postingbody'>."""
     m = re.search(r'<section\s+id="postingbody"[^>]*>(.*?)</section>', post_html, re.S | re.I)
     if not m:
         return ""
-    txt = re.sub(r"<[^>]+>", " ", m.group(1))
-    txt = html.unescape(txt)
+    txt = posting_html_to_text(m.group(1))
     txt = re.sub(r"QR Code Link to This Post", "", txt, flags=re.I)
-    return re.sub(r"\s+", " ", txt).strip()
+    return txt.strip()
+
+
+def recent_posting(value, now: dt.datetime) -> bool:
+    """Use the provider's publication date and include postings exactly 29 days old."""
+    try:
+        if isinstance(value, (int, float)):
+            posted = dt.datetime.fromtimestamp(value / 1000, PT).date()
+        elif len(value or "") == 10:
+            posted = dt.date.fromisoformat(value)
+        else:
+            published = dt.datetime.fromisoformat((value or "").replace("Z", "+00:00"))
+            posted = published.astimezone(PT).date() if published.tzinfo else published.date()
+    except (TypeError, ValueError, OverflowError, OSError):
+        return False
+    return 0 <= (now.astimezone(PT).date() - posted).days <= STALE_DAYS
+
+
+def online_job(source: str, prefix: str, title: str, loc: str, company: str, url: str, fit: dict) -> dict:
+    schedule = fit.get("schedule") or "Confirm weekday first-shift hours"
+    return {
+        "id": prefix + hashlib.sha1(url.encode()).hexdigest()[:12],
+        "kind": "online",
+        "source": source,
+        "title": title,
+        "company": f"{company} ({loc})",
+        "action": f"Apply with {fit['resume']} resume. Confirm the shift gets you to Laney by 6 PM.",
+        "resume": fit["resume"],
+        "est_min": 6,
+        "url": url,
+        "tier": fit["tier"],
+        "score": fit["score"],
+        "duties": fit["duties"],
+        "duty_score": fit["duty_score"],
+        "schedule": schedule,
+    }
 
 
 def parse_craigslist_html(body: str, source_label: str, fetch_body=None) -> list[dict]:
@@ -829,43 +1122,159 @@ def parse_craigslist_html(body: str, source_label: str, fetch_body=None) -> list
         loc = html.unescape(loc_m.group(1)).strip() if loc_m else ""
         # Craigslist URL slugs often carry the exact city even when location is generic
         slug_loc = f"{loc} {url.replace('-', ' ')}"
-        res = classify_job(title, slug_loc, source_label)
-        if not res:
+        if not potential_role(title) or not (CORE_CITIES_RE.search(slug_loc) or NEARBY_EB_RE.search(slug_loc)):
             continue
+        post_body = ""
         if fetch_body is not None:
             try:
-                post_body = fetch_body(url) or ""
+                post_body = (fetch_body(url) or "").strip()
             except Exception:
-                post_body = ""
-            if post_body:
-                res = classify_job(title, slug_loc, source_label, body=post_body)
-                if not res:
-                    continue
-        jid = "cl-" + hashlib.sha1(url.encode()).hexdigest()[:12]
-        loc_disp = loc or "East Bay"
-        results.append({
-            "id": jid,
-            "kind": "online",
-            "source": "craigslist",
-            "tier": res["tier"],
-            "title": title,
-            "company": f"{source_label} — {loc_disp}",
-            "action": f"Apply directly via Craigslist post with {res['resume']} resume (confirm 1st shift M–F, reach Laney by 6 PM).",
-            "resume": res["resume"],
-            "est_min": 6,
-            "url": url,
-            "score": res["score"],
-        })
+                continue
+            if not post_body:
+                continue
+        res = classify_job(title, slug_loc, source_label, body=post_body)
+        if res:
+            results.append(online_job("craigslist", "cl-", title, loc or "East Bay", source_label, url, res))
     return results
 
 
+def local_job_location(location: str) -> bool:
+    return isinstance(location, str) and bool(CORE_CITIES_RE.search(location) or NEARBY_EB_RE.search(location))
+
+
+def resolve_posting_location(location: str, body: str) -> str:
+    """Some employer boards give a region while the posting header gives the actual site."""
+    if local_job_location(location) or "bay area" not in location.lower():
+        return location
+    for line in [line.strip() for line in body.splitlines() if line.strip()][:3]:
+        for city in (CORE_CITIES_RE, NEARBY_EB_RE):
+            match = city.search(line)
+            if match and re.match(r",\s*(?:CA|California)\b", line[match.end():], re.I):
+                return f"{match.group()}, CA"
+    return location
+
+
+def live_detail(fetch, url: str):
+    """Skip a requisition that closed between the index and detail requests."""
+    try:
+        return fetch(url)
+    except urllib.error.HTTPError as error:
+        if error.code in (404, 410):
+            return None
+        raise
+
+
+def fetch_bamboohr_records(slug: str, now: dt.datetime):
+    root = f"https://{slug}.bamboohr.com/careers"
+    for opening in _http_json(f"{root}/list").get("result", []):
+        title = opening.get("jobOpeningName") or ""
+        location = opening.get("location") or {}
+        loc = ", ".join(filter(None, (location.get("city"), location.get("state"))))
+        if not potential_role(title) or not local_job_location(loc):
+            continue
+        job_id = opening["id"]
+        result = live_detail(_http_json, f"{root}/{job_id}/detail")
+        if result is None:
+            continue
+        detail = result["result"]["jobOpening"]
+        if detail.get("jobOpeningStatus") != "Open" or not recent_posting(detail.get("datePosted"), now):
+            continue
+        yield (
+            title.strip(), loc, detail.get("jobOpeningShareUrl") or f"{root}/{job_id}",
+            posting_html_to_text(detail.get("description") or ""),
+        )
+
+
+def fetch_workday_records(root: str, now: dt.datetime):
+    seen = set()
+    for search in ("material handler", "shipping receiving", "warehouse", "machine operator"):
+        query = {"appliedFacets": {}, "limit": 20, "offset": 0, "searchText": search}
+        total = None
+        while True:
+            page = _http_json(f"{root}/jobs", query=query)
+            if total is None:
+                total = page.get("total")
+            postings = page.get("jobPostings") or []
+            if not postings:
+                break
+            for posting in postings:
+                title = posting.get("title") or ""
+                loc = posting.get("locationsText") or ""
+                path = posting.get("externalPath") or ""
+                if not path.startswith("/job/") or path in seen or not potential_role(title):
+                    continue
+                if not (local_job_location(loc) or re.fullmatch(r"\d+ locations?", loc, re.I)):
+                    continue
+                seen.add(path)
+                relative = posting.get("postedOn") or ""
+                age = re.search(r"\b(\d+)\+?\s+days?\b", relative, re.I)
+                if age and int(age[1]) > STALE_DAYS:
+                    continue
+                result = live_detail(_http_json, root + path)
+                if result is None:
+                    continue
+                detail = result.get("jobPostingInfo") or {}
+                posted = detail.get("startDate")
+                if posted and not recent_posting(posted, now):
+                    continue
+                if not posted and not (age or re.search(r"today|yesterday", relative, re.I)):
+                    continue
+                end_date = detail.get("endDate")
+                if end_date and dt.date.fromisoformat(end_date[:10]) < now.astimezone(PT).date():
+                    continue
+                locations = [detail.get("location") or loc, *(detail.get("additionalLocations") or [])]
+                loc = next((place for place in locations if local_job_location(place)), "")
+                if loc:
+                    yield title, loc, detail.get("externalUrl"), posting_html_to_text(detail.get("jobDescription") or "")
+            query["offset"] += len(postings)
+            if len(postings) < query["limit"] or query["offset"] >= min(total or 80, 80):
+                break
+
+
+def fetch_express_records(office: str, now: dt.datetime):
+    index = _http_text(f"https://www.expresspros.com/{office}/search-jobs", timeout=8)
+    links = re.findall(r'<a\s+href="[^"]*job-detail\?jobId=(\d+)"[^>]*>([^<]+)</a>', index, re.I)
+    for job_id, title in dict.fromkeys(links):
+        title = html.unescape(title).strip()
+        if not potential_role(title):
+            continue
+        url = f"https://jobs.expresspros.com/job/{job_id}"
+        page = live_detail(_http_text, url)
+        if page is None:
+            continue
+        for markup in re.findall(r'<script\b[^>]*type="application/ld\+json"[^>]*>(.*?)</script>', page, re.S | re.I):
+            try:
+                posting = json.loads(markup)
+                if posting.get("@type") != "JobPosting":
+                    continue
+                posted = dt.datetime.strptime(posting.get("datePosted", ""), "%m/%d/%Y").date()
+            except (AttributeError, ValueError):
+                continue
+            if not recent_posting(posted.isoformat(), now):
+                continue
+            address = (posting.get("jobLocation") or {}).get("address") or {}
+            loc = ", ".join(filter(None, (address.get("addressLocality"), address.get("addressRegion"))))
+            if local_job_location(loc):
+                yield title, loc, url, posting_html_to_text(posting.get("description") or "")
+
+
+def fetch_added_board(source: str, prefix: str, board: str, company: str, now: dt.datetime):
+    reader = {"workday": fetch_workday_records, "bamboohr": fetch_bamboohr_records, "express": fetch_express_records}[source]
+    records = []
+    error = None
+    try:
+        records.extend(reader(board, now))
+    except Exception as exc:
+        error = f"HTTP {exc.code}" if isinstance(exc, urllib.error.HTTPError) else type(exc).__name__
+    return source, prefix, company, records, error
+
+
 def fetch_online_jobs(now_dt: dt.datetime, source_stats: dict | None = None):
-    """Fetch live postings from Greenhouse, Lever, Ashby, and Craigslist East Bay."""
-    cutoff = now_dt - dt.timedelta(days=STALE_DAYS)
+    """Fetch active public employer-board listings and East Bay Craigslist posts."""
     found = []
     seen_urls = set()
     stats = source_stats if source_stats is not None else {}
-    for key in ("greenhouse", "lever", "ashby", "craigslist"):
+    for key in ("greenhouse", "lever", "ashby", "craigslist", "workday", "bamboohr", "express"):
         stats[key] = {"ok": 0, "err": 0, "hits": 0}
 
     def _add(item: dict, src: str):
@@ -878,35 +1287,17 @@ def fetch_online_jobs(now_dt: dt.datetime, source_stats: dict | None = None):
 
     for slug, company in GREENHOUSE_BOARDS:
         try:
-            data = _http_json(f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs")
+            data = _http_json(f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs?content=true")
             for j in data.get("jobs", []):
                 title = str(j.get("title") or "").strip()
                 loc = str((j.get("location") or {}).get("name") or "").strip()
                 url = str(j.get("absolute_url") or "").strip()
-                upd = j.get("updated_at")
-                if upd:
-                    try:
-                        ts = dt.datetime.fromisoformat(upd.replace("Z", "+00:00"))
-                        if ts < cutoff:
-                            continue
-                    except ValueError:
-                        pass
-                res = classify_job(title, loc, company)
+                if not recent_posting(j.get("first_published") or j.get("updated_at"), now_dt):
+                    continue
+                body = posting_html_to_text(j.get("content") or "")
+                res = classify_job(title, loc, company, body) if body else None
                 if res and url:
-                    jid = "gh-" + hashlib.sha1(url.encode()).hexdigest()[:12]
-                    _add({
-                        "id": jid,
-                        "kind": "online",
-                        "source": "greenhouse",
-                        "tier": res["tier"],
-                        "title": title,
-                        "company": f"{company} ({loc})",
-                        "action": f"Apply online with {res['resume']} resume (no cover letter).",
-                        "resume": res["resume"],
-                        "est_min": 6,
-                        "url": url,
-                        "score": res["score"],
-                    }, "greenhouse")
+                    _add(online_job("greenhouse", "gh-", title, loc, company, url, res), "greenhouse")
         except Exception as exc:
             stats["greenhouse"]["err"] += 1
             detail = f"HTTP {exc.code}" if isinstance(exc, urllib.error.HTTPError) else type(exc).__name__
@@ -925,69 +1316,46 @@ def fetch_online_jobs(now_dt: dt.datetime, source_stats: dict | None = None):
                 cats = j.get("categories") or {}
                 loc = str(cats.get("location") or "").strip()
                 url = str(j.get("hostedUrl") or "").strip()
-                created_ms = j.get("createdAt")
-                if isinstance(created_ms, (int, float)):
-                    ts = dt.datetime.fromtimestamp(created_ms / 1000.0, tz=dt.timezone.utc)
-                    if ts < cutoff:
-                        continue
-                res = classify_job(title, loc, company)
+                if not recent_posting(j.get("createdAt"), now_dt):
+                    continue
+                sections = [j.get("descriptionPlain") or ""]
+                for section in j.get("lists") or []:
+                    sections.append(section.get("text") or "")
+                    sections.append(posting_html_to_text(section.get("content") or ""))
+                sections.append(j.get("additionalPlain") or "")
+                body = "\n".join(sections).strip()
+                res = classify_job(title, loc, company, body) if body else None
                 if res and url:
-                    jid = "lv-" + hashlib.sha1(url.encode()).hexdigest()[:12]
-                    _add({
-                        "id": jid,
-                        "kind": "online",
-                        "source": "lever",
-                        "tier": res["tier"],
-                        "title": title,
-                        "company": f"{company} ({loc})",
-                        "action": f"Apply online with {res['resume']} resume (no cover letter).",
-                        "resume": res["resume"],
-                        "est_min": 6,
-                        "url": url,
-                        "score": res["score"],
-                    }, "lever")
+                    _add(online_job("lever", "lv-", title, loc, company, url, res), "lever")
         except Exception:
             stats["lever"]["err"] += 1
             continue
 
     for slug, company in ASHBY_BOARDS:
         try:
-            data = _http_json(f"https://api.ashbyhq.com/posting-api/job-board/{slug}")
+            data = _http_json(f"https://api.ashbyhq.com/posting-api/job-board/{urllib.parse.quote(slug, safe='')}")
             stats["ashby"]["ok"] += 1
             for j in data.get("jobs", []):
                 title = str(j.get("title") or "").strip()
                 loc = str(j.get("location") or "").strip()
                 url = str(j.get("jobUrl") or j.get("applyUrl") or "").strip()
-                pub = j.get("publishedAt")
-                if pub:
-                    try:
-                        ts = dt.datetime.fromisoformat(pub.replace("Z", "+00:00"))
-                        if ts < cutoff:
-                            continue
-                    except ValueError:
-                        pass
-                res = classify_job(title, loc, company)
+                if not recent_posting(j.get("publishedAt"), now_dt):
+                    continue
+                body = (j.get("descriptionPlain") or "").strip()
+                loc = resolve_posting_location(loc, body)
+                res = classify_job(title, loc, company, body) if body else None
                 if res and url:
-                    jid = "ab-" + hashlib.sha1(url.encode()).hexdigest()[:12]
-                    _add({
-                        "id": jid,
-                        "kind": "online",
-                        "source": "ashby",
-                        "tier": res["tier"],
-                        "title": title,
-                        "company": f"{company} ({loc})",
-                        "action": f"Apply online with {res['resume']} resume (no cover letter).",
-                        "resume": res["resume"],
-                        "est_min": 6,
-                        "url": url,
-                        "score": res["score"],
-                    }, "ashby")
+                    _add(online_job("ashby", "ab-", title, loc, company, url, res), "ashby")
         except Exception:
             stats["ashby"]["err"] += 1
             continue
 
     def _fetch_cl_body(post_url: str) -> str:
-        return extract_craigslist_body(_http_text(post_url, timeout=8))
+        page = _http_text(post_url, timeout=8)
+        date = re.search(r'"datePosted"\s*:\s*"([^"]+)"', page)
+        if not date:
+            date = re.search(r'<time\b[^>]*\bdatetime="([^"]+)"', page)
+        return extract_craigslist_body(page) if date and recent_posting(date[1], now_dt) else ""
 
     for board, label in CRAIGSLIST_BOARDS:
         try:
@@ -998,6 +1366,23 @@ def fetch_online_jobs(now_dt: dt.datetime, source_stats: dict | None = None):
         except Exception:
             stats["craigslist"]["err"] += 1
             continue
+
+    added_boards = [
+        ("workday", "wd-", board, company, now_dt) for board, company in WORKDAY_BOARDS
+    ] + [
+        ("bamboohr", "bh-", board, company, now_dt) for board, company in BAMBOOHR_BOARDS
+    ] + [
+        ("express", "ex-", board, company, now_dt) for board, company in EXPRESS_BOARDS
+    ]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for source, prefix, company, records, error in pool.map(lambda args: fetch_added_board(*args), added_boards):
+            stats[source]["err" if error else "ok"] += 1
+            if error:
+                print(f"job-scout: {source} board {company} failed ({error})", file=sys.stderr)
+            for title, loc, url, body in records:
+                fit = classify_job(title, loc, company, body) if url and body else None
+                if fit:
+                    _add(online_job(source, prefix, title, loc, company, url, fit), source)
 
     found.sort(key=lambda x: x["score"], reverse=True)
     return found
@@ -1161,7 +1546,7 @@ def select_daily_items(
                 if can_add(w):
                     add_item(w)
 
-    # 3. Fresh filtered online postings (~60% Pri A / ~40% Pri B, Pri C overflow-only)
+    # 3. Lead with the strongest learning and schedule fit in the actual postings.
     eligible_online = []
     for job in online_jobs:
         rec = tracked.get(job["id"])
@@ -1170,7 +1555,8 @@ def select_daily_items(
         if is_snoozed_and_waiting(rec, now_dt):
             continue
         eligible_online.append(job)
-    for job in _interleave_ab_then_c(eligible_online):
+    eligible_online.sort(key=lambda job: job.get("score", 0), reverse=True)
+    for job in eligible_online:
         if len(selected) >= MAX_ITEMS:
             break
         if can_add(job):
@@ -1237,6 +1623,8 @@ def render_email(items: list[dict], cfg: dict, now_dt: dt.datetime):
         call_win = it.get("call_window") or ""
         script = it.get("script") or ""
         notes = (it.get("notes") or "").strip()
+        duties = "; ".join(it.get("duties", []))
+        schedule = it.get("schedule") or ""
         notes_u = notes_url(cfg, it["id"]) if it.get("notes_form") else ""
 
         link_html = (
@@ -1278,6 +1666,10 @@ def render_email(items: list[dict], cfg: dict, now_dt: dt.datetime):
         if phone:
             text_lines.append(f"   Phone: {phone}" + (f" ({call_win})" if call_win else ""))
         text_lines.append(f"   {it['action']}")
+        if duties:
+            text_lines.append(f"   Duties listed: {duties}")
+        if schedule:
+            text_lines.append(f"   Shift: {schedule}")
         if script:
             text_lines.append(f'   Say: "{script}"')
         if notes:
@@ -1296,6 +1688,8 @@ def render_email(items: list[dict], cfg: dict, now_dt: dt.datetime):
   <div>{link_html} <span style="color:#555;">— {comp_e}</span></div>
   {phone_html}
   <div style="font-size:13px;color:#333;margin:4px 0 6px 0;">{act_e} <em>(~{est}m · Resume: {res_e})</em></div>
+  {f'<div style="font-size:13px;margin-bottom:4px;"><strong>Duties listed:</strong> {html.escape(duties)}</div>' if duties else ''}
+  {f'<div style="font-size:13px;margin-bottom:4px;"><strong>Shift:</strong> {html.escape(schedule)}</div>' if schedule else ''}
   {script_html}
   {notes_html}
   <div>
@@ -1319,7 +1713,7 @@ def render_email(items: list[dict], cfg: dict, now_dt: dt.datetime):
     return subject, html_body, "\n".join(text_lines) + "\n"
 
 
-def record_run_metrics(now_dt: dt.datetime, items: list[dict], source_stats: dict, sent: bool):
+def record_run_metrics(now_dt: dt.datetime, items: list[dict], source_stats: dict, sent: bool, new_online: int = 0):
     """Append one compact JSONL telemetry row for weekly-kaizen-preflight.py."""
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     by_kind: dict[str, int] = {}
@@ -1333,6 +1727,7 @@ def record_run_metrics(now_dt: dt.datetime, items: list[dict], source_stats: dic
         "selected_count": len(items),
         "selected_min": sum(int(i.get("est_min", 6)) for i in items),
         "by_kind": by_kind,
+        "new_online": new_online if sent else 0,
         "sources": source_stats,
     }
     with open(METRICS_PATH, "a", encoding="utf-8") as fh:
@@ -1452,7 +1847,7 @@ def evaluate_peopleready_answers(notes: str) -> dict:
     }
 
 
-def send_resend_email(subject: str, html_body: str, text_body: str):
+def send_resend_email(subject: str, html_body: str, text_body: str, delivery_key: str | None = None):
     env = _load_env_file()
     api_key = os.environ.get("RESEND_API_KEY") or env.get("RESEND_API_KEY")
     to_addr = os.environ.get("NOTIFY_EMAIL_TO") or env.get("NOTIFY_EMAIL_TO") or "zazesty@gmail.com"
@@ -1467,44 +1862,79 @@ def send_resend_email(subject: str, html_body: str, text_body: str):
         "html": html_body,
         "text": text_body,
     }).encode("utf-8")
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "User-Agent": "astra-job-scout/2.0",
+    }
+    if delivery_key:
+        headers["Idempotency-Key"] = delivery_key
     req = urllib.request.Request(
         "https://api.resend.com/emails",
         data=payload,
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-            "User-Agent": "astra-job-scout/2.0",
-        },
+        headers=headers,
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=20) as r:
-        return r.status in (200, 201)
+    attempts = 3 if delivery_key else 1
+    for attempt in range(attempts):
+        try:
+            with urllib.request.urlopen(req, timeout=20) as response:
+                return response.status in (200, 201)
+        except urllib.error.HTTPError as exc:
+            if exc.code not in (429, 500, 502, 503, 504) or attempt == attempts - 1:
+                print(f"job-scout: email rejected (HTTP {exc.code})", file=sys.stderr)
+                return False
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            if attempt == attempts - 1:
+                print(f"job-scout: email failed ({type(exc).__name__})", file=sys.stderr)
+                return False
+        time.sleep(2 ** (attempt + 1))
+    return False
 
 
-def run_daily(dry_run: bool = False, override_date: str | None = None):
-    now_dt = now_pt(override_date)
+def run_daily(
+    dry_run: bool = False,
+    override_date: str | None = None,
+    *,
+    send_at: dt.datetime | None = None,
+    delivery_key: str | None = None,
+    send_empty: bool = False,
+):
+    now_dt = send_at or now_pt(override_date)
     cfg = load_or_init_config()
     source_stats: dict = {}
     online_jobs = fetch_online_jobs(now_dt, source_stats=source_stats)
 
+    if send_at and not dry_run:
+        while (remaining := send_at.timestamp() - time.time()) > 0:
+            time.sleep(min(remaining, 60))
     with state_lock():
         state = load_state()
+        if delivery_key and delivery_key in state.get("deliveries", {}):
+            print("job-scout: scheduled email was already sent")
+            return 0
         items = select_daily_items(online_jobs, state, now_dt, cfg=cfg)
-        if not items:
+        if not items and not send_empty:
             if not dry_run:
                 record_run_metrics(now_dt, [], source_stats, sent=False)
             print(f"job-scout: 0 eligible items on {now_dt.date().isoformat()}; skipping email.")
             return 0
-        subject, html_body, text_body = render_email(items, cfg, now_dt)
+        if items:
+            subject, html_body, text_body = render_email(items, cfg, now_dt)
+        else:
+            subject = f"Job Scout — {now_dt.strftime('%a %b %-d')}"
+            text_body = "No eligible job actions came up in this scan.\n"
+            html_body = "<p>No eligible job actions came up in this scan.</p>"
         if dry_run:
             print(f"SUBJECT: {subject}\n")
             print(f"SOURCE STATS: {json.dumps(source_stats)}\n")
             print(text_body)
             return 0
-        ok = send_resend_email(subject, html_body, text_body)
-        record_run_metrics(now_dt, items, source_stats, sent=ok)
+        measured_at = now_dt if override_date else now_pt()
+        new_online = sum(it["kind"] == "online" and it["id"] not in state["items"] for it in items)
+        ok = send_resend_email(subject, html_body, text_body, delivery_key=delivery_key)
         if ok:
-            ts = now_dt.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            ts = measured_at.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             for it in items:
                 prev = state["items"].get(it["id"], {})
                 state["items"][it["id"]] = {
@@ -1515,11 +1945,18 @@ def run_daily(dry_run: bool = False, override_date: str | None = None):
                     "acted_at": prev.get("acted_at"),
                     "notes": prev.get("notes") or it.get("notes"),
                 }
-            state["last_sent_ids"] = [it["id"] for it in items]
-            state["last_sent_date"] = now_dt.date().isoformat()
+            if items:
+                state["last_sent_ids"] = [it["id"] for it in items]
+                state["last_sent_date"] = now_dt.date().isoformat()
+            if delivery_key:
+                state.setdefault("deliveries", {})[delivery_key] = {"sent_at": ts, "count": len(items)}
             save_state(state)
             print(f"job-scout: sent {len(items)} items for {now_dt.date().isoformat()}")
-    return 0
+        try:
+            record_run_metrics(measured_at, items, source_stats, sent=ok, new_online=new_online)
+        except OSError as exc:
+            print(f"job-scout: could not record run metrics ({type(exc).__name__})", file=sys.stderr)
+        return 0 if ok else 1
 
 
 def main():
