@@ -21,11 +21,12 @@ SITE_SCREEN_LIMIT = 120
 REFILL_INTERVAL = 60
 ERROR_BACKOFF = 120
 STARTER_SIZE = 8
-KNOWN_PER_BLOCK = 6
-CLOSERS_PER_BLOCK = 2
+STMTS_PER_BLOCK = 5
+STEPS_PER_BLOCK = 2
+KNOWN_PER_BLOCK = 1
 KNOWN_MAX_DIFFICULTY = 65
-CLOSER_MIN_POINTS = 12
-CLOSER_MAX_REMAINING = 2
+NON_MO_STATEMENT_PREFIXES = ("arxiv-", "mse-", "oeis-")
+EXCLUDED_STATEMENT_PREFIXES = ("mo-",)
 CLAIMS_PATH = Path(__file__).with_name("open-claims.json")
 
 
@@ -64,28 +65,30 @@ def full_problem(row):
             and not re.search(r"\.R\d+\.H\d+(?:\.|$)", row["id"]))
 
 
-def closer_step(row, *, explicit=False):
-    """High-value reduction steps that close an active tree (no orphan low-point leaves)."""
-    if row.get("kind") != "step":
-        return False
-    if int(row.get("points") or 0) < CLOSER_MIN_POINTS:
-        return False
-    if explicit:
-        return True
-    remaining = row.get("remaining_hyps")
-    solved = row.get("solved_hyps")
-    if remaining is None or solved is None:
-        return False
-    return 1 <= int(remaining) <= CLOSER_MAX_REMAINING and int(solved) >= 1
+def non_mo_statement(row):
+    """Full non-MO community statements (arxiv/mse/oeis): immediate payout, no escrow, disproof-eligible."""
+    pid = str(row.get("id", ""))
+    file_path = str(row.get("file", ""))
+    return (row.get("kind") == "open"
+            and file_path.startswith("statements/")
+            and pid.startswith(NON_MO_STATEMENT_PREFIXES)
+            and not pid.startswith(EXCLUDED_STATEMENT_PREFIXES))
+
+
+def known_root_step(row):
+    """Reduction steps on proved (known) roots only — never open conjectures."""
+    return row.get("kind") == "step" and row.get("root_kind") == "known"
 
 
 def eligible_target(row, *, explicit=False):
-    """Deep known theorems (primary) plus high-value reduction closers (secondary); no open conjectures."""
+    """Non-MO full statements + proved-root reduction steps + closure-filtered known theorems."""
     kind = row.get("kind")
+    if kind == "open":
+        return non_mo_statement(row)
     if kind == "known":
         return explicit or float(row.get("difficulty", 45)) <= KNOWN_MAX_DIFFICULTY
     if kind == "step":
-        return closer_step(row, explicit=explicit)
+        return known_root_step(row)
     return False
 
 
@@ -93,32 +96,57 @@ def known_rank_score(row):
     pts = float(row.get("points") or 0)
     lean_len = float(row.get("lean_len") or 0)
     diff = float(row.get("difficulty") if row.get("difficulty") is not None else 45)
-    diff_factor = 1.0 if diff <= 45 else max(0.55, 1.0 - (diff - 45) / 45.0)
+    # Steeply discount D>=38 landmark theorems so tractable lower-difficulty known theorems surface first.
+    if diff <= 30:
+        diff_factor = 1.0
+    elif diff <= 40:
+        diff_factor = 1.0 - (diff - 30) * 0.045
+    else:
+        diff_factor = max(0.20, 0.55 - (diff - 40) * 0.05)
     return round((pts * diff_factor) / (1.0 + lean_len / 500.0), 2)
+
+
+def statement_rank_score(row):
+    pts = float(row.get("points") or 0)
+    lean_len = float(row.get("lean_len") or 0)
+    pid = str(row.get("id", ""))
+    # Favor higher-point arxiv/mse slightly over raw volume of oeis while rewarding compact statements.
+    family_mult = 1.25 if pid.startswith(("arxiv-", "mse-")) else 1.0
+    age = row.get("age_hours")
+    fresh_mult = 1.6 if (age is not None and age <= 24) else (1.2 if (age is not None and age <= 72) else 1.0)
+    return round((pts * family_mult * fresh_mult) / (1.0 + lean_len / 500.0), 2)
 
 
 def candidate_pool(repo, run_id=None, requested_ids=None):
     explicit = requested_ids is not None
+    ages = None if explicit else merged_ages(int(time.time()))
     ranked = scan_candidates(repo, tier="neon", limit=None, skip_gh=True,
                              disk_scan_limit=1024, sample_seed=run_id, requested_ids=requested_ids,
-                             include_reductions=True, kinds={"known", "step"},
-                             max_difficulty=KNOWN_MAX_DIFFICULTY if not explicit else 100)
-    known, closers = [], []
+                             include_reductions=True, kinds={"open", "known", "step"},
+                             max_difficulty=KNOWN_MAX_DIFFICULTY if not explicit else 100,
+                             merged_ages=ages,
+                             exclude_prefixes=EXCLUDED_STATEMENT_PREFIXES,
+                             known_root_steps_only=True)
+    stmts, steps, known = [], [], []
     for row in ranked:
         pid = row["id"]
         if not eligible_target(row, explicit=explicit) or not PROOF.fullmatch(f"proofs/{pid}.lean") or len(claim_query([pid])) > CLAIM_QUERY_LIMIT:
             continue
-        if row["kind"] == "known":
+        if row["kind"] == "open":
+            row["rank_score"] = statement_rank_score(row)
+            stmts.append(row)
+        elif row["kind"] == "step":
+            steps.append(row)
+        else:
             row["rank_score"] = known_rank_score(row)
             known.append(row)
-        else:
-            closers.append(row)
 
+    stmts.sort(key=lambda row: (-row["rank_score"], row.get("lean_len", 0), row["id"]))
+    steps.sort(key=lambda row: (row.get("remaining_hyps", 9), -row.get("points", 0), row.get("lean_len", 0), row["id"]))
     known.sort(key=lambda row: (-row["rank_score"], row.get("difficulty", 45), row.get("lean_len", 0), row["id"]))
-    closers.sort(key=lambda row: (row.get("remaining_hyps", 9), -row.get("points", 0), row.get("lean_len", 0), row["id"]))
-    pool = known + closers
+    pool = stmts + steps + known
     return [
-        {key: row[key] for key in ("id", "file", "kind", "points", "difficulty", "rank_score", "remaining_hyps", "solved_hyps")
+        {key: row[key] for key in ("id", "file", "kind", "points", "difficulty", "rank_score", "age_hours", "remaining_hyps", "solved_hyps", "root_id", "root_kind")
          if row.get(key) is not None}
         for row in pool
     ]
@@ -144,36 +172,75 @@ def _group_key(row):
     return pid.partition("-")[0]
 
 
+def _stmt_family(row):
+    pid = row["id"]
+    if pid.startswith("oeis-"):
+        return "oeis"
+    if pid.startswith("arxiv-"):
+        return "arxiv"
+    if pid.startswith("mse-"):
+        return "mse"
+    return pid.partition("-")[0]
+
+
+def _order_non_mo_statements(stmts, head_limit):
+    """Balance arxiv/mse (up to 3 of 5) with compact oeis (up to 2 of 5) in opening starters."""
+    non_oeis = [r for r in stmts if not r["id"].startswith("oeis-")]
+    oeis = [r for r in stmts if r["id"].startswith("oeis-")]
+    oeis_quota = min(2, len(oeis)) if non_oeis else min(head_limit, len(oeis))
+    non_oeis_head = min(max(0, head_limit - oeis_quota), len(non_oeis))
+    oeis_head = min(head_limit - non_oeis_head, len(oeis))
+    leaders = non_oeis[:non_oeis_head] + oeis[:oeis_head]
+    chosen = {r["id"] for r in leaders}
+    return leaders + [r for r in stmts if r["id"] not in chosen]
+
+
 def order_available(pool, run_id, previous):
-    """Lead with deep known theorems (6/8) + near-complete reduction closers (2/8); explore in reserve."""
-    merged, known, closers, deferred = [], [], [], []
+    """Lead with non-MO statements (5/8) + proved-root reduction steps (2/8) + known theorems (1/8)."""
+    merged, stmts, steps, known, deferred = [], [], [], [], []
     for row in pool:
         if row.get("age_hours", 25) <= 24 and row.get("file", "").startswith("statements/"):
             merged.append(row)
         elif row["id"] in previous:
             deferred.append(row)
         elif row.get("kind") == "step":
-            closers.append(row)
-        else:
+            steps.append(row)
+        elif row.get("kind") == "known":
             known.append(row)
+        else:
+            stmts.append(row)
     rng = random.Random(run_id)
-    known_head = STARTER_SIZE - min(CLOSERS_PER_BLOCK, len(closers))
-    closer_head = min(CLOSERS_PER_BLOCK, len(closers))
-    known = _diversify_leaders(known, known_head, 2, _group_key)
-    closers = _diversify_leaders(closers, closer_head, 1, lambda r: r["id"].rpartition(".H")[0])
-    for rows, head_keep in ((known, known_head), (closers, closer_head)):
+    # Allocate deterministic opening starter quotas (fill any shortfall from other lanes)
+    stmts_head = min(STMTS_PER_BLOCK, len(stmts))
+    steps_head = min(STEPS_PER_BLOCK, len(steps))
+    known_head = min(KNOWN_PER_BLOCK, len(known))
+    shortfall = max(0, STARTER_SIZE - (stmts_head + steps_head + known_head))
+    for _ in range(shortfall):
+        if stmts_head < len(stmts):
+            stmts_head += 1
+        elif steps_head < len(steps):
+            steps_head += 1
+        elif known_head < len(known):
+            known_head += 1
+    stmts = _order_non_mo_statements(stmts, stmts_head)
+    steps = _diversify_leaders(steps, max(steps_head, STEPS_PER_BLOCK), 1, lambda r: r["id"].rpartition(".H")[0])
+    known = _diversify_leaders(known, max(known_head, KNOWN_PER_BLOCK), 2, _group_key)
+    for rows, head_keep in ((stmts, stmts_head), (steps, steps_head), (known, known_head)):
         for pos in range(head_keep, min(36, len(rows) // 2), 3):
             other = rng.randrange(pos, len(rows))
             rows[pos], rows[other] = rows[other], rows[pos]
     ordered = []
-    ki = ci = 0
-    while ki < len(known) or ci < len(closers):
+    si = ti = ki = 0
+    while si < len(stmts) or ti < len(steps) or ki < len(known):
+        take_s = stmts[si:si + STMTS_PER_BLOCK]
+        si += len(take_s)
+        take_t = steps[ti:ti + STEPS_PER_BLOCK]
+        ti += len(take_t)
         take_k = known[ki:ki + KNOWN_PER_BLOCK]
         ki += len(take_k)
-        take_c = closers[ci:ci + CLOSERS_PER_BLOCK]
-        ci += len(take_c)
+        ordered.extend(take_s)
+        ordered.extend(take_t)
         ordered.extend(take_k)
-        ordered.extend(take_c)
     merged.sort(key=lambda row: (int(row["age_hours"]), row["id"] in previous))
     return merged + ordered + deferred
 
@@ -265,7 +332,7 @@ def refill(repo, state_path, run_id, base, prioritize=()):
                 "starter": [], "reserve": []}
 
     pool = [row for row in state["remaining"]
-            if (row.get("kind") in (None, "known", "step"))
+            if (row.get("kind") in (None, "open", "known", "step"))
             and not (repo / "proofs" / f'{row["id"]}.lean').exists()
             and not (repo / ".oma" / "my_drafts" / f'{row["id"]}.lean').exists()]
     claims = indexed_claims(now)
@@ -324,8 +391,9 @@ def refill(repo, state_path, run_id, base, prioritize=()):
         state["next_search"] = int(time.time()) + ERROR_BACKOFF
     write_state(state_path, state)
     result = {"status": "partial" if error and screened else "unavailable" if error else "ok",
+              "statements_cleared": sum(row.get("kind") == "open" for row in ready),
+              "known_steps_cleared": sum(row.get("kind") == "step" for row in ready),
               "known_cleared": sum(row.get("kind") == "known" for row in ready),
-              "closers_cleared": sum(row.get("kind") == "step" for row in ready),
               "starter": ready[:STARTER_SIZE], "reserve": ready[STARTER_SIZE:],
               "indexed_skips": skipped, "site_skips": site_skips, "priority_skips": reasons,
               "searches": searches, "screened": screened,
@@ -357,6 +425,7 @@ def environment(repo, base):
     paths = [tools / "check_batch.sh", tools / "rank_local_veins.py",
              Path(__file__).with_name("batch_submit.py"), Path(__file__).with_name("nightly_scout.py")]
     info["present"] = [path.name for path in paths if path.is_file()]
+    info["step_disproofs_enabled"] = (repo / "tools" / "step-disproofs-enabled").is_file()
     return info
 
 

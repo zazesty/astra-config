@@ -44,21 +44,22 @@ class TestSubmissionFlow(unittest.TestCase):
             (repo / "statements").mkdir()
             solved = "arxiv-2103.10004.R2.H2"
             (repo / "proofs" / f"{solved}.lean").touch()
-            source = "MoBig.R1"
+            source = "KnownRoot.R1"
             (repo / "reductions" / f"{source}.lean").write_text(
                 "def H1 : Prop := True\ndef H2 : Prop := True\n")
             good_step = source + ".H1"
-            cheap_source = "Tiny.R1"
-            (repo / "reductions" / f"{cheap_source}.lean").write_text(
-                "def H1 : Prop := True\ndef H2 : Prop := True\ndef H3 : Prop := True\ndef H4 : Prop := True\n")
-            cheap_step = cheap_source + ".H1"
-            free, claimed, open_stmt = "Topic.free_thm", "Topic.claimed_thm", "mo-open"
-            (repo / "statements" / f"{open_stmt}.lean").write_text("theorem main : True := by sorry")
+            open_source = "OpenConj.R1"
+            (repo / "reductions" / f"{open_source}.lean").write_text(
+                "def H1 : Prop := True\ndef H2 : Prop := True\n")
+            open_step = open_source + ".H1"
+            free, claimed, mo_stmt, arxiv_stmt = "Topic.free_thm", "Topic.claimed_thm", "mo-open", "arxiv-2601.00001"
+            (repo / "statements" / f"{mo_stmt}.lean").write_text("theorem main : True := by sorry")
+            (repo / "statements" / f"{arxiv_stmt}.lean").write_text("theorem main : True := by sorry")
             (repo / "data" / "catalog.json").write_text(json.dumps({"problems": [
                 {"id": free, "kind": "known", "difficulty": 40, "decl": "D.free", "module": "M.F", "file": "FC/A.lean", "lean": "theorem a : True"},
                 {"id": claimed, "kind": "known", "difficulty": 40, "decl": "D.cl", "module": "M.C", "file": "FC/B.lean", "lean": "theorem b : True"},
-                {"id": "MoBig", "kind": "open", "difficulty": 60, "decl": "D.mb", "module": "M.MB", "file": "statements/MoBig.lean", "lean": "t"},
-                {"id": "Tiny", "kind": "known", "difficulty": 10, "decl": "D.ti", "module": "M.TI", "file": "FC/T.lean", "lean": "t"},
+                {"id": "KnownRoot", "kind": "known", "difficulty": 50, "decl": "D.kr", "module": "M.KR", "file": "FC/KR.lean", "lean": "t"},
+                {"id": "OpenConj", "kind": "open", "difficulty": 60, "decl": "D.oc", "module": "M.OC", "file": "statements/OpenConj.lean", "lean": "t"},
             ]}))
             state = repo / "state.json"
             state.write_text(json.dumps(dict(run_id=1, base="base", next_search=0,
@@ -70,15 +71,15 @@ class TestSubmissionFlow(unittest.TestCase):
                   patch.object(nightly_scout, "site_pending_claims", return_value={}),
                   patch.object(nightly_scout, "github", return_value=(200, response))):
                 result = nightly_scout.refill(repo, state, 1, "base",
-                                              [free, claimed, good_step, cheap_step, open_stmt, solved, "Topic.idx"])
+                                              [free, claimed, good_step, open_step, mo_stmt, arxiv_stmt, solved, "Topic.idx"])
             self.assertEqual(result["priority_skips"], {
-                cheap_step: "ineligible_or_missing",
-                open_stmt: "ineligible_or_missing",
+                open_step: "ineligible_or_missing",
+                mo_stmt: "ineligible_or_missing",
                 solved: "already_on_main",
                 "Topic.idx": "indexed_claim",
                 claimed: "competing_pr",
             })
-            self.assertEqual(json.loads(state.read_text())["cleared"], [free, good_step])
+            self.assertEqual(json.loads(state.read_text())["cleared"], [free, good_step, arxiv_stmt])
 
     def test_disk_sample_rotates_without_displacing_recent_files(self):
         files = [Path(f"p{i:03}.lean") for i in range(900)]
@@ -91,50 +92,70 @@ class TestSubmissionFlow(unittest.TestCase):
         self.assertNotEqual(first[256:], second[256:])
         self.assertEqual(first, scanner.disk_sample(files[::-1], ages, 384, 101))
 
-    def test_scout_picks_known_and_closers_rejects_open_and_orphan_steps(self):
-        rows = [dict(id=f"Topic{i}.thm", file=f"FC/T{i}.lean", kind="known",
-                     points=40, difficulty=35, lean_len=200 + i) for i in range(40)]
+    def test_scout_mixes_non_mo_statements_known_steps_and_known_rejects_mo_and_open_steps(self):
+        rows = [dict(id=f"arxiv-2601.{i:05d}", file=f"statements/arxiv-2601.{i:05d}.lean", kind="open",
+                     points=41, difficulty=45, lean_len=150 + i) for i in range(10)]
+        rows.extend([dict(id=f"oeis-a{100000 + i}", file=f"statements/oeis-a{100000 + i}.lean", kind="open",
+                          points=22, difficulty=45, lean_len=120 + i) for i in range(15)])
+        rows.extend([dict(id=f"Topic{i}.thm", file=f"FC/T{i}.lean", kind="known",
+                          points=35, difficulty=30, lean_len=200 + i) for i in range(10)])
         rows.extend([
-            dict(id="OpenProb.conjecture", file="statements/OpenProb.lean", kind="open", points=50, difficulty=45, lean_len=100),
-            dict(id="Orphan.R1.H1", file="reductions/Orphan.R1.lean", kind="step", points=20, difficulty=30, lean_len=100, solved_hyps=0, remaining_hyps=2),
-            dict(id="Tiny.R1.H2", file="reductions/Tiny.R1.lean", kind="step", points=4, difficulty=30, lean_len=100, solved_hyps=1, remaining_hyps=1),
-            dict(id="CloseA.R1.H2", file="reductions/CloseA.R1.lean", kind="step", points=22, difficulty=30, lean_len=150, solved_hyps=1, remaining_hyps=1),
-            dict(id="CloseB.R1.H3", file="reductions/CloseB.R1.lean", kind="step", points=18, difficulty=30, lean_len=150, solved_hyps=2, remaining_hyps=1),
+            dict(id="mo-99999", file="statements/mo-99999.lean", kind="open", points=41, difficulty=45, lean_len=100),
+            dict(id="OpenProb.conjecture", file="FC/OpenProb.lean", kind="open", points=50, difficulty=45, lean_len=100),
+            dict(id="OpenStep.R1.H2", file="reductions/OpenStep.R1.lean", kind="step", root_id="OpenStep", root_kind="open",
+                 points=22, difficulty=30, lean_len=150, solved_hyps=1, remaining_hyps=1),
+            dict(id="KnownA.R1.H2", file="reductions/KnownA.R1.lean", kind="step", root_id="KnownA", root_kind="known",
+                 points=18, difficulty=30, lean_len=150, solved_hyps=1, remaining_hyps=1),
+            dict(id="KnownB.R1.H1.R1.H2", file="reductions/KnownB.R1.H1.R1.lean", kind="step", root_id="KnownB", root_kind="known",
+                 points=9, difficulty=25, lean_len=150, solved_hyps=0, remaining_hyps=2),
         ])
         with patch.object(nightly_scout, "scan_candidates", return_value=rows):
             pool = nightly_scout.candidate_pool(Path("."), 101)
             first = nightly_scout.order_available(pool, 101, set())
             second = nightly_scout.order_available(pool, 102, set())
         ids = {x["id"] for x in first}
+        self.assertNotIn("mo-99999", ids)
         self.assertNotIn("OpenProb.conjecture", ids)
-        self.assertNotIn("Orphan.R1.H1", ids)
-        self.assertNotIn("Tiny.R1.H2", ids)
-        self.assertIn("CloseA.R1.H2", ids)
-        self.assertIn("CloseB.R1.H3", ids)
+        self.assertNotIn("OpenStep.R1.H2", ids)
+        self.assertIn("KnownA.R1.H2", ids)
+        self.assertIn("KnownB.R1.H1.R1.H2", ids)
         self.assertEqual(first[:8], second[:8])
-        self.assertEqual(sum(1 for x in first[:8] if x["kind"] == "known"), 6)
+        self.assertEqual(sum(1 for x in first[:8] if x["kind"] == "open"), 5)
+        self.assertEqual(sum(1 for x in first[:8] if x["id"].startswith("arxiv-")), 3)
+        self.assertEqual(sum(1 for x in first[:8] if x["id"].startswith("oeis-")), 2)
         self.assertEqual(sum(1 for x in first[:8] if x["kind"] == "step"), 2)
-        self.assertNotEqual(first[:20], second[:20])
+        self.assertEqual(sum(1 for x in first[:8] if x["kind"] == "known"), 1)
+        self.assertNotEqual(first[:24], second[:24])
 
-    def test_scanner_tracks_reduction_closers_and_prioritizes_partial_trees(self):
+    def test_scanner_filters_closed_subtrees_and_open_root_steps(self):
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory)
             (repo / "data").mkdir()
             (repo / "proofs").mkdir()
             (repo / "reductions").mkdir()
             (repo / "data" / "catalog.json").write_text(json.dumps({"problems": [
-                {"id": "ParentA", "kind": "open", "difficulty": 60, "decl": "A", "module": "MA", "file": "FC/A.lean", "lean": "t"},
-                {"id": "ParentB", "kind": "open", "difficulty": 60, "decl": "B", "module": "MB", "file": "FC/B.lean", "lean": "t"},
+                {"id": "KnownOpen", "kind": "known", "difficulty": 40, "decl": "K1", "module": "MK1", "file": "FC/K1.lean", "lean": "t"},
+                {"id": "KnownClosed", "kind": "known", "difficulty": 40, "decl": "K2", "module": "MK2", "file": "FC/K2.lean", "lean": "t"},
+                {"id": "OpenRoot", "kind": "open", "difficulty": 60, "decl": "O1", "module": "MO1", "file": "FC/O1.lean", "lean": "t"},
             ]}))
-            (repo / "reductions" / "ParentA.R1.lean").write_text("def H1 : Prop := True\ndef H2 : Prop := True\n")
-            (repo / "reductions" / "ParentB.R1.lean").write_text("def H1 : Prop := True\ndef H2 : Prop := True\n")
-            (repo / "proofs" / "ParentA.R1.H1.lean").write_text("proof")
-            rows = scanner.scan_candidates(repo, tier="neon", skip_gh=True, disk_scan_limit=1,
-                                           include_reductions=True, kinds={"step"})
+            (repo / "reductions" / "KnownOpen.R1.lean").write_text("def H1 : Prop := True\ndef H2 : Prop := True\n")
+            (repo / "reductions" / "KnownClosed.R1.lean").write_text("def H1 : Prop := True\ndef H2 : Prop := True\n")
+            (repo / "reductions" / "OpenRoot.R1.lean").write_text("def H1 : Prop := True\ndef H2 : Prop := True\n")
+            (repo / "proofs" / "KnownOpen.R1.H1.lean").write_text("proof")
+            (repo / "proofs" / "KnownClosed.R1.H1.lean").write_text("proof")
+            (repo / "proofs" / "KnownClosed.R1.H2.lean").write_text("proof")
+            (repo / "proofs" / "OpenRoot.R1.H1.lean").write_text("proof")
+            rows = scanner.scan_candidates(repo, tier="neon", skip_gh=True, disk_scan_limit=10,
+                                           include_reductions=True, kinds={"known", "step"},
+                                           known_root_steps_only=True)
             by_id = {r["id"]: r for r in rows}
-            self.assertIn("ParentA.R1.H2", by_id)
-            self.assertEqual(by_id["ParentA.R1.H2"]["solved_hyps"], 1)
-            self.assertEqual(by_id["ParentA.R1.H2"]["remaining_hyps"], 1)
+            self.assertIn("KnownOpen", by_id)
+            self.assertIn("KnownOpen.R1.H2", by_id)
+            self.assertEqual(by_id["KnownOpen.R1.H2"]["root_kind"], "known")
+            self.assertEqual(by_id["KnownOpen.R1.H2"]["solved_hyps"], 1)
+            self.assertEqual(by_id["KnownOpen.R1.H2"]["remaining_hyps"], 1)
+            self.assertNotIn("KnownClosed", by_id)
+            self.assertNotIn("OpenRoot.R1.H2", by_id)
 
     def test_after_claim_filtering_keep_starters_diverse_and_defer_previous(self):
         rows = ([{"id": f"TopicA.t{i}", "kind": "known"} for i in range(10)]

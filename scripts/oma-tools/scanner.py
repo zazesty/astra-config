@@ -32,10 +32,67 @@ from scoring import points_v2, tractability_rank, utility_of
 UPSTREAM_REPO = "lefttosolve2/open-math-agents"
 PROOF_PATH_RE = re.compile(r"^proofs/(.+)\.lean$")
 REDUCTION_FILE_RE = re.compile(r"^(.+)\.R(\d{1,2})$")
+STEP_SUFFIX_RE = re.compile(r"\.R\d{1,2}\.H[1-4]$")
 HYPOTHESIS_RE = re.compile(
     r"^def\s+H([1-4])\s*:\s*Prop\s*:=\s*(.*?)(?=^\s*(?:def|theorem|lemma|end|namespace|open|section|variable|@\[)\b|\Z)",
     re.S | re.M,
 )
+
+
+def root_problem_id(pid: str) -> str:
+    """Strip any .R<n>[.H<k>] suffixes to recover the root catalogue/statement ID."""
+    cur = pid
+    m = REDUCTION_FILE_RE.match(cur)
+    if m:
+        cur = m.group(1)
+    while True:
+        nxt = STEP_SUFFIX_RE.sub("", cur)
+        if nxt == cur:
+            return cur
+        cur = nxt
+
+
+def build_closed_ids(
+    reductions_dir: Path,
+    existing_proofs: set[str],
+    solved_overrides: set[str],
+) -> set[str]:
+    """Return all IDs proved directly on main or closed by a complete reduction subtree."""
+    closed = set(existing_proofs) | set(solved_overrides)
+    if not reductions_dir.exists():
+        return closed
+    red_files = list(reductions_dir.glob("*.lean"))
+    if not red_files:
+        return closed
+    by_rid: list[tuple[str, str, Path]] = []
+    for path in red_files:
+        rid = path.stem
+        m = REDUCTION_FILE_RE.match(rid)
+        if m:
+            by_rid.append((rid, m.group(1), path))
+    hyps_cache: dict[str, list[str]] = {}
+    small_repo = len(by_rid) <= 200
+    changed = True
+    while changed:
+        changed = False
+        for rid, parent_id, path in by_rid:
+            if parent_id in closed:
+                continue
+            if not small_repo and not (f"{rid}.H1" in closed and f"{rid}.H2" in closed):
+                continue
+            step_ids = hyps_cache.get(rid)
+            if step_ids is None:
+                try:
+                    code = path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    step_ids = []
+                else:
+                    step_ids = [f"{rid}.H{int(hm.group(1))}" for hm in HYPOTHESIS_RE.finditer(code)]
+                hyps_cache[rid] = step_ids
+            if step_ids and all(sid in closed for sid in step_ids):
+                closed.add(parent_id)
+                changed = True
+    return closed
 
 
 def _san_reduction(rid: str) -> str:
@@ -194,6 +251,8 @@ def scan_candidates(
     include_reductions: bool = True,
     requested_ids: set[str] | None = None,
     merged_ages: dict[str, float] | None = None,
+    exclude_prefixes: tuple[str, ...] = (),
+    known_root_steps_only: bool = False,
 ) -> list[dict[str, Any]]:
     data_dir = repo_root / "data"
     proofs_dir = repo_root / "proofs"
@@ -216,6 +275,8 @@ def scan_candidates(
     placeholder_ids = set(placeholders.keys()) if isinstance(placeholders, dict) else set()
     existing_proofs = {p.stem for p in proofs_dir.glob("*.lean")} if proofs_dir.exists() else set()
     existing_drafts = {p.stem for p in drafts_dir.glob("*.lean")} if drafts_dir.exists() else set()
+    reductions_dir = repo_root / "reductions"
+    closed_ids = build_closed_ids(reductions_dir, existing_proofs, solved_overrides)
     open_pr_ids = set() if skip_gh else fetch_open_pr_ids()
 
     cache = load_attempt_cache(cache_path or (drafts_dir / "attempt_cache.json"))
@@ -270,7 +331,8 @@ def scan_candidates(
     statements_dir = repo_root / "statements"
     if statements_dir.exists():
         new_files = [p for p in statements_dir.glob("*.lean")
-                     if p.stem not in raw_items and p.stem not in existing_proofs and p.stem not in existing_drafts]
+                     if p.stem not in raw_items and p.stem not in closed_ids and p.stem not in existing_drafts
+                     and (requested_ids is not None or not exclude_prefixes or not p.stem.startswith(exclude_prefixes))]
         if requested_ids is not None:
             new_files = [path for path in new_files if path.stem in requested_ids]
         elif disk_scan_limit is not None:
@@ -290,11 +352,10 @@ def scan_candidates(
             meta["module"] = f"OMAStatements.{ssan}"
             try:
                 content = sfile.read_text(encoding="utf-8", errors="replace")
-                if not include_reductions:
-                    # Match indexed statements: measure the theorem, not its prose header.
-                    main = re.search(r"(?m)^theorem\s+main\b", content)
-                    if main:
-                        content = content[main.start():]
+                # Measure the theorem body, not its prose header.
+                main = re.search(r"(?m)^theorem\s+main\b", content)
+                if main:
+                    content = content[main.start():]
                 meta["lean"] = content[:4000]
             except OSError:
                 meta["lean"] = ""
@@ -304,38 +365,49 @@ def scan_candidates(
             raw_items[pid] = meta
 
     # 3) open reduction steps (reductions/<parent>.R<n>.lean -> <parent>.R<n>.H<k>)
-    reductions_dir = repo_root / "reductions"
+    known_ids = {pid for pid, item in raw_items.items() if item.get("kind") == "known"}
     if include_reductions and reductions_dir.exists():
         reduction_files = list(reductions_dir.glob("*.lean"))
+        if known_root_steps_only:
+            reduction_files = [
+                path for path in reduction_files
+                if root_problem_id(path.stem) in known_ids
+            ]
         if requested_ids is not None:
             wanted = {pid.rpartition(".H")[0] for pid in requested_ids}
             reduction_files = [path for path in reduction_files if path.stem in wanted]
         elif disk_scan_limit is None:
             reduction_files.sort()
         else:
-            # Always prioritize partially-proved reduction trees so near-complete closers are never missed by sampling.
-            partial = [
+            # Always keep known-root and partially-proved reduction trees ahead of random sampling.
+            priority = [
                 path for path in reduction_files
-                if any(f"{path.stem}.H{k}" in existing_proofs or f"{path.stem}.H{k}" in solved_overrides for k in (1, 2, 3, 4))
+                if root_problem_id(path.stem) in known_ids
+                or any(f"{path.stem}.H{k}" in closed_ids for k in (1, 2, 3, 4))
             ]
-            partial_set = set(partial)
-            others = [path for path in reduction_files if path not in partial_set]
-            partial.sort()
-            reduction_files = partial + disk_sample(others, recent_ages, max(0, disk_scan_limit - len(partial)), sample_seed)
+            priority_set = set(priority)
+            others = [path for path in reduction_files if path not in priority_set]
+            priority.sort()
+            reduction_files = priority + disk_sample(others, recent_ages, max(0, disk_scan_limit - len(priority)), sample_seed)
         for rfile in reduction_files:
             rid = rfile.stem
             m = REDUCTION_FILE_RE.match(rid)
             if not m:
                 continue
             parent_id = m.group(1)
-            # Skip steps of already-solved parents
-            if parent_id in existing_proofs or parent_id in solved_overrides:
+            root_id = root_problem_id(parent_id)
+            # Skip steps of already-closed parents or roots
+            if parent_id in closed_ids or root_id in closed_ids:
                 continue
             try:
                 code = rfile.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
-            parent_meta = raw_items.get(parent_id) or extra_meta.get(parent_id) or {}
+            root_meta = raw_items.get(root_id) or extra_meta.get(root_id) or {}
+            root_kind = str(root_meta.get("kind", "open")) if root_meta else "open"
+            if known_root_steps_only and root_kind != "known":
+                continue
+            parent_meta = raw_items.get(parent_id) or root_meta
             parent_diff = float(parent_meta.get("difficulty") if parent_meta.get("difficulty") is not None else 55)
             # A reduction step is typically easier than its parent conjecture
             step_diff = max(20, int(round(parent_diff * 0.8)))
@@ -344,17 +416,19 @@ def scan_candidates(
             hyps = list(HYPOTHESIS_RE.finditer(code))
             num_hyps = max(1, len(hyps))
             step_ids = [f"{rid}.H{int(hm.group(1))}" for hm in hyps]
-            solved_hyps = sum(1 for sid in step_ids if sid in existing_proofs or sid in solved_overrides)
+            solved_hyps = sum(1 for sid in step_ids if sid in closed_ids)
             remaining_hyps = max(0, len(step_ids) - solved_hyps)
             for hm in hyps:
                 k = int(hm.group(1))
                 body = hm.group(2).strip()
                 step_id = f"{rid}.H{k}"
-                if step_id in raw_items:
+                if step_id in raw_items or step_id in closed_ids:
                     continue
                 step_meta = dict(parent_meta)
                 step_meta["id"] = step_id
                 step_meta["parent_id"] = parent_id
+                step_meta["root_id"] = root_id
+                step_meta["root_kind"] = root_kind
                 step_meta["num_hyps"] = num_hyps
                 step_meta["solved_hyps"] = solved_hyps
                 step_meta["remaining_hyps"] = remaining_hyps
@@ -372,9 +446,11 @@ def scan_candidates(
     for pid, p in raw_items.items():
         if requested_ids is not None and pid not in requested_ids:
             continue
-        if pid in existing_proofs or pid in existing_drafts:
+        if pid in closed_ids or pid in existing_drafts:
             continue
-        if pid in solved_overrides or pid in placeholder_ids or pid in open_pr_ids:
+        if pid in placeholder_ids or pid in open_pr_ids:
+            continue
+        if exclude_prefixes and requested_ids is None and pid.startswith(exclude_prefixes):
             continue
         if is_cached_skip(pid, tier, cache, now_ts, cooldown_days=cooldown_days):
             continue
@@ -399,22 +475,25 @@ def scan_candidates(
         if not decl or not module:
             continue
 
-        # Steps inherit utility/points from their parent problem (like oma_steps)
+        # Steps inherit utility/points from their parent (falling back to root problem)
         score_target = p
-        if kind == "step" and p.get("parent_id"):
-            parent_obj = raw_items.get(str(p["parent_id"]))
-            if parent_obj:
+        if kind == "step":
+            parent_obj = raw_items.get(str(p.get("parent_id", "")))
+            root_obj = raw_items.get(str(p.get("root_id", "")))
+            if parent_obj and parent_obj.get("kind") != "step":
                 score_target = parent_obj
+            elif root_obj:
+                score_target = root_obj
         u = utility_of(score_target, curated)
         # Skip famous unsolved conjectures (Goldbach, Collatz, prize problems,
         # Wikipedia/OPG/Erdos open conjectures) across both tiers so sweeps focus
-        # on newly merged statements/*, tractable reduction steps, and known results.
+        # on newly merged statements/*, proved-root reduction steps, and known results.
         if kind in ("open", "step") and u > max_open_utility:
             continue
-        # Deep subgoals or near-complete closers can be elementary even when the root is famous.
+        known_root_step = kind == "step" and p.get("root_kind") == "known"
         nested_step = kind == "step" and tier == "neon" and pid.count(".H") >= 2
         closer = kind == "step" and tier == "neon" and int(p.get("solved_hyps") or 0) >= 1 and int(p.get("remaining_hyps") or 99) <= 2
-        if kind in ("open", "step") and not nested_step and not closer and (
+        if kind in ("open", "step") and not known_root_step and not nested_step and not closer and (
             p.get("prize")
             or pid.startswith(("wp-", "wpc-", "opg-", "Erdos", "erdos-"))
             or str(p.get("source", "")).lower() in ("wikipedia", "open problem garden", "millennium prize")
@@ -424,8 +503,10 @@ def scan_candidates(
             continue
         pts = points_v2(score_target, curated)
         if kind == "step":
-            # In 009_contributions.sql, a step earns ~1/(num_hyps+1) share of parent points
-            pts = max(1, int(round(pts / (int(p.get("num_hyps") or 2) + 1))))
+            # Scale down by depth for nested steps so scores reflect actual step share.
+            depth = max(1, pid.count(".H"))
+            denom = (int(p.get("num_hyps") or 2) + 1) * (2 ** (depth - 1))
+            pts = max(1, int(round(pts / denom)))
         if pts < min_points:
             continue
 
@@ -476,6 +557,8 @@ def scan_candidates(
             entry["num_hyps"] = int(p.get("num_hyps") or 1)
             entry["solved_hyps"] = int(p.get("solved_hyps") or 0)
             entry["remaining_hyps"] = int(p.get("remaining_hyps") if p.get("remaining_hyps") is not None else entry["num_hyps"])
+            entry["root_id"] = str(p.get("root_id") or root_problem_id(pid))
+            entry["root_kind"] = str(p.get("root_kind") or "open")
         candidates.append(entry)
 
     candidates.sort(key=lambda c: (-c["rank_score"], -c["points"], c["lean_len"], c["id"]))
