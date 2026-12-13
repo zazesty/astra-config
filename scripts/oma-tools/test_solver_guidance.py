@@ -54,5 +54,8 @@ class TestSolverGuidance(unittest.TestCase):
                 self.assertNotIn("last 5 lines", prompt)
                 self.assertNotIn("Preflight shortlist:", prompt)
                 self.assertIn("kaizen=", prompt)
+                self.assertIn("kind: known", prompt)
+                self.assertIn("near-complete reduction closers", prompt)
+                self.assertIn("--mode known-fc", prompt)
                 self.assertNotIn("Defer tooling changes", prompt)
                 self.assertNotIn("Author 1 concrete", prompt)

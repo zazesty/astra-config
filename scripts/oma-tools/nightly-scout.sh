@@ -69,16 +69,23 @@ run_oma_solver() {
 oma_orientation() {
     local warmup="unconfirmed"
     if [ "$OMA_WARMUP_OK" = 1 ]; then warmup="passed"; fi
-    echo "1. Start with the cleared statements below. Checker warmup $warmup. Read promising targets together and draft immediately. After launching the first Lean check, consult ~/oma-kaizen/PLAYBOOK.md, recent METRICS.jsonl or tool sources only as needed. Verify old advice against the current checkout."
+    echo "1. Start with the cleared targets below (deep known theorems primary + near-complete reduction closers secondary). Checker warmup $warmup. Pick the cleanest compact target and launch your first Lean check within 3-4 minutes. After launching the first Lean check, consult ~/oma-kaizen/PLAYBOOK.md, recent METRICS.jsonl or tool sources only as needed. Verify old advice against the current checkout."
     python3 -c '
 import json, sys
 data = json.load(sys.stdin)
 print("Preflight", data.get("status", "unknown"), json.dumps(data.get("environment", {})))
+def label(r):
+    f = r.get("file")
+    base = r["id"] if not f or f == "statements/" + r["id"] + ".lean" else "%s (%s)" % (r["id"], f)
+    tags = []
+    if r.get("points") is not None:
+        tags.append("%spt" % r["points"])
+    if r.get("kind") == "step" and r.get("remaining_hyps") is not None:
+        tags.append("closer:%sleft" % r["remaining_hyps"])
+    return "%s [%s]" % (base, ", ".join(tags)) if tags else base
 for key in ("starter", "reserve"):
     rows = data.get(key, [])
-    labels = [r["id"] if r.get("file") == "statements/" + r["id"] + ".lean"
-              else r["id"] + " (" + r.get("file", "unknown") + ")" for r in rows]
-    print(key, ", ".join(labels) or "empty")
+    print(key, ", ".join(label(r) for r in rows) or "empty")
 if not data.get("starter"):
     print("Refill before drafting. Retry delay in seconds", data.get("retry_after_seconds", 0))
 ' <<<"$SCOUT_SHORTLIST"
@@ -86,10 +93,11 @@ if not data.get("starter"):
 
 oma_scout_guidance() {
     cat <<EOF
-   - Maximize distinct verified full proofs published per hour. No reductions or sibling steps. The host aborts at five minutes without a fresh Lean check.
-   - Scout in bulk. Start with newly merged community statements, favoring compact claims with a concrete proof plan. Pick any cleared starter or reserve. If a family looks hard, switch immediately. If a tactic works, look for similar full problems. Use older full problems when fresh ones run dry.
-   - Keep the checkout pinned. From main, refill with \`python3 ~/.local/share/astra-oma/nightly_scout.py --run-id $SCOUT_RUN_ID\`. Add \`--prioritize ID1,ID2\` to screen your own leads, including IDs outside the sample. Only draft targets cleared for this run. Honor cooldowns and use partial results.
-   - Run \`~/oma-kaizen/tools/check_batch.sh <id1> <id2> ...\` on ready drafts. Draft or scout the next group while Lean checks the last one. Fix clear errors, save stalled work under \`.oma/nightly-near-misses/\` and pivot when the next step is speculative.
+   - Maximize verified published points across two veins: (1) Primary — deep \`kind: known\` theorems from \`FormalConjectures\` (real proved theorems, ~25-55 pts each); (2) Secondary — near-complete reduction closers (\`kind: step\`, >=12 pts, 1-2 hypotheses left to close an active tree on main). Skip unsolved \`open\` research conjectures and orphan low-point leaves. The host aborts at five minutes without a fresh Lean check.
+   - Use the prepared checkout and host snapshots for discovery. Do not fetch or deepen upstream during solving. Keep live clearance and publication checks.
+   - Invest 10-25 minutes of real multi-lemma proof engineering (\`#check\`, helper lemmas, Mathlib search) on tractable \`known\` theorems or 1-step closers rather than abandoning after one tactic; pivot when a target requires missing heavy library theory. Use \`~/oma-kaizen/tools/rank_local_veins.py --mode known-fc\` to find additional tractable \`known\` targets.
+   - Keep the checkout pinned. From main, refill with \`python3 ~/.local/share/astra-oma/nightly_scout.py --run-id $SCOUT_RUN_ID\`. Add \`--prioritize ID1,ID2\` to screen your own \`known\` or >=12pt reduction-step leads outside the sample. Only draft targets cleared for this run. Honor cooldowns and use partial results.
+   - Run \`~/oma-kaizen/tools/check_batch.sh <id1> <id2> ...\` on ready drafts. Draft or scout the next target while Lean checks the last one. Fix clear errors, save stalled work under \`.oma/nightly-near-misses/\` and pivot when the next step is speculative.
    - Check \`date +%s\` against the active deadline $WRAP_EPOCH before wrap-up. Keep solving until then.
    - Build or adapt helpers in \`~/oma-kaizen/tools/\` on lean-dev whenever they unblock active proof work or speed up this run. Smoke-test before use. Preserve clearance, the upstream checker, receipts and publication checks. Save unrelated maintenance for wrap-up.
    - Count only opened upstream PR URLs as publications. List URLs, queued branches, skipped proofs, Lean receipts and credited points separately.

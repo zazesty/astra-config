@@ -313,7 +313,15 @@ def scan_candidates(
         elif disk_scan_limit is None:
             reduction_files.sort()
         else:
-            reduction_files = disk_sample(reduction_files, recent_ages, disk_scan_limit, sample_seed)
+            # Always prioritize partially-proved reduction trees so near-complete closers are never missed by sampling.
+            partial = [
+                path for path in reduction_files
+                if any(f"{path.stem}.H{k}" in existing_proofs or f"{path.stem}.H{k}" in solved_overrides for k in (1, 2, 3, 4))
+            ]
+            partial_set = set(partial)
+            others = [path for path in reduction_files if path not in partial_set]
+            partial.sort()
+            reduction_files = partial + disk_sample(others, recent_ages, max(0, disk_scan_limit - len(partial)), sample_seed)
         for rfile in reduction_files:
             rid = rfile.stem
             m = REDUCTION_FILE_RE.match(rid)
@@ -335,6 +343,9 @@ def scan_candidates(
             ns_name = "OMA." + _san_reduction(rid)
             hyps = list(HYPOTHESIS_RE.finditer(code))
             num_hyps = max(1, len(hyps))
+            step_ids = [f"{rid}.H{int(hm.group(1))}" for hm in hyps]
+            solved_hyps = sum(1 for sid in step_ids if sid in existing_proofs or sid in solved_overrides)
+            remaining_hyps = max(0, len(step_ids) - solved_hyps)
             for hm in hyps:
                 k = int(hm.group(1))
                 body = hm.group(2).strip()
@@ -345,6 +356,8 @@ def scan_candidates(
                 step_meta["id"] = step_id
                 step_meta["parent_id"] = parent_id
                 step_meta["num_hyps"] = num_hyps
+                step_meta["solved_hyps"] = solved_hyps
+                step_meta["remaining_hyps"] = remaining_hyps
                 step_meta["kind"] = "step"
                 step_meta["difficulty"] = step_diff
                 step_meta["decl"] = f"{ns_name}.H{k}"
@@ -398,10 +411,10 @@ def scan_candidates(
         # on newly merged statements/*, tractable reduction steps, and known results.
         if kind in ("open", "step") and u > max_open_utility:
             continue
-        # Deep subgoals can be elementary even when the root is famous.
-        # Nightly previously excluded the entire productive Erdos101 family.
+        # Deep subgoals or near-complete closers can be elementary even when the root is famous.
         nested_step = kind == "step" and tier == "neon" and pid.count(".H") >= 2
-        if kind in ("open", "step") and not nested_step and (
+        closer = kind == "step" and tier == "neon" and int(p.get("solved_hyps") or 0) >= 1 and int(p.get("remaining_hyps") or 99) <= 2
+        if kind in ("open", "step") and not nested_step and not closer and (
             p.get("prize")
             or pid.startswith(("wp-", "wpc-", "opg-", "Erdos", "erdos-"))
             or str(p.get("source", "")).lower() in ("wikipedia", "open problem garden", "millennium prize")
@@ -442,7 +455,7 @@ def scan_candidates(
             if isinstance(esc_ts, (int, float)) and (now_ts - esc_ts) < (cooldown_days * 86400):
                 escalated = True
                 rscore *= 2.2
-        candidates.append({
+        entry = {
             "id": pid,
             "points": pts,
             "utility": u,
@@ -458,7 +471,12 @@ def scan_candidates(
             "file": file_path,
             "title": str(p.get("title", pid))[:120],
             "source": str(p.get("source", "")),
-        })
+        }
+        if kind == "step":
+            entry["num_hyps"] = int(p.get("num_hyps") or 1)
+            entry["solved_hyps"] = int(p.get("solved_hyps") or 0)
+            entry["remaining_hyps"] = int(p.get("remaining_hyps") if p.get("remaining_hyps") is not None else entry["num_hyps"])
+        candidates.append(entry)
 
     candidates.sort(key=lambda c: (-c["rank_score"], -c["points"], c["lean_len"], c["id"]))
     return candidates[:limit]

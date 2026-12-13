@@ -38,31 +38,47 @@ class TestSubmissionFlow(unittest.TestCase):
     def test_nomination_outside_sample_still_requires_clearance(self):
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory)
+            (repo / "data").mkdir()
             (repo / "proofs").mkdir()
             (repo / "reductions").mkdir()
+            (repo / "statements").mkdir()
             solved = "arxiv-2103.10004.R2.H2"
             (repo / "proofs" / f"{solved}.lean").touch()
-            source = "Erdos101.erdos_101.R2.H1.R1"
+            source = "MoBig.R1"
             (repo / "reductions" / f"{source}.lean").write_text(
                 "def H1 : Prop := True\ndef H2 : Prop := True\n")
-            step = source + ".H1"
-            free, claimed = "mo-2", "mo-3"
-            (repo / "statements").mkdir()
-            for pid in (free, claimed):
-                (repo / "statements" / f"{pid}.lean").write_text("example : True := trivial")
+            good_step = source + ".H1"
+            cheap_source = "Tiny.R1"
+            (repo / "reductions" / f"{cheap_source}.lean").write_text(
+                "def H1 : Prop := True\ndef H2 : Prop := True\ndef H3 : Prop := True\ndef H4 : Prop := True\n")
+            cheap_step = cheap_source + ".H1"
+            free, claimed, open_stmt = "Topic.free_thm", "Topic.claimed_thm", "mo-open"
+            (repo / "statements" / f"{open_stmt}.lean").write_text("theorem main : True := by sorry")
+            (repo / "data" / "catalog.json").write_text(json.dumps({"problems": [
+                {"id": free, "kind": "known", "difficulty": 40, "decl": "D.free", "module": "M.F", "file": "FC/A.lean", "lean": "theorem a : True"},
+                {"id": claimed, "kind": "known", "difficulty": 40, "decl": "D.cl", "module": "M.C", "file": "FC/B.lean", "lean": "theorem b : True"},
+                {"id": "MoBig", "kind": "open", "difficulty": 60, "decl": "D.mb", "module": "M.MB", "file": "statements/MoBig.lean", "lean": "t"},
+                {"id": "Tiny", "kind": "known", "difficulty": 10, "decl": "D.ti", "module": "M.TI", "file": "FC/T.lean", "lean": "t"},
+            ]}))
             state = repo / "state.json"
             state.write_text(json.dumps(dict(run_id=1, base="base", next_search=0,
                                              remaining=[], cleared=[])))
             response = {"items": [{"title": claimed, "state": "open", "number": 31}],
                         "total_count": 1, "incomplete_results": False}
             with (patch.object(nightly_scout.subprocess, "check_output", return_value="fixture"),
-                  patch.object(nightly_scout, "indexed_claims", return_value={"mo-1": 20}),
+                  patch.object(nightly_scout, "indexed_claims", return_value={"topic.idx": 20}),
                   patch.object(nightly_scout, "site_pending_claims", return_value={}),
                   patch.object(nightly_scout, "github", return_value=(200, response))):
-                result = nightly_scout.refill(repo, state, 1, "base", [free, claimed, solved, "mo-1", step])
+                result = nightly_scout.refill(repo, state, 1, "base",
+                                              [free, claimed, good_step, cheap_step, open_stmt, solved, "Topic.idx"])
             self.assertEqual(result["priority_skips"], {
-                step: "ineligible_or_missing", solved: "already_on_main", "mo-1": "indexed_claim", claimed: "competing_pr"})
-            self.assertEqual(json.loads(state.read_text())["cleared"], [free])
+                cheap_step: "ineligible_or_missing",
+                open_stmt: "ineligible_or_missing",
+                solved: "already_on_main",
+                "Topic.idx": "indexed_claim",
+                claimed: "competing_pr",
+            })
+            self.assertEqual(json.loads(state.read_text())["cleared"], [free, good_step])
 
     def test_disk_sample_rotates_without_displacing_recent_files(self):
         files = [Path(f"p{i:03}.lean") for i in range(900)]
@@ -75,65 +91,67 @@ class TestSubmissionFlow(unittest.TestCase):
         self.assertNotEqual(first[256:], second[256:])
         self.assertEqual(first, scanner.disk_sample(files[::-1], ages, 384, 101))
 
-    def test_scout_rejects_steps_and_explores_full_problems(self):
-        rows = [dict(id=f"known-{i}", file="catalog.lean", kind="known",
-                     points=5, rank_score=100-i, difficulty=30, utility=20) for i in range(80)]
-        rows.append(dict(id="nested.R2.H3.R1.H1", file="reductions/example.lean", kind="step"))
+    def test_scout_picks_known_and_closers_rejects_open_and_orphan_steps(self):
+        rows = [dict(id=f"Topic{i}.thm", file=f"FC/T{i}.lean", kind="known",
+                     points=40, difficulty=35, lean_len=200 + i) for i in range(40)]
+        rows.extend([
+            dict(id="OpenProb.conjecture", file="statements/OpenProb.lean", kind="open", points=50, difficulty=45, lean_len=100),
+            dict(id="Orphan.R1.H1", file="reductions/Orphan.R1.lean", kind="step", points=20, difficulty=30, lean_len=100, solved_hyps=0, remaining_hyps=2),
+            dict(id="Tiny.R1.H2", file="reductions/Tiny.R1.lean", kind="step", points=4, difficulty=30, lean_len=100, solved_hyps=1, remaining_hyps=1),
+            dict(id="CloseA.R1.H2", file="reductions/CloseA.R1.lean", kind="step", points=22, difficulty=30, lean_len=150, solved_hyps=1, remaining_hyps=1),
+            dict(id="CloseB.R1.H3", file="reductions/CloseB.R1.lean", kind="step", points=18, difficulty=30, lean_len=150, solved_hyps=2, remaining_hyps=1),
+        ])
         with patch.object(nightly_scout, "scan_candidates", return_value=rows):
-            first = nightly_scout.order_available(nightly_scout.candidate_pool(Path("."), 101), 101, set())
-            second = nightly_scout.order_available(nightly_scout.candidate_pool(Path("."), 102), 102, set())
+            pool = nightly_scout.candidate_pool(Path("."), 101)
+            first = nightly_scout.order_available(pool, 101, set())
+            second = nightly_scout.order_available(pool, 102, set())
+        ids = {x["id"] for x in first}
+        self.assertNotIn("OpenProb.conjecture", ids)
+        self.assertNotIn("Orphan.R1.H1", ids)
+        self.assertNotIn("Tiny.R1.H2", ids)
+        self.assertIn("CloseA.R1.H2", ids)
+        self.assertIn("CloseB.R1.H3", ids)
         self.assertEqual(first[:8], second[:8])
-        self.assertNotEqual(first[:15], second[:15])
-        self.assertCountEqual([x["id"] for x in first], [x["id"] for x in rows[:-1]])
+        self.assertEqual(sum(1 for x in first[:8] if x["kind"] == "known"), 6)
+        self.assertEqual(sum(1 for x in first[:8] if x["kind"] == "step"), 2)
+        self.assertNotEqual(first[:20], second[:20])
 
-    def test_formalizer_credit_and_long_prose(self):
+    def test_scanner_tracks_reduction_closers_and_prioritizes_partial_trees(self):
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory)
-            (repo / "statements").mkdir()
+            (repo / "data").mkdir()
             (repo / "proofs").mkdir()
-            for i in range(5):
-                (repo / "proofs" / f"mo-{i}.lean").touch()
-                (repo / "statements" / f"mo-{i}.lean").write_text("Credit: @Example")
-            (repo / "statements/mo-6.lean").write_text(
-                "/- submitted by @example. " + "x " * 2000 + "-/\ntheorem main : True := by sorry")
-            (repo / "statements/mo-7.lean").write_text("Credit: @Other\ntheorem main : True := by sorry")
-            rates, authors = nightly_scout.coverage_rates(repo)
-            self.assertGreater(rates[authors["mo-6"]], rates[authors["mo-7"]])
-            pool = nightly_scout.candidate_pool(repo)
-            self.assertEqual([row["id"] for row in pool], ["mo-6", "mo-7"])
+            (repo / "reductions").mkdir()
+            (repo / "data" / "catalog.json").write_text(json.dumps({"problems": [
+                {"id": "ParentA", "kind": "open", "difficulty": 60, "decl": "A", "module": "MA", "file": "FC/A.lean", "lean": "t"},
+                {"id": "ParentB", "kind": "open", "difficulty": 60, "decl": "B", "module": "MB", "file": "FC/B.lean", "lean": "t"},
+            ]}))
+            (repo / "reductions" / "ParentA.R1.lean").write_text("def H1 : Prop := True\ndef H2 : Prop := True\n")
+            (repo / "reductions" / "ParentB.R1.lean").write_text("def H1 : Prop := True\ndef H2 : Prop := True\n")
+            (repo / "proofs" / "ParentA.R1.H1.lean").write_text("proof")
+            rows = scanner.scan_candidates(repo, tier="neon", skip_gh=True, disk_scan_limit=1,
+                                           include_reductions=True, kinds={"step"})
+            by_id = {r["id"]: r for r in rows}
+            self.assertIn("ParentA.R1.H2", by_id)
+            self.assertEqual(by_id["ParentA.R1.H2"]["solved_hyps"], 1)
+            self.assertEqual(by_id["ParentA.R1.H2"]["remaining_hyps"], 1)
 
     def test_after_claim_filtering_keep_starters_diverse_and_defer_previous(self):
-        rows = [{"id": f"mo-{i}"} for i in range(50)] + [{"id": "mse-1"}, {"id": "arxiv-1"}]
-        result = nightly_scout.order_available(rows, 1, {"mo-0"})
-        self.assertEqual(result[-1]["id"], "mo-0")
-        self.assertEqual([r["id"] for r in result[:5]], ["mo-1", "mo-2", "mo-3", "mse-1", "arxiv-1"])
+        rows = ([{"id": f"TopicA.t{i}", "kind": "known"} for i in range(10)]
+                + [{"id": "TopicB.t1", "kind": "known"}, {"id": "TopicC.t1", "kind": "known"}])
+        result = nightly_scout.order_available(rows, 1, {"TopicA.t0"})
+        self.assertEqual(result[-1]["id"], "TopicA.t0")
+        self.assertEqual([r["id"] for r in result[:4]], ["TopicA.t1", "TopicA.t2", "TopicB.t1", "TopicC.t1"])
         self.assertCountEqual(result, rows)
 
-    def test_oeis_demoted_behind_non_oeis_starters_and_kept_in_reserve(self):
-        rows = (
-            [{"id": f"oeis-a{i}"} for i in range(5)]
-            + [{"id": f"mo-{i}"} for i in range(4)]
-            + [{"id": f"arxiv-{i}"} for i in range(3)]
-            + [{"id": f"mse-{i}"} for i in range(2)]
-        )
-        result = nightly_scout.order_available(rows, 7, set())
-        starter_ids = [r["id"] for r in result[:nightly_scout.STARTER_SIZE]]
-        self.assertTrue(all(not pid.startswith("oeis-") for pid in starter_ids))
-        self.assertCountEqual(result, rows)
-
-    def test_compact_statement_can_outrank_a_higher_point_target(self):
-        with tempfile.TemporaryDirectory() as directory:
-            repo = Path(directory)
-            (repo / "statements").mkdir()
-            rows = []
-            for pid, size, points in [("mo-1", 600, 100), ("mo-2", 120, 5)]:
-                source = f"statements/{pid}.lean"
-                (repo / source).touch()
-                rows.append(dict(id=pid, file=source, kind="open", points=points,
-                                 lean_len=size, rank_score=points * 100))
-            with patch.object(nightly_scout, "scan_candidates", return_value=rows):
-                pool = nightly_scout.candidate_pool(repo)
-            self.assertEqual([row["id"] for row in pool], ["mo-2", "mo-1"])
+    def test_compact_known_outranks_bloated_high_difficulty_target(self):
+        rows = [
+            dict(id="Big.hard", file="FC/Big.lean", kind="known", points=50, difficulty=65, lean_len=2500),
+            dict(id="Small.clean", file="FC/Small.lean", kind="known", points=38, difficulty=35, lean_len=180),
+        ]
+        with patch.object(nightly_scout, "scan_candidates", return_value=rows):
+            pool = nightly_scout.candidate_pool(Path("."))
+        self.assertEqual([row["id"] for row in pool], ["Small.clean", "Big.hard"])
 
     def test_watchdog(self):
         from first_check import supervise
@@ -153,24 +171,6 @@ class TestSubmissionFlow(unittest.TestCase):
             remote.return_value = CompletedProcess([], 0, '{"results":[{"status":"queued"}]}')
             hydrogen_run.submit("mo-123")
             self.assertIn("--ids mo-123 --batch-size 1 ", remote.call_args.args[0])
-
-    def test_scout_favors_demonstrated_family_and_lower_cost(self):
-        with tempfile.TemporaryDirectory() as directory:
-            repo = Path(directory)
-            (repo / "statements").mkdir()
-            rows = []
-            (repo / "proofs").mkdir()
-            for n in range(10, 30):
-                for folder in ("proofs", "statements"):
-                    (repo / folder / f"mo-{n}.lean").touch()
-            for pid in ["mo-1", "mo-2", "mo-3", "mo-4", "oeis-5"]:
-                source = f"statements/{pid}.lean"
-                (repo / source).touch()
-                rows.append(dict(id=pid, file=source, kind="open", points=42,
-                                 rank_score=90 if pid == "mo-1" else 100, lean_len=500 if pid == "mo-1" else 100))
-            with patch.object(nightly_scout, "scan_candidates", return_value=rows):
-                pool = nightly_scout.candidate_pool(repo)
-            self.assertEqual([row["id"] for row in pool], ["mo-2", "mo-3", "mo-4", "mo-1", "oeis-5"])
 
     def test_push_retry_uses_stable_alternate_if_old_batch_owns_branch(self):
         with tempfile.TemporaryDirectory() as directory:
