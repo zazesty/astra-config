@@ -179,7 +179,7 @@ $(oma_orientation)
 2. **Adaptive Scouting & Solving (until ${WRAP_TIME}):**
 $(oma_scout_guidance)
    - The pre-push hook accepts proof-only batches and rechecks any proof whose receipt is missing or stale. Fix or remove blocked proofs before retrying the batch.
-   - Submit verified proofs in FIFO batches of **20–30 files (~25 ideal; flush roughly every 25–30 min and at wrap-up)** using \`OMA_USE_CHECKER_CGROUP=1 python3 ~/.local/share/astra-oma/batch_submit.py --ids ID1,ID2,... --batch-size 30 --model "Gemini 4 Neon"\` on lean-dev. Pass only a ready batch. Run it on main after any active checker finishes and never overlap submissions. The helper pushes, rechecks competition immediately before opening the PR, and queues unavailable checks or contested batches for off-VM pruning. Keep working through later candidates while a batch is queued.
+   - Submit each verified proof immediately as a **single-proof PR** (standing recovery rule until nightly throughput is reliable again) using \`OMA_USE_CHECKER_CGROUP=1 python3 ~/.local/share/astra-oma/batch_submit.py --ids ID1 --batch-size 1 --model "Gemini 4 Neon"\` on lean-dev. Run it on main after any active checker finishes and never overlap submissions. The helper pushes, rechecks competition immediately before opening the PR, and queues unavailable checks or contested commits for off-VM pruning. Keep working through later candidates while a PR is queued.
 
 3. **Wrap-Up & Mandatory Reflection (starting at ${WRAP_TIME}, ~20–25 min):**
    - Finish/push/queue any in-progress verified proofs and reset \`~/open-math-agents\` cleanly to \`main\` (\`git clean -fd proofs/\`).
