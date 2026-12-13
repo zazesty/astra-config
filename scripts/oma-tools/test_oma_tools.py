@@ -92,6 +92,17 @@ class TestValidationRecap(unittest.TestCase):
                     "\nOMA_TIMING " + json.dumps({"accepted": count}))
             self.assertEqual(recent_starters(root), ["0"])
 
+    def test_validation_recap_sends_photon_by_default_unless_quiet(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "test.log"
+            log.write_text('OMA_TIMING {"accepted":1,"opened_prs":[]}\n')
+            with mock.patch.object(validation_recap, "send_photon", return_value="photon_ok:http_ok") as send:
+                validation_recap.main([str(log), "0"])
+                send.assert_called_once()
+            with mock.patch.object(validation_recap, "send_photon", return_value="photon_ok:http_ok") as send:
+                validation_recap.main([str(log), "0", "--quiet"])
+                send.assert_not_called()
+
 
 class TestProofPresubmit(unittest.TestCase):
     def test_active_scout_gate_requires_the_current_runs_clearance(self):

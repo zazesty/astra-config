@@ -1,5 +1,6 @@
-"""Print the short OMA test recap to the local run log."""
+"""Print the short OMA test recap to the local run log and send via Photon by default."""
 
+import argparse
 import json
 import re
 import sys
@@ -97,9 +98,25 @@ def message(log_path: Path, exit_code: int) -> str:
     return f"OMA test — {status}. {pace}, {visible_prs}."
 
 
-def main() -> None:
-    log, code = sys.argv[1:]
-    print(message(Path(log), int(code)), flush=True)
+def send_photon(text: str) -> str:
+    import post_run_report
+    return post_run_report.send_photon(text)
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("log", help="Path to OMA test log")
+    parser.add_argument("code", type=int, help="Solver exit code")
+    parser.add_argument("--quiet", action="store_true", help="Log only; skip Photon notification")
+    args = parser.parse_args(argv)
+    text = message(Path(args.log), args.code)
+    print(text, flush=True)
+    if not args.quiet:
+        try:
+            status = send_photon(text)
+            print(f"OMA_PHOTON {status}", flush=True)
+        except Exception as exc:
+            print(f"OMA_PHOTON photon_err:{exc}", flush=True)
 
 
 if __name__ == "__main__":
