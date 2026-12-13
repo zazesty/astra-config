@@ -128,17 +128,22 @@ def order_available(pool, run_id, previous):
         else:
             fresh.append(row)
     rng = random.Random(run_id)
-    # Avoid spending the whole opening window on one family of similar problems.
+    # Avoid spending the whole opening window on one family or OEIS when non-OEIS targets exist.
+    non_oeis = [row for row in fresh if not row["id"].lower().startswith("oeis-")]
+    oeis = [row for row in fresh if row["id"].lower().startswith("oeis-")]
     leaders, seen = [], Counter()
-    for row in fresh:
-        family = row["id"].partition("-")[0]
-        if seen[family] < 3:
-            leaders.append(row)
-        seen[family] += 1
+    for bucket in (non_oeis, oeis):
+        for row in bucket:
+            family = row["id"].partition("-")[0]
+            if seen[family] < 3:
+                leaders.append(row)
+                seen[family] += 1
+            if len(leaders) == STARTER_SIZE:
+                break
         if len(leaders) == STARTER_SIZE:
             break
     chosen = {row["id"] for row in leaders}
-    fresh = leaders + [row for row in fresh if row["id"] not in chosen]
+    fresh = leaders + [row for row in non_oeis if row["id"] not in chosen] + [row for row in oeis if row["id"] not in chosen]
     for rows in (fresh, known):
         for pos in range(STARTER_SIZE, min(36, len(rows) // 2), 3):
             other = rng.randrange(pos, len(rows))
@@ -148,8 +153,8 @@ def order_available(pool, run_id, previous):
         ordered.extend(fresh[i * STARTER_SIZE:(i + 1) * STARTER_SIZE])
         ordered.extend(known[i:i + 1])
     # Recent additions win even over highly ranked older statements. Within
-    # each hour favor untried targets, then preserve the tractability ranking.
-    merged.sort(key=lambda row: (int(row["age_hours"]), row["id"] in previous))
+    # each hour favor untried non-OEIS targets, then preserve tractability ranking.
+    merged.sort(key=lambda row: (int(row["age_hours"]), row["id"] in previous, row["id"].lower().startswith("oeis-")))
     return merged + ordered + deferred
 
 

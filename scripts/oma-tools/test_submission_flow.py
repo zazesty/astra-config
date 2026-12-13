@@ -109,6 +109,18 @@ class TestSubmissionFlow(unittest.TestCase):
         self.assertEqual([r["id"] for r in result[:5]], ["mo-1", "mo-2", "mo-3", "mse-1", "arxiv-1"])
         self.assertCountEqual(result, rows)
 
+    def test_oeis_demoted_behind_non_oeis_starters_and_kept_in_reserve(self):
+        rows = (
+            [{"id": f"oeis-a{i}"} for i in range(5)]
+            + [{"id": f"mo-{i}"} for i in range(4)]
+            + [{"id": f"arxiv-{i}"} for i in range(3)]
+            + [{"id": f"mse-{i}"} for i in range(2)]
+        )
+        result = nightly_scout.order_available(rows, 7, set())
+        starter_ids = [r["id"] for r in result[:nightly_scout.STARTER_SIZE]]
+        self.assertTrue(all(not pid.startswith("oeis-") for pid in starter_ids))
+        self.assertCountEqual(result, rows)
+
     def test_compact_statement_can_outrank_a_higher_point_target(self):
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory)
