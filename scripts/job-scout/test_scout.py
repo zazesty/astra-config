@@ -337,8 +337,8 @@ check("Friday includes Aerotek, CEG and PeopleReady without Express",
 check("walk-in reminder NOT shown before Dec 17", "reminder-walkins-2026-12-17" not in fri_ids)
 
 thu17_items = scout.select_daily_items(fake_online, empty_state, thu17, cfg=test_cfg)
-check("walk-in reminder shown starting Dec 17",
-      any(i["id"] == "reminder-walkins-2026-12-17" for i in thu17_items))
+check("walk-in reminder stays paused on Dec 17",
+      not any(i["id"] == "reminder-walkins-2026-12-17" for i in thu17_items))
 
 sat_items = scout.select_daily_items(fake_online, empty_state, sat, cfg=test_cfg)
 check("Saturday has 0 phone calls / warm leads",
@@ -346,14 +346,10 @@ check("Saturday has 0 phone calls / warm leads",
 check("Saturday cap <= 7 items and <= 60 min",
       2 <= len(sat_items) <= 7 and sum(i["est_min"] for i in sat_items) <= 60)
 
-# 2a. Weekday with 0 online matches fills multiple named calls (NO 1/day cap, NO vague fallbacks)
-fri_no_online = scout.select_daily_items([], empty_state, fri, setup_tasks=[], warm_leads=[], cfg=test_cfg)
-check("weekday with 0 online matches fills multiple named calls (no 1/day cap)",
-      len(fri_no_online) == 7 and sum(1 for i in fri_no_online if i["kind"] == "call") == 7)
-check("weekday with 0 online matches <= 60 min", sum(i["est_min"] for i in fri_no_online) <= 60)
-check("all shop call items have phone and verbatim script",
-      all(i.get("phone") and i.get("script") for i in fri_no_online if i["kind"] == "call"))
-check("no vague fallback items", all(i["kind"] != "fallback" for i in fri_no_online))
+for day in (fri, thu17, scout.now_pt("2026-12-21")):
+    check("no cold calls, even with no other leads", not scout.select_daily_items(
+        [], empty_state, day, setup_tasks=[], warm_leads=[], cfg=test_cfg))
+check("no cold calls via email bypass", not scout.permitted(scout.DEFAULT_SHOP_TARGETS[0], fri))
 
 wed = scout.now_pt("2026-12-16")  # Wednesday
 wed_items = scout.select_daily_items(fake_online, empty_state, wed, cfg=test_cfg)
@@ -362,11 +358,11 @@ check("Wednesday behaves as normal weekday (2..7 items, <=60m)",
 
 # 2a-bis. Online leads rank by evidence and schedule rather than role title family.
 mixed_online = (
-    [{"id": f"a-{i}", "kind": "online", "tier": "A", "title": f"Forklift {i}", "company": "Co",
+    [{"id": f"a-{i}", "kind": "online", "tier": "A", "title": f"Forklift {i}", "company": "Co (Oakland, CA)",
       "action": "Apply", "resume": "Manufacturing", "est_min": 6, "url": f"https://ex.com/a{i}", "score": 80 - i} for i in range(5)]
-    + [{"id": f"b-{i}", "kind": "online", "tier": "B", "title": f"Shop Helper {i}", "company": "Co",
+    + [{"id": f"b-{i}", "kind": "online", "tier": "B", "title": f"Shop Helper {i}", "company": "Co (Oakland, CA)",
         "action": "Apply", "resume": "Machining", "est_min": 6, "url": f"https://ex.com/b{i}", "score": 70 - i} for i in range(5)]
-    + [{"id": f"c-{i}", "kind": "online", "tier": "C", "title": f"CNC Operator {i}", "company": "Co",
+    + [{"id": f"c-{i}", "kind": "online", "tier": "C", "title": f"CNC Operator {i}", "company": "Co (Oakland, CA)",
         "action": "Apply", "resume": "Machining", "est_min": 6, "url": f"https://ex.com/c{i}", "score": 50 - i} for i in range(3)]
 )
 mixed_pick = scout.select_daily_items(mixed_online, empty_state, sat, setup_tasks=[], warm_leads=[], shop_targets=[])
@@ -483,6 +479,89 @@ check("email has Snooze links", ">Snooze</a>" in html_body and "/snooze?" in htm
 check("email has Skip links", ">Skip</a>" in html_body)
 check("email has checklist link", "/list?" in html_body)
 check("email omits status/progress report", "progress report" not in html_body.lower() and "waiting on reply" not in html_body.lower())
+
+# Guard the commute boundary at discovery, filtering, selection and final rendering.
+import discovery
+import json
+for town in ("Santa Clara", "Milpitas", "North San Jose", "San José", "Sunnyvale",
+             "Fremont / Milpitas", "San Francisco", "Fremont, NE", "Newark, New Jersey"):
+    check("outside corridor: " + town, not scout.local_job_location(town)
+          and not scout.permitted({**fake_online[0], "location": town}, fri))
+for town in (*discovery.CITIES, "Warm Springs", "Albany", "El Cerrito"):
+    check("inside corridor: " + town, scout.local_job_location(town + ", CA"))
+check("Fremont in URL cannot override Santa Clara job",
+      not scout.parse_craigslist_html(sample_cl_html.replace("hayward / castro valley", "Santa Clara"), "Craigslist",
+                                     lambda _: english_body))
+check("ambiguous regional address needs exact site",
+      not scout.local_job_location(scout.resolve_posting_location("San Francisco Bay Area", "Our clients are in Oakland.")))
+check("conflicting worksite rejected", not scout.classify_job(
+    "Material Handler", "Fremont", "Steel Mill", "Location: Milpitas, CA\n" + english_body))
+check("CNC maintenance is outside role scope", not scout.classify_job(
+    "CNC Machine Maintenance Technician", "Union City", "Factory", "Repair machine tools."))
+check("job missing from latest refresh drops out of reserve",
+      not scout.reserve_for([], {"items": {}, "reserve":{"old":fake_online[0]}}, fri))
+recent = {"items":{"job-0":{**fake_online[0],"status":"pending","last_shown_at":"2026-12-11T18:00:00Z"}}}
+check("new leads outrank repeats and yesterday stays off", [j["id"] for j in
+      scout.select_daily_items(fake_online[:2], recent, sat, setup_tasks=[])] == ["job-1"])
+check("inventory omits sent, blocked and invitation items",
+      list(scout.reserve_for(fake_online[:2]+[{**fake_online[2],"invited":True},
+            {**fake_online[3],"location":"Santa Clara"}], recent, sat)) == ["job-1"])
+check("standing invitations capped at two",
+      len(scout.select_daily_items([{**j,"invited":True} for j in fake_online], empty_state,sat,setup_tasks=[]))==2)
+check("explicit intake only", not list(discovery.intake(scout,discovery.EFCO,"Contact us",sat)))
+check("walk-ins and phone calls remain hidden on weekends",
+      not scout.permitted({"id":"setup-other","kind":"setup","phone":"555"},sat))
+check("public aggregator names only",
+      list(discovery.aggregator_names(scout, '<li><h4 class="base-search-card__subtitle"><a>ACME Inc</a></h4><span class="job-search-card__location">Oakland, CA</span></li>')) == ["acme"])
+check("directory extracts official site", list(discovery.directory_page(
+      '<article class="biz"><h3>Machining LLC</h3><p>Park, Fremont, CA 94538</p><a href="http://example.com" rel="nofollow">Website</a></article>',
+      "Fremont", "directory"))[0]["site"]=="https://example.com")
+boards = discovery.linked_boards([{"name":"Example","info":{"boards":[
+    "https://example.bamboohr.com/jobs/","https://jobs.ashbyhq.com/Example",
+    "https://test.wd2.myworkdayjobs.com/en-US/Example", "https://example.org/unknown/"]}}])
+check("recognized careers platforms become searchable",
+      "example" in boards["bamboohr"] and "Example" in boards["ashby"]
+      and "https://test.wd2.myworkdayjobs.com/wday/cxs/test/Example" in boards["workday"])
+def vacancy(city, date, text):
+    item = {"@type":"JobPosting", "datePosted":date, "title":"Material Handler",
+            "jobLocation":{"address":{"addressLocality":city,"addressRegion":"CA"}}, "description":text}
+    markup = '<script type="application/ld+json">' + json.dumps(item) + '</script>'
+    return list(discovery.postings(scout,"Example","https://example.org/jobs/1",markup,sat))
+check("employer postings require a recent date, local site and qualified duties",
+      len(vacancy("Newark","2026-12-11",english_body)) == 1
+      and not vacancy("Milpitas","2026-12-11",english_body)
+      and not vacancy("Hayward","2026-10-01",english_body)
+      and not vacancy("Hayward","2026-12-11",english_body + " ITAR"))
+
+# Exercise weekly refresh, daily batch rotation and public-source failures offline.
+def fixture_page(address):
+    if "indeed.com/" in address or "linkedin.com/" in address:
+        raise OSError("rate limit")
+    if address == discovery.EFCO:
+        return address, "Oakland, CA will train in metal fabrication, fill out a form"
+    return address, "<html></html>"
+
+fixture_rows = [{"site":f"https://fabrication-{n}.example.org", "name":f"Metal Fabrication {n}",
+                 "city":"Fremont"} for n in range(90)]
+with patch.object(discovery, "directory", return_value=fixture_rows) as fetch_directory:
+    daily_stats = {}
+    actions = discovery.discover(scout, sat, daily_stats, get=fixture_page)
+    check("invited applications survive unavailable aggregators", len(actions)==1 and actions[0]["invited"]
+          and daily_stats["linkedin"]["err"] and daily_stats["indeed"]["err"])
+    check("thin reserve expands discovery", daily_stats["directory"]["ok"]==60)
+    discovery.discover(scout, sun, daily_stats, low=False, get=fixture_page)
+    check("rotate without reloading directory daily", daily_stats["directory"]["ok"]==36
+          and fetch_directory.call_count==1)
+    check("rotate to unreached employers", all(row.get("checked") for row in json.loads(
+        (scout.STATE_DIR / "employers.json").read_text())["employers"]))
+    discovery.discover(scout, scout.now_pt("2026-12-19"), daily_stats, get=fixture_page)
+    check("weekly directory replenishment", fetch_directory.call_count==2)
+check("Fremont employer name can contain South Bay",
+      scout.permitted({**fake_online[0],"company":"South Bay Solutions (Fremont, CA)"},sat))
+with patch.object(scout, "fetch_online_jobs", return_value=[fake_online[0].copy()]), \
+        patch.object(discovery, "discover", return_value=[{**fake_online[0],"id":"same-job",
+            "url":fake_online[0]["url"]+"?utm_source=test"}]):
+    check("avoid duplicate redirects across sources",len(scout.candidate_pool(sat,{},False))==1)
 
 # 4. One-click HTTP server test (Done / Skip / Undo / bad sig / prefetch)
 st = scout.load_state()
@@ -648,7 +727,7 @@ with (
     patch.object(scout, "load_state", return_value=delivery_state),
     patch.object(scout, "load_or_init_config", return_value=cfg),
     patch.object(scout, "save_state"),
-    patch.object(scout, "fetch_online_jobs", return_value=[]),
+    patch.object(scout, "candidate_pool", return_value=[]),
     patch.object(scout, "select_daily_items", return_value=[]),
     patch.object(scout, "record_run_metrics"),
     patch.object(scout.time, "time", side_effect=[target.timestamp() - 2, target.timestamp(), target.timestamp()]),

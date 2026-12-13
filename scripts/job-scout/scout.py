@@ -26,6 +26,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import discovery
 from langdetect import DetectorFactory, LangDetectException, detect_langs
 
 DetectorFactory.seed = 0
@@ -39,6 +40,9 @@ METRICS_PATH = STATE_DIR / "metrics.jsonl"
 ENV_FILE = Path(os.environ.get("NOTIFY_ENV", "/etc/grok-mcp.env"))
 
 MAX_ITEMS = 7
+RESERVE_TARGET = 20
+# School hold. Do not restart unsolicited outreach on a calendar date.
+COLD_OUTREACH = False
 MIN_ITEMS = 2
 MAX_MINUTES = 60
 STALE_DAYS = 29
@@ -541,7 +545,7 @@ CORE_CITIES_RE = re.compile(
     r"\b(oakland|hayward|emeryville|san leandro|alameda|fremont|warm springs)\b", re.I
 )
 NEARBY_EB_RE = re.compile(
-    r"\b(berkeley|san lorenzo|castro valley|union city|newark|richmond|albany|el cerrito|milpitas|santa clara|north san jose)\b",
+    r"\b(berkeley|san lorenzo|castro valley|union city|newark|richmond|albany|el cerrito)\b",
     re.I,
 )
 
@@ -873,6 +877,15 @@ def is_foundational(item):
 
 def permitted(item, now):
     """Shared by selection, mail, checklist and historical application links."""
+    if not COLD_OUTREACH and (item.get("kind") in ("call", "cold", "walkin", "fallback")
+                              or item.get("id", "").startswith("reminder-walkins")):
+        return False
+    if is_weekend(now) and (item.get("phone") or item.get("weekday_only") or item.get("kind") == "warm"):
+        return False
+    if item.get("kind") == "online":
+        location = item.get("location") or item.get("company", "").rsplit("(", 1)[-1].rstrip(")")
+        if not local_job_location(location) or SOUTH_RE.search(item.get("title", "")):
+            return False
     if item.get("id") == "warm-express" or item.get("source") == "express":
         return False
     if item.get("id") == "setup-express-onboard":
@@ -1039,6 +1052,8 @@ def classify_job(title: str, location: str, company: str, body: str = ""):
     blob = f"{title} {company} {location} {body}"
     if DEFENSE_RE.search(f"{title} {company} {location} {NON_REGISTRATION.sub('', body)}"):
         return None
+    if re.search(r"\b(?:cnc|machine) (?:machine )?maintenance\b", title, re.I):
+        return None
     if EXCLUDED_NICHE_RE.search(title) or EXCLUDED_NICHE_RE.search(company):
         return None
     schedule = day_schedule(title, body)
@@ -1046,7 +1061,9 @@ def classify_job(title: str, location: str, company: str, body: str = ""):
         return None
 
     in_core = bool(CORE_CITIES_RE.search(location))
-    if not local_job_location(location):
+    if (not local_job_location(location) or SOUTH_RE.search(title)
+            or any(SOUTH_RE.search(line) for line in body.splitlines()
+                   if re.match(r"^\s*(?:job location|work location|location|worksite|based in|site)\s*[:–-]", line, re.I))):
         return None
 
     is_mfg_handling = bool(MFG_HANDLING_ROLE_RE.search(title))
@@ -1189,6 +1206,7 @@ def online_job(source: str, prefix: str, title: str, loc: str, company: str, url
         "employer": company if source not in ("craigslist", "express") else "",
         "title": title,
         "company": f"{company} ({loc})",
+        "location": loc,
         "action": f"Apply with {fit['resume']} resume. Confirm the shift gets you to Laney by 6 PM.",
         "resume": fit["resume"],
         "est_min": 6,
@@ -1218,7 +1236,12 @@ def parse_craigslist_html(body: str, source_label: str, fetch_body=None) -> list
         url = html.unescape(href_m.group(1)).strip()
         loc = html.unescape(loc_m.group(1)).strip() if loc_m else ""
         # Craigslist URL slugs often carry the exact city even when location is generic
-        slug_loc = f"{loc} {url.replace('-', ' ')}"
+        slug = urllib.parse.unquote(urllib.parse.urlsplit(url).path).replace("-", " ")
+        if SOUTH_RE.search(slug) or SOUTH_RE.search(loc):
+            continue
+        match = CORE_CITIES_RE.search(slug) or NEARBY_EB_RE.search(slug)
+        slug_loc = loc or (match[0] if match else "")
+
         if not potential_role(title) or not (CORE_CITIES_RE.search(slug_loc) or NEARBY_EB_RE.search(slug_loc)):
             continue
         post_body = ""
@@ -1227,26 +1250,39 @@ def parse_craigslist_html(body: str, source_label: str, fetch_body=None) -> list
                 post_body = (fetch_body(url) or "").strip()
             except Exception:
                 continue
-            if not post_body:
+            if not post_body or re.search(r"\b(?:in|based in|location:|located in)\s+(?:" + SOUTH_RE.pattern + ")", post_body, re.I):
                 continue
         res = classify_job(title, slug_loc, source_label, body=post_body)
         if res:
-            region = "South Bay" if "South Bay" in source_label else "East Bay"
-            results.append(online_job("craigslist", "cl-", title, loc or region, source_label, url, res))
+            results.append(online_job("craigslist", "cl-", title, slug_loc, source_label, url, res))
     return results
 
 
+SOUTH_RE = re.compile(
+    r"\b(?:milpitas|santa[ -]clara|san[ -]jos[eé]|sunnyvale|cupertino|mountain view|"
+    r"palo alto|campbell|los gatos|south bay|morgan hill|gilroy|saratoga)\b", re.I)
+OTHER_STATE = re.compile(
+    r"\b(?:AL|AK|AZ|AR|CO|CT|DE|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|"
+    r"MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY|DC)\b", re.I)
+
+
 def local_job_location(location: str) -> bool:
-    if not isinstance(location, str):
+    if not isinstance(location, str) or SOUTH_RE.search(location):
         return False
-    if re.search(r"\bnewark[ ,–-]+(?:DE|Delaware|NJ|New Jersey|OH|Ohio)\b", location, re.I):
+    loc = re.sub(r"\s+", " ", location).strip()
+    city = CORE_CITIES_RE.search(loc) or NEARBY_EB_RE.search(loc)
+    if not city or OTHER_STATE.search(loc) or re.search(r"\b(?:San Francisco|Livermore|Pleasanton|Dublin|San Mateo|Foster City|Redwood City|Concord|Walnut Creek|Mountain View)\b", loc, re.I):
         return False
-    return bool(CORE_CITIES_RE.search(location) or NEARBY_EB_RE.search(location))
+    # Reject city names embedded in an unrelated county or outside California.
+    tail = loc[city.end():].strip(" ,–-")
+    if tail and not re.match(r"^(?:CA\b|California\b|USA?\b|\d{5}\b|[/|(]|[-–])", tail, re.I):
+        return False
+    return not re.search(r"\b(?:county|delaware|new jersey|virginia|ohio|nebraska|new york)\b", loc, re.I)
 
 
 def resolve_posting_location(location: str, body: str) -> str:
     """Some employer boards give a region while the posting header gives the actual site."""
-    if local_job_location(location) or "bay area" not in location.lower():
+    if SOUTH_RE.search(location) or local_job_location(location) or "bay area" not in location.lower():
         return location
     for line in [line.strip() for line in body.splitlines() if line.strip()][:3]:
         for city in (CORE_CITIES_RE, NEARBY_EB_RE):
@@ -1384,10 +1420,14 @@ def fetch_added_board(source: str, prefix: str, board: str, company: str, now: d
     return source, prefix, company, records, error
 
 
-def fetch_online_jobs(now_dt: dt.datetime, source_stats: dict | None = None):
+def fetch_online_jobs(now_dt: dt.datetime, source_stats: dict | None = None, extra_boards=None):
     """Fetch active public employer-board listings and East Bay Craigslist posts."""
     found = []
     seen_urls = set()
+
+    def boards(source, defaults):
+        return {**(extra_boards or {}).get(source, {}), **dict(defaults)}.items()
+
     stats = source_stats if source_stats is not None else {}
     for key in ("greenhouse", "lever", "ashby", "craigslist", "workday", "bamboohr", "express"):
         stats[key] = {"ok": 0, "err": 0, "hits": 0}
@@ -1400,7 +1440,7 @@ def fetch_online_jobs(now_dt: dt.datetime, source_stats: dict | None = None):
         found.append(item)
         stats[src]["hits"] += 1
 
-    for slug, company in GREENHOUSE_BOARDS:
+    for slug, company in boards("greenhouse", GREENHOUSE_BOARDS):
         try:
             data = _http_json(f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs?content=true")
             for j in data.get("jobs", []):
@@ -1420,7 +1460,7 @@ def fetch_online_jobs(now_dt: dt.datetime, source_stats: dict | None = None):
         else:
             stats["greenhouse"]["ok"] += 1
 
-    for slug, company in LEVER_BOARDS:
+    for slug, company in boards("lever", LEVER_BOARDS):
         try:
             jobs = _http_json(f"https://api.lever.co/v0/postings/{slug}?mode=json")
             stats["lever"]["ok"] += 1
@@ -1446,7 +1486,7 @@ def fetch_online_jobs(now_dt: dt.datetime, source_stats: dict | None = None):
             stats["lever"]["err"] += 1
             continue
 
-    for slug, company in ASHBY_BOARDS:
+    for slug, company in boards("ashby", ASHBY_BOARDS):
         try:
             data = _http_json(f"https://api.ashbyhq.com/posting-api/job-board/{urllib.parse.quote(slug, safe='')}")
             stats["ashby"]["ok"] += 1
@@ -1489,9 +1529,9 @@ def fetch_online_jobs(now_dt: dt.datetime, source_stats: dict | None = None):
             continue
 
     added_boards = [
-        ("workday", "wd-", board, company, now_dt) for board, company in WORKDAY_BOARDS
+        ("workday", "wd-", board, company, now_dt) for board, company in boards("workday", WORKDAY_BOARDS)
     ] + [
-        ("bamboohr", "bh-", board, company, now_dt) for board, company in BAMBOOHR_BOARDS
+        ("bamboohr", "bh-", board, company, now_dt) for board, company in boards("bamboohr", BAMBOOHR_BOARDS)
     ] + [
         ("express", "ex-", board, company, now_dt) for board, company in EXPRESS_BOARDS
     ]
@@ -1596,8 +1636,8 @@ def select_daily_items(
 ):
     """Pick up to 7 distinct actionable items within <=60 min.
 
-    - Weekdays: setup/reminders + due warm staffers + filtered online postings + named metal/shop calls (no 1/day call cap).
-    - Weekends: 0 phone calls / warm leads; online postings + non-call setup/reminders only.
+    - Weekdays: due reminders, warm contacts, openings and invited applications.
+    - Weekends: online actions only. Cold outreach stays off until re-enabled.
     - Zero vague 'go browse' filler.
     """
     setup_tasks = build_setup_tasks(cfg) if setup_tasks is None else setup_tasks
@@ -1623,6 +1663,8 @@ def select_daily_items(
         nonlocal minutes
         copy_it = dict(item)
         prev = tracked.get(item["id"])
+        if prev and prev.get("last_shown_at"):
+            copy_it["last_shown_at"] = prev["last_shown_at"]
         if prev and prev.get("notes") and not copy_it.get("notes"):
             copy_it["notes"] = prev["notes"]
         selected.append(copy_it)
@@ -1634,7 +1676,7 @@ def select_daily_items(
     for task in setup_tasks:
         if len(selected) >= MAX_ITEMS:
             break
-        if weekend and task.get("weekday_only", False):
+        if weekend and (task.get("weekday_only", False) or task.get("phone")):
             continue
         if _not_before_waiting(task, now_dt):
             continue
@@ -1694,22 +1736,33 @@ def select_daily_items(
             continue
         if is_snoozed_and_waiting(rec, now_dt):
             continue
+        if (rec and rec.get("status") == "pending" and rec.get("last_shown_at")
+                and _days_since(rec["last_shown_at"], now_dt) < 3):
+            continue
         eligible_online.append(job)
-    eligible_online.sort(key=lambda job: job.get("score", 0), reverse=True)
+    previous = state.get("reserve", {})
+    eligible_online.sort(key=lambda job: (
+        job["id"] in tracked and tracked[job["id"]].get("status") != "snoozed",
+        bool(job.get("invited")), -job.get("score", 0),
+        previous.get(job["id"], {}).get("first_seen", now_dt.date().isoformat())))
+    invited_count = 0
     featured_employers = set()
     for job in eligible_online:
         if len(selected) >= MAX_ITEMS:
             break
+        if job.get("invited") and invited_count >= 2:
+            continue
         employer = (job.get("employer") or "").casefold()
         if employer and employer in featured_employers and not is_foundational(job):
             continue
         if can_add(job) and not any(same_cl_post(job, other) for other in selected):
             add_item(job)
+            invited_count += int(bool(job.get("invited")))
             if employer:
                 featured_employers.add(employer)
 
     # 4. Weekdays only: fill remaining slots (up to 7 items / 60 min) with named local metal/shop calls (~60% A / ~40% B)
-    if not weekend and len(selected) < MAX_ITEMS:
+    if COLD_OUTREACH and not weekend and len(selected) < MAX_ITEMS:
         shop_ranked = []
         for idx, s in enumerate(shop_targets):
             rec = tracked.get(s["id"])
@@ -1742,13 +1795,14 @@ def select_daily_items(
             if can_add(fb):
                 add_item(fb)
 
-    return selected
+    return sorted(selected, key=lambda i: (
+        i.get("kind") != "online", i["id"] in tracked if i.get("kind") == "online" else False))
 
 
 def render_email(items: list[dict], cfg: dict, now_dt: dt.datetime):
     """Render concise HTML + text email: idiot-proof action checklist ONLY (no status/progress report)."""
-    if len(items) > MAX_ITEMS:
-        raise ValueError("Job Scout digest exceeds the seven-item cap")
+    if len(items) > MAX_ITEMS or sum(int(i.get("est_min", 6)) for i in items) > MAX_MINUTES:
+        raise ValueError("Job Scout digest exceeds seven items or 60 minutes")
     if any(not permitted(item, now_dt) for item in items):
         raise ValueError("Job Scout refused an excluded employer or paused action")
     day_label = now_dt.strftime("%a %b %-d")
@@ -1763,7 +1817,12 @@ def render_email(items: list[dict], cfg: dict, now_dt: dt.datetime):
         done_u = action_url(cfg, it["id"], "done")
         snooze_u = snooze_url(cfg, it["id"])
         skip_u = action_url(cfg, it["id"], "skip")
-        title_e = html.escape(it["title"])
+        display_title = it["title"]
+        if it.get("invited"):
+            display_title = "Employer invitation · " + display_title
+        elif it.get("kind") == "online" and it.get("last_shown_at"):
+            display_title = "Previously sent · " + display_title
+        title_e = html.escape(display_title)
         comp_e = html.escape(it["company"])
         act_e = html.escape(it["action"])
         res_e = html.escape(it.get("resume", "Manufacturing"))
@@ -1812,7 +1871,7 @@ def render_email(items: list[dict], cfg: dict, now_dt: dt.datetime):
             else ""
         )
 
-        text_lines.append(f"{idx}. [ ] {it['title']} — {it['company']} (~{est}m, Resume: {it.get('resume', 'Manufacturing')})")
+        text_lines.append(f"{idx}. [ ] {display_title} — {it['company']} (~{est}m, Resume: {it.get('resume', 'Manufacturing')})")
         if phone:
             text_lines.append(f"   Phone: {phone}" + (f" ({call_win})" if call_win else ""))
         text_lines.append(f"   {it['action']}")
@@ -1881,6 +1940,7 @@ def record_run_metrics(now_dt: dt.datetime, items: list[dict], source_stats: dic
         "selected_min": sum(int(i.get("est_min", 6)) for i in items),
         "by_kind": by_kind,
         "new_online": new_online if sent else 0,
+        "reserve": len(load_state().get("reserve", {})),
         "sources": source_stats,
     }
     with open(METRICS_PATH, "a", encoding="utf-8") as fh:
@@ -2045,6 +2105,53 @@ def send_resend_email(subject: str, html_body: str, text_body: str, delivery_key
     return False
 
 
+def candidate_pool(now_dt, source_stats, persist):
+    """Use official links, refreshing directory leads and existing source boards together."""
+    previous = load_state().get("reserve", {})
+    try:
+        catalog = json.loads((STATE_DIR / "employers.json").read_text())
+        linked = discovery.linked_boards(catalog["employers"])
+    except (OSError, KeyError, ValueError):
+        linked = {}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        extra = pool.submit(discovery.discover, sys.modules[__name__], now_dt, source_stats,
+                            len(previous) < RESERVE_TARGET, persist)
+        jobs = fetch_online_jobs(now_dt, source_stats=source_stats, extra_boards=linked)
+        try:
+            jobs.extend(extra.result())
+        except Exception as exc:
+            print(f"Job Scout directory unavailable ({type(exc).__name__})", file=sys.stderr)
+            source_stats["directory"] = {"ok":0, "err":1, "hits":0}
+    # Unavailable/expired vacancies never get replayed simply because they were saved.
+    live = {}
+    canonical = set()
+    for job in jobs:
+        parts = urllib.parse.urlsplit(job.get("url", ""))
+        query = [(k,v) for k,v in urllib.parse.parse_qsl(parts.query) if not k.startswith("utm_")]
+        address = (parts.netloc, parts.path.rstrip("/"), tuple(sorted(query)))
+        if address in canonical:
+            continue
+        if permitted(job, now_dt):
+            live.setdefault(job["id"], job)
+            canonical.add(address)
+    return list(live.values())
+
+
+def reserve_for(jobs, state, now_dt):
+    """Keep only unseen, revalidated positions. Preserve discovery dates across refreshes."""
+    previous = state.get("reserve", {})
+    result = {}
+    tracked = state["items"]
+    for job in sorted(jobs, key=lambda j: -j.get("score", 0)):
+        iid = job["id"]
+        if iid in tracked or job.get("invited") or not permitted(job, now_dt):
+            continue
+        if any(same_cl_post(job, other) for other in [*tracked.values(), *result.values()]):
+            continue
+        result[iid] = {**job, "first_seen": previous.get(iid, {}).get("first_seen", now_dt.date().isoformat())}
+    return result
+
+
 def run_daily(
     dry_run: bool = False,
     override_date: str | None = None,
@@ -2056,10 +2163,7 @@ def run_daily(
     now_dt = send_at or now_pt(override_date)
     cfg = load_or_init_config()
     source_stats: dict = {}
-    online_jobs = fetch_online_jobs(now_dt, source_stats=source_stats)
-    held = sorted({job["company"] for job in online_jobs if not permitted(job, now_dt)})
-    if held:
-        print("Job Scout excluded by preferences", json.dumps(held))
+    online_jobs = candidate_pool(now_dt, source_stats, not dry_run)
 
     if send_at and not dry_run:
         while (remaining := send_at.timestamp() - time.time()) > 0:
@@ -2070,6 +2174,9 @@ def run_daily(
             print("job-scout: scheduled email was already sent")
             return 0
         items = select_daily_items(online_jobs, state, now_dt, cfg=cfg)
+        state["reserve"] = reserve_for(online_jobs, state, now_dt)
+        if not dry_run:
+            save_state(state)
         if not items and not send_empty:
             if not dry_run:
                 record_run_metrics(now_dt, [], source_stats, sent=False)
@@ -2092,6 +2199,7 @@ def run_daily(
         if ok:
             ts = measured_at.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             for it in items:
+                state["reserve"].pop(it["id"], None)
                 prev = state["items"].get(it["id"], {})
                 state["items"][it["id"]] = {
                     **it,
