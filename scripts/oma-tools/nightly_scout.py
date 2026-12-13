@@ -52,24 +52,9 @@ def full_problem(row):
 CREDIT = re.compile(r"(?:Credit:|submitted by|formalized by)\s*@([\w.-]+)", re.I)
 
 
-def theorem_weights(counts, sizes, targets):
-    """Smoothed relative frequencies of Lean terms in proved vs open statements."""
-    if min(sizes) < 100:
-        return {}
-    weights = {term: math.log((counts[1][term] / sizes[1] + .001) /
-                              (counts[0][term] / sizes[0] + .001))
-               for term in counts[0].keys() | counts[1].keys()}
-    result = {}
-    for pid, terms in targets.items():
-        score = sum(weights.get(term, 0) for term in sorted(terms)) / math.sqrt(max(4, len(terms)))
-        result[pid] = math.exp(max(-2, min(2, score * .65)))
-    return result
-
-
 def coverage_rates(repo):
     """Bound cold reads and fall back to source coverage for unknown authors."""
     total, solved, authors = Counter(), Counter(), {}
-    counts, sizes, targets = [Counter(), Counter()], [0, 0], {}
     deadline = time.monotonic() + 15
     proofs = {p.stem for p in (repo / "proofs").glob("*.lean")}
     for path in (repo / "statements").glob("*.lean"):
@@ -80,32 +65,23 @@ def coverage_rates(repo):
             continue
         try:
             with path.open(errors="replace") as stream:
-                text = stream.read(6000)
-                match = CREDIT.search(text[:2600])
+                match = CREDIT.search(stream.read(2600))
         except OSError:
             continue
-        _, marker, main = text.partition("theorem main")
-        if marker:
-            terms = set(re.findall(r"[A-Za-z]{2,}|[∀∃ℕℤℚℝℂ∑∏∪∩↔∧∨≤≥=≠→∣]|\d+", main.partition(":= by")[0]))
-            proved = int(path.stem in proofs)
-            counts[proved].update(terms)
-            sizes[proved] += 1
-            if not proved:
-                targets[path.stem] = terms
         if match:
             author = "@" + match[1].rstrip(".").lower()
             authors[path.stem] = author
             total[author] += 1
             solved[author] += int(path.stem in proofs)
     rates = {key: (solved[key] + 10) / (count + 20) for key, count in total.items()}
-    return rates, authors, theorem_weights(counts, sizes, targets)
+    return rates, authors
 
 
 def candidate_pool(repo, run_id=None, requested_ids=None):
     ranked = scan_candidates(repo, tier="neon", limit=None, skip_gh=True,
                              disk_scan_limit=1024, sample_seed=run_id, requested_ids=requested_ids,
                              include_reductions=False, merged_ages=merged_ages(time.time()))
-    rates, authors, form = coverage_rates(repo) if requested_ids is None else ({}, {}, {})
+    rates, authors = coverage_rates(repo) if requested_ids is None else ({}, {})
     statements, known = [], []
     for row in ranked:
         pid = row["id"]
@@ -113,16 +89,14 @@ def candidate_pool(repo, run_id=None, requested_ids=None):
         if not full_problem(row) or not PROOF.fullmatch(f"proofs/{pid}.lean") or len(claim_query([pid])) > CLAIM_QUERY_LIMIT:
             continue
         if source.startswith("statements/") and (repo / source).is_file():
-            # Retain freshness and length discounts, remove point weighting.
+            # Newest hour first in order_available. Use history and size as hints.
             coverage = rates.get(authors.get(pid, pid.partition("-")[0]), 0.5)
-            difficulty = max(1, row.get("difficulty", 45))
-            row["rank_score"] = round(100 * coverage * form.get(pid, 1) * row["rank_score"] /
-                                      max(1, row["points"]) * 45 / difficulty, 3)
+            row["rank_score"] = round(100 * coverage, 1)
             statements.append(row)
         elif row["kind"] == "known" and row["difficulty"] <= 45 and row["utility"] <= 72:
             known.append(row)
 
-    statements.sort(key=lambda row: -row["rank_score"])
+    statements.sort(key=lambda row: (-row["rank_score"], row.get("lean_len", 0)))
     pool = statements + known
     return [
         {key: row[key] for key in ("id", "file", "kind", "points", "rank_score", "age_hours")

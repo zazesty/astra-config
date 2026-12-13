@@ -96,7 +96,7 @@ class TestSubmissionFlow(unittest.TestCase):
             (repo / "statements/mo-6.lean").write_text(
                 "/- submitted by @example. " + "x " * 2000 + "-/\ntheorem main : True := by sorry")
             (repo / "statements/mo-7.lean").write_text("Credit: @Other\ntheorem main : True := by sorry")
-            rates, authors, _ = nightly_scout.coverage_rates(repo)
+            rates, authors = nightly_scout.coverage_rates(repo)
             self.assertGreater(rates[authors["mo-6"]], rates[authors["mo-7"]])
             pool = nightly_scout.candidate_pool(repo)
             self.assertEqual([row["id"] for row in pool], ["mo-6", "mo-7"])
@@ -108,14 +108,19 @@ class TestSubmissionFlow(unittest.TestCase):
         self.assertEqual([r["id"] for r in result[:5]], ["mo-1", "mo-2", "mo-3", "mse-1", "arxiv-1"])
         self.assertCountEqual(result, rows)
 
-    def test_theorem_evidence_is_bounded_and_symmetric(self):
-        from collections import Counter
-        counts = [Counter({"hard": 90}), Counter({"easy": 90})]
-        targets = {"a": {"easy"}, "b": {"hard"}, "c": {"new"}}
-        weights = nightly_scout.theorem_weights(counts, [100, 100], targets)
-        self.assertGreater(weights["a"], weights["c"])
-        self.assertLess(weights["b"], weights["c"])
-        self.assertEqual(nightly_scout.theorem_weights(counts, [0, 100], targets), {})
+    def test_compact_statement_can_outrank_a_higher_point_target(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            (repo / "statements").mkdir()
+            rows = []
+            for pid, size, points in [("mo-1", 600, 100), ("mo-2", 120, 5)]:
+                source = f"statements/{pid}.lean"
+                (repo / source).touch()
+                rows.append(dict(id=pid, file=source, kind="open", points=points,
+                                 lean_len=size, rank_score=points * 100))
+            with patch.object(nightly_scout, "scan_candidates", return_value=rows):
+                pool = nightly_scout.candidate_pool(repo)
+            self.assertEqual([row["id"] for row in pool], ["mo-2", "mo-1"])
 
     def test_watchdog(self):
         from first_check import supervise
