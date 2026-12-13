@@ -189,6 +189,7 @@ if timeout 480 git fetch --depth=20 upstream main --no-tags; then
 else
     echo "[sync] WARN: shallow fetch timed out; continuing with current HEAD."
 fi
+timeout 30 gh repo sync zazesty/open-math-agents -b main >/dev/null 2>&1 || echo "[sync] WARN: fork sync failed; continuing."
 echo "[sync] HEAD=$(git log -1 --format='%h %ci %s') git_size=$(du -sh .git | awk '{print $1}')"
 SYNC_EOF
 

@@ -25,25 +25,44 @@ class LookupFailed(RuntimeError):
         self.status = status
 
 
-def github(method, path, token, payload=None, *, timeout=20):
-    data = json.dumps(payload).encode() if payload is not None else None
-    req = urllib.request.Request(
-        f"https://api.github.com{path}", data=data, method=method,
-        headers={
-            "Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
-            "User-Agent": "astra-oma-submissions", "Content-Type": "application/json",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as response:
-            return response.status, json.loads(response.read() or b"{}")
-    except urllib.error.HTTPError as error:
+def _retry_delay(headers, attempt):
+    raw = headers.get("Retry-After") if headers else None
+    if raw is not None:
         try:
-            return error.code, json.loads(error.read() or b"{}")
+            return max(0.5, min(5.0, float(raw)))
+        except ValueError:
+            pass
+    return min(5.0, 1.5 * (attempt + 1))
+
+
+def github(method, path, token, payload=None, *, timeout=20, retries=2, sleep=time.sleep):
+    data = json.dumps(payload).encode() if payload is not None else None
+    max_attempts = 1 + (retries if method == "GET" else 0)
+    last = (0, {})
+    for attempt in range(max_attempts):
+        req = urllib.request.Request(
+            f"https://api.github.com{path}", data=data, method=method,
+            headers={
+                "Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
+                "User-Agent": "astra-oma-submissions", "Content-Type": "application/json",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as response:
+                return response.status, json.loads(response.read() or b"{}")
+        except urllib.error.HTTPError as error:
+            try:
+                body = json.loads(error.read() or b"{}")
+            except (ValueError, OSError):
+                body = {}
+            last = (error.code, body)
+            if method == "GET" and error.code in (429, 500, 502, 503) and attempt + 1 < max_attempts:
+                sleep(_retry_delay(error.headers, attempt))
+                continue
+            return last
         except (ValueError, OSError):
-            return error.code, {}
-    except (ValueError, OSError):
-        return 0, {}
+            return 0, {}
+    return last
 
 
 def claim_query(ids):

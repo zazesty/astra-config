@@ -637,6 +637,95 @@ class TestSubmissionFlow(unittest.TestCase):
                 self.assertEqual(r3["tier"], 3)
                 self.assertEqual(sorted(x["id"] for x in r3["starter"]), ["OpenRoot.R1.H1", "OpenRoot.R1.H2"])
 
+    def test_github_retries_get_on_429_and_never_retries_post(self):
+        import io
+        import urllib.error
+
+        def make_err(code):
+            return urllib.error.HTTPError("https://api.github.com/x", code, "err", {"Retry-After": "1"}, io.BytesIO(b"{}"))
+
+        class OkResp:
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return b'{"ok": true}'
+
+        sleeps = []
+        calls = []
+        def fake_urlopen(req, timeout=20):
+            calls.append(req.get_method())
+            if len(calls) == 1:
+                raise make_err(429)
+            return OkResp()
+
+        with patch.object(submission_checks.urllib.request, "urlopen", side_effect=fake_urlopen):
+            st, data = submission_checks.github("GET", "/repos/x/y", "tok", sleep=sleeps.append)
+        self.assertEqual(st, 200)
+        self.assertEqual(data, {"ok": True})
+        self.assertEqual(calls, ["GET", "GET"])
+        self.assertEqual(sleeps, [1.0])
+
+        post_calls = []
+        def fake_post(req, timeout=20):
+            post_calls.append(req.get_method())
+            raise make_err(502)
+
+        with patch.object(submission_checks.urllib.request, "urlopen", side_effect=fake_post):
+            st2, _ = submission_checks.github("POST", "/repos/x/y/pulls", "tok", {"title": "t"}, sleep=sleeps.append)
+        self.assertEqual(st2, 502)
+        self.assertEqual(post_calls, ["POST"])
+
+    def test_submit_batch_reconciles_502_already_opened_pr(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@t"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "t"], cwd=repo, check=True)
+            (repo / "README.md").write_text("hi\n")
+            subprocess.run(["git", "add", "README.md"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "update-ref", "refs/remotes/upstream/main", "HEAD"], cwd=repo, check=True)
+            drafts = repo / ".oma" / "my_drafts"
+            drafts.mkdir(parents=True)
+            (drafts / "mo-1.lean").write_text("theorem OMA.solution : True := trivial\n")
+
+            gh_calls = []
+            saved_sha = {}
+            def fake_run(cmd, cwd, timeout=60):
+                if cmd[:2] == ["gh", "auth"]:
+                    return subprocess.CompletedProcess(cmd, 0, "tok\n", "")
+                if cmd[:2] == ["git", "push"]:
+                    saved_sha["sha"] = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=cwd, text=True).strip()
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                return subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, timeout=timeout, check=False)
+
+            def fake_github(method, path, token, payload=None):
+                gh_calls.append((method, path))
+                if method == "POST" and path.endswith("/pulls"):
+                    return 502, {"message": "Server Error"}
+                if method == "GET" and "/pulls?head=" in path:
+                    return 200, [{"html_url": "https://github.com/lefttosolve2/open-math-agents/pull/999", "head": {"sha": saved_sha["sha"]}}]
+                return 200, {}
+
+            with (
+                patch.object(batch_submit, "run", side_effect=fake_run),
+                patch.object(batch_submit, "screen", return_value={}),
+                patch.object(batch_submit, "gate_commit", return_value=None),
+                patch.object(batch_submit, "github", side_effect=fake_github),
+                patch.object(batch_submit.time, "sleep", return_value=None),
+            ):
+                res = batch_submit.submit_batch(repo, ["mo-1"], "Gemini 4 Neon")
+            self.assertEqual(res["status"], "opened")
+            self.assertEqual(res["url"], "https://github.com/lefttosolve2/open-math-agents/pull/999")
+            self.assertEqual(sum(1 for m, p in gh_calls if m == "POST"), 1)
+            self.assertFalse((drafts / "pending_prs.jsonl").exists())
+
+    def test_launchers_sync_fork_in_preflight(self):
+        tools = Path(__file__).resolve().parent
+        for launcher in ("oma-nightly.sh", "oma-test-pass.sh"):
+            text = (tools.parent / launcher).read_text()
+            self.assertIn("gh repo sync zazesty/open-math-agents -b main", text)
+
 
 if __name__ == "__main__":
     unittest.main()

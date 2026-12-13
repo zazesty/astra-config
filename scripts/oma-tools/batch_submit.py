@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.parse
 import uuid
 from pathlib import Path
 from typing import Any
@@ -255,13 +256,22 @@ def submit_batch(
         clear_push(repo, head)
         return {**result, "status": "queued_for_screening", "blocked": blocked}
 
-    # A delayed reply can hide a successful POST. Let the drainer reconcile the exact head before retrying.
+    # A delayed reply can hide a successful POST. Reconcile the exact head before queuing (never double-POST).
     status, pr = github("POST", f"/repos/{UPSTREAM_REPO}/pulls", token, {
         "base": "main", "head": f"{FORK_OWNER}:{branch}", "title": title, "body": body,
     })
     if status == 201:
         clear_push(repo, head)
         return {**result, "status": "opened", "url": pr["html_url"]}
+    if status in (0, 500, 502, 503, 504):
+        time.sleep(1.5)
+        q_head = urllib.parse.quote(f"{FORK_OWNER}:{branch}", safe=":")
+        check_status, existing = github("GET", f"/repos/{UPSTREAM_REPO}/pulls?head={q_head}&state=all", token)
+        if check_status == 200 and isinstance(existing, list):
+            for item in existing:
+                if isinstance(item, dict) and item.get("head", {}).get("sha") == head and item.get("html_url"):
+                    clear_push(repo, head)
+                    return {**result, "status": "opened", "url": item["html_url"]}
     append_pending_pr(repo, pending)
     clear_push(repo, head)
     return {**result, "status": "queued", "error": f"PR creation returned HTTP {status}"}
