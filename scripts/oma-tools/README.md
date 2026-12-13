@@ -4,6 +4,8 @@ The scheduled and short runs copy the checker, scout and submission helpers to `
 
 ## Nightly recovery checks
 
+Short validation runs write their completion recap only to the local run log. The scheduled morning report remains enabled.
+
 - Only full problems qualify. The scout starts with newly merged community statements from the past 24 hours, newest hour first. It ranks within each hour using the fraction of each formalizer’s statements already proved (falling back to the source family) on the pinned checkout, freshness, difficulty and statement size. A neutral prior dampens small samples. Size approximates check cost. The scout compares Lean terms in proved and unproved statements, then diversifies the first eight after filtering indexed claims. Random exploration starts in the reserve. Recent starter lists from runs with zero acceptances move behind new candidates in the same hour for seven days. Older full problems remain available after recent additions. Live competition clearance still applies.
 - `first_check.py` supervises the solver process group from launch, after VM sync and checker warmup. A fresh batch check for this run must start within 300 seconds. A cached receipt, preflight warmup or draft alone cannot satisfy the deadline. Missing confirmation stops the solver with exit 124 and leaves the outer cleanup trap responsible for deallocation and queue reconciliation.
 - Measure distinct published proof files over solver wall time including wrap-up. Count opened PRs and confirmed drain results after screening. A pending branch contributes nothing until opened. The recovery target is 63 files per hour. Credited leaderboard points are tracked separately.

@@ -1,4 +1,4 @@
-"""Send the standard short Photon recap for a detached OMA test."""
+"""Print the short OMA test recap to the local run log."""
 
 import json
 import re
@@ -99,11 +99,7 @@ def message(log_path: Path, exit_code: int) -> str:
 
 def main() -> None:
     log, code = sys.argv[1:]
-    msg = message(Path(log), int(code))
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "budget-bot"))
-    from budget_bot.photon_asks import send_photon_text
-    ok, detail = send_photon_text(msg)
-    print(f"[hermes] sent={ok} detail={detail} msg={msg!r}", flush=True)
+    print(message(Path(log), int(code)), flush=True)
 
 
 if __name__ == "__main__":

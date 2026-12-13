@@ -6,12 +6,11 @@
 # drop its completion callback).
 #
 # Usage:
-#   oma-test-pass.sh [--minutes 25] [--solver agy|agy-gcp|codex|hydrogen] [--require-preflight] [--notify-hermes]
+#   oma-test-pass.sh [--minutes 25] [--solver agy|agy-gcp|codex|hydrogen] [--require-preflight]
 set -euo pipefail
 
 ACTIVE_MIN=25
 SOLVER=agy
-NOTIFY_HERMES=0
 REQUIRE_PREFLIGHT=0
 
 while [ $# -gt 0 ]; do
@@ -19,7 +18,7 @@ while [ $# -gt 0 ]; do
         --minutes) ACTIVE_MIN="$2"; shift 2 ;;
         --solver) SOLVER="$2"; shift 2 ;;
         --require-preflight) REQUIRE_PREFLIGHT=1; shift ;;
-        --notify-hermes) NOTIFY_HERMES=1; shift ;;
+        --notify-hermes) shift ;; # Legacy invocations stay local-only.
         *) echo "Unknown arg: $1" >&2; exit 2 ;;
     esac
 done
@@ -36,9 +35,6 @@ if [ -z "${INVOCATION_ID:-}" ]; then
     ARGS=(--minutes "$ACTIVE_MIN" --solver "$SOLVER")
     if [ "$REQUIRE_PREFLIGHT" -eq 1 ]; then
         ARGS+=(--require-preflight)
-    fi
-    if [ "$NOTIFY_HERMES" -eq 1 ]; then
-        ARGS+=(--notify-hermes)
     fi
     systemd-run \
         --unit="$UNIT" \
@@ -78,12 +74,6 @@ VM_STARTED=0
 VM_OWNED=0
 SOLVER_RC=1
 TEMP_SOLVER_DIR=""
-send_hermes_result() {
-    if [ "$NOTIFY_HERMES" -eq 1 ]; then
-        /usr/bin/python3 "$(dirname "$0")/oma-tools/validation_recap.py" "$LOG" "$SOLVER_RC" || true
-    fi
-}
-
 cleanup() {
     local rc=$?
     if [ "$VM_STARTED" -eq 1 ]; then
@@ -123,8 +113,7 @@ cleanup() {
         echo "[$(date -Is)] $VM_NAME power after cleanup: ${power:-unconfirmed}"
         /usr/bin/python3 "$DRAIN_SCRIPT" || true
     fi
-    echo "[$(date -Is)] Sending Hermes completion message..."
-    send_hermes_result
+    /usr/bin/python3 "$(dirname "$0")/oma-tools/validation_recap.py" "$LOG" "$SOLVER_RC" || true
     if [ -n "$TEMP_SOLVER_DIR" ]; then
         rmdir -- "$TEMP_SOLVER_DIR" 2>/dev/null || true
     fi
