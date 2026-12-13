@@ -280,7 +280,7 @@ check("Aerotek warm lead uses named recruiter + direct phone",
 
 # 2. Weekday (2..7 items, <=60m, no 1/day call cap) vs Weekend (0 calls/warm)
 fake_online = [
-    {"id": f"job-{i}", "kind": "online", "source": "craigslist", "title": f"Forklift Helper {i}",
+    {"id": f"job-{i}", "kind": "online", "source": "greenhouse", "title": f"Forklift Helper {i}",
      "company": "MedCo (Alameda)", "action": "Apply", "resume": "Manufacturing",
      "est_min": 6, "url": f"https://example.com/{i}", "score": 60 - i}
     for i in range(10)
@@ -292,12 +292,37 @@ sun = scout.now_pt("2026-12-13")  # Sunday
 thu17 = scout.now_pt("2026-12-17")  # Thursday Dec 17 (walk-in reminder active)
 empty_state = {"schema": "job-scout/v1", "items": {}, "last_sent_ids": []}
 
+confirmed = {"status": "confirmed_non_itar", "date": "2026-12-01",
+             "source": "https://example.test/policy", "evidence": "We are not ITAR registered."}
+check("unscreened online jobs and shop calls are held",
+      not scout.select_daily_items(fake_online, empty_state, fri, setup_tasks=[], warm_leads=[]))
+for site in ["Co", "MedCo (Alameda)"] + [i["company"] for i in scout.DEFAULT_SHOP_TARGETS]:
+    scout.SITE_REVIEWS[site] = confirmed
+check("anonymous Craigslist employer cannot inherit clearance",
+      not scout.permitted({**fake_online[0], "source": "craigslist"}, fri))
+check("expired clearance fails closed", not scout.permitted(fake_online[0], scout.now_pt("2027-01-02")))
+with patch.dict(scout.SITE_REVIEWS, {"Unverified": {**confirmed, "status": "registered"}}):
+    check("registered shop blocked even with high score",
+          not scout.permitted({**fake_online[0], "company": "Unverified", "score": 1000}, fri))
+direct_body = "Run CNC mills.\nWe are not ITAR-registered."
+fit = scout.classify_job("Operator", "Fremont", "Example", direct_body)
+live = scout.online_job("ashby", "ab-", "Operator", "Fremont", "Example", "https://example.test/job", fit)
+check("direct employer explicit non-registration accepted", scout.permitted(live, scout.now_pt()))
+check("contradictory statement overrides", not scout.classify_job("Operator", "Fremont", "Example",
+      direct_body + "\nITAR compliance required."))
+check("no requirement for a position is not site clearance", not scout.NON_REGISTRATION.search("No ITAR required."))
+clerk = scout.classify_job("Shipping and Receiving Clerk", "Fremont", "Machine Shop",
+    "Operate forklifts to unload trucks. Receive shipments and tooling. First shift.")
+operator = scout.classify_job("Operator", "Fremont", "Machine Shop",
+    "Run CNC mills. Inspect parts. Learn setups and tooling alongside machinists.")
+handler = scout.classify_job("Material Handler", "Fremont", "Machine Shop", hybrid_body)
+check("hybrid production and trained operator outrank dock shipping", handler["score"] > operator["score"] > clerk["score"])
 fri_items = scout.select_daily_items(fake_online, empty_state, fri, cfg=test_cfg)
 fri_ids = [i["id"] for i in fri_items]
 check("weekday hard cap <= 7 items", 2 <= len(fri_items) <= 7)
 check("weekday <= 60 min", sum(i["est_min"] for i in fri_items) <= 60)
-check("weekday includes Aerotek, Express, CEG (#3), and PeopleReady screen (#4) in order",
-      {"setup-aerotek-phone", "setup-express-onboard", "setup-ceg-onboard", "setup-peopleready-screen"}.issubset(set(fri_ids))
+check("Friday includes Aerotek, CEG and PeopleReady without Express",
+      {"setup-aerotek-phone", "setup-ceg-onboard", "setup-peopleready-screen"}.issubset(set(fri_ids)) and "setup-express-onboard" not in fri_ids
       and fri_ids.index("setup-ceg-onboard") < fri_ids.index("setup-peopleready-screen")
       and "setup-peopleready-onboard" not in fri_ids)
 check("walk-in reminder NOT shown before Dec 17", "reminder-walkins-2026-12-17" not in fri_ids)
@@ -411,16 +436,33 @@ direct = [{**job, "employer": "Shop A" if i < 4 else "Shop B"} for i, job in enu
 digest = scout.select_daily_items(direct[::-1], empty_state, sat, setup_tasks=[])
 check("top role per direct employer", [j["id"] for j in digest] == ["job-0", "job-4"])
 job_id = "11111111-2222-3333-4444-555555555555"
-posting = {**fake_online[0], "url": scout.FOUNDATIONAL_BOARD + job_id}
-_, markup, plain = scout.render_email([posting], cfg, fri)
-check("both email versions keep the board space out of the link",
-      all("/apply/" + job_id in body and "%20" not in body for body in (markup, plain)))
+site = "Foundational Industries (Fremont, CA)"
+roles = [{**fake_online[i], "company": site, "employer": "Foundational Industries",
+          "url": scout.FOUNDATIONAL_BOARD + job_id, "title": title}
+         for i, title in enumerate(("Material Handler", "Operator", "Shipping and Receiving Clerk", "Deburr Technician"))]
+check("Foundational held until checked", not any(scout.permitted(i, fri) for i in roles))
+with patch.dict(scout.SITE_REVIEWS, {site: confirmed}):
+    allowed = scout.select_daily_items(roles, empty_state, fri, setup_tasks=[], warm_leads=[], shop_targets=[])
+    check("only two requested Foundational roles after clearance", allowed == roles[:2])
+    _, markup, plain = scout.render_email(allowed, cfg, fri)
+    check("both email versions keep the board space out of the link",
+          all("/apply/" + job_id in body and "%20" not in body for body in (markup, plain)))
 express_job = {**fake_online[0], "source": "express", "url": "https://jobs.expresspros.com/job/14623126"}
-_, markup, plain = scout.render_email([scout.express_guidance(express_job)], cfg, fri)
-check("Express uses recruiter follow-up", "follow-up" in markup and "View posting" in plain and "Apply:" not in plain)
+for blocked in [express_job, roles[0]]:
+    try:
+        scout.render_email([blocked], cfg, fri)
+    except ValueError:
+        check("manual resend cannot bypass policy", True)
+    else:
+        check("manual resend cannot bypass policy", False)
+check("Express sourcing paused", not scout.EXPRESS_BOARDS and not scout.permitted(express_job, fri))
 sent_state = {"items": {"setup-express-onboard": {"resume_sent": True, "status": "snoozed", "snooze_until": "2026-12-14"}}}
 monday = scout.select_daily_items([], sent_state, scout.now_pt("2026-12-14"), cfg=test_cfg)
 check("after resume submission the reminder follows up", any(i["title"] == "Follow up with Express Fremont" for i in monday))
+check("Monday contact contains no Express posting", all("14623126" not in str(i) for i in monday))
+for day in ("2026-12-12", "2026-12-13", "2026-12-15"):
+    check("no premature or late Express reminder " + day, all("express" not in i["id"] for i in
+          scout.select_daily_items([express_job], sent_state, scout.now_pt(day), cfg=test_cfg)))
 check("email has clickable tel: link", 'href="tel:5102379470"' in html_body)
 check("email has verbatim Say: script", "<strong>Say:</strong>" in html_body and 'Say: "' in text_body)
 check("email has Done links", ">Done</a>" in html_body and "/act?" in html_body)
@@ -445,6 +487,12 @@ try:
     local_cfg = {**cfg, "funnel_base_url": base}
     target_id = fri_items[0]["id"]
 
+    try:
+        urllib.request.urlopen(scout.email_link(local_cfg, roles[0]["url"]))
+    except urllib.error.HTTPError as exc:
+        check("stale application URL held", exc.code == 410)
+    else:
+        check("stale application URL held", False)
     # Prefetch should NOT mark done
     pre_req = urllib.request.Request(scout.action_url(local_cfg, target_id, "done"), headers={"Purpose": "prefetch"})
     with urllib.request.urlopen(pre_req) as r:

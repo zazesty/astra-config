@@ -85,7 +85,7 @@ WORKDAY_BOARDS = [
     ("https://peets.wd12.myworkdayjobs.com/wday/cxs/peets/Peets", "Peet's Coffee"),
 ]
 BAMBOOHR_BOARDS = [("southbaysolutions", "South Bay Solutions")]
-EXPRESS_BOARDS = [("us-california-fremont", "Express Employment Professionals")]
+EXPRESS_BOARDS = []  # Agency is handling placements. Keep only the due follow-up.
 
 # Craigslist East Bay static HTML boards (filtered strictly via classify_job)
 CRAIGSLIST_BOARDS = [
@@ -152,24 +152,18 @@ def build_setup_tasks(cfg: dict | None = None) -> list[dict]:
         {
             "id": "setup-express-onboard",
             "kind": "setup",
-            "weekday_only": False,
-            "title": "Onboard with Express Employment Professionals (Staffer #2)",
+            "weekday_only": True,
+            "not_before": "2026-12-14",
+            "title": "Follow up with Express Fremont",
             "company": "Express Employment Professionals (Fremont / East Bay)",
             "phone": "510-358-2353",
-            "call_window": "Apply online anytime; call 8:00 AM–4:30 PM M–F",
-            "action": (
-                "Step 1: Register & submit your profile at expresspros.com/FremontCA (or ExpressJobs app). "
-                "Step 2: Call (510) 358-2353 to book your Employment Specialist intake interview."
-            ),
-            "script": (
-                "Hi, I just submitted my online application and want to book an intake interview. "
-                "I have my forklift cert, 4 years shipping/receiving, and I'm in Laney Machine Tech. "
-                f"{AVAIL_BLURB} Looking for steady 1st-shift manufacturing/production forklift, "
-                "metal service center, or shop-helper placements (no pure 3PL or defense)."
-            ),
-            "resume": "Manufacturing",
-            "est_min": 15,
-            "url": "https://www.expresspros.com/FremontCA",
+            "call_window": "8 AM–4:30 PM Monday",
+            "action": "If you haven’t heard back, confirm receipt and ask about next steps.",
+            "script": ("Hi, I sent my résumé and preferences. Did you receive them, and is there "
+                       "anything else you need from me? Please exclude all ITAR-registered shops."),
+            "resume": "On file",
+            "est_min": 5,
+            "url": "",
         },
         {
             "id": "setup-ceg-onboard",
@@ -825,15 +819,57 @@ def email_link(cfg, url):
     return url
 
 
-def express_guidance(item):
-    if item.get("source") != "express":
-        return item
-    number = item["url"].rstrip("/").split("/")[-1]
-    action = {
-        "14623126": "At your next Express follow-up, ask about Hayward #14623126. You already sent your résumé and preferences. This role stages materials for production and involves chemicals. Confirm weekday hours and the commute to Laney before agreeing to a referral.",
-        "14592044": "Skip Fremont #14592044 unless Express confirms it supports manufacturing. The posting focuses on order picking and distribution.",
-    }.get(number, f"Ask your Express contact about #{number} using the résumé on file. Confirm production work and first-shift hours. Apply separately only if requested.")
-    return {**item, "action": action, "est_min": 2, "resume": "On file"}
+# Only a standalone first-person registration statement from a direct employer
+# counts. "No ITAR requirement for this job" gives no information about the shop.
+NON_REGISTRATION = re.compile(
+    r"^(?:we are|our company is) not (?:ITAR[- ]registered|registered (?:under|with) ITAR)\.?$",
+    re.I | re.M,
+)
+DIRECT_SOURCES = {"greenhouse", "lever", "ashby", "workday", "bamboohr"}
+FOUNDATIONAL_ROLES = ("Material Handler", "Operator")
+# Exact employer/site labels only. Populate from documented first-party confirmation,
+# never from a lack of ITAR keywords. Entries expire and need independent re-review.
+SITE_REVIEWS = {
+    "Foundational Industries (Fremont, CA)": {
+        "status": "unknown", "date": "2026-12-12",
+        "source": "https://foundational.industries/mission",
+        "note": "No explicit non-registration confirmation. Separate business systems ad mentions ITAR/CMMC.",
+    },
+}
+
+
+def is_foundational(item):
+    return (item.get("url", "").startswith(FOUNDATIONAL_BOARD)
+            or item.get("employer") == "Foundational Industries"
+            or item.get("company", "").startswith("Foundational Industries"))
+
+
+def permitted(item, now):
+    """Shared by selection, mail, checklist and historical application links."""
+    if item.get("id") == "warm-express" or item.get("source") == "express":
+        return False
+    if item.get("id") == "setup-express-onboard":
+        return now.weekday() == 0 and now.date() >= dt.date(2026, 12, 14)
+    if item.get("kind") in ("setup", "warm", "reminder"):
+        return True
+    if is_foundational(item) and item.get("title") not in FOUNDATIONAL_ROLES:
+        return False
+    if item.get("source") == "craigslist" or not item.get("company"):
+        return False
+    review = SITE_REVIEWS.get(item["company"])
+    if review is None and item.get("source") in DIRECT_SOURCES and not is_foundational(item):
+        review = item.get("posting_confirmation")
+        if not review or review.get("source") != item.get("url") or not NON_REGISTRATION.fullmatch(review.get("evidence", "")):
+            return False
+    if not review:
+        return False
+    if review.get("status") != "confirmed_non_itar" or not review.get("source", "").startswith("https://"):
+        return False
+    try:
+        age = (now.date() - dt.date.fromisoformat(review.get("date", ""))).days
+    except (TypeError, ValueError):
+        return False
+    return 0 <= age <= 30 and bool(review.get("evidence"))
 
 
 def action_url(cfg: dict, item_id: str, action: str) -> str:
@@ -986,7 +1022,8 @@ def potential_role(title: str) -> bool:
 def classify_job(title: str, location: str, company: str, body: str = ""):
     """Return dict(score, resume, category) if job passes all filters, else None."""
     blob = f"{title} {company} {location} {body}"
-    if DEFENSE_RE.search(blob):
+    confirmation = NON_REGISTRATION.search(body)
+    if DEFENSE_RE.search(f"{title} {company} {location} {NON_REGISTRATION.sub('', body)}"):
         return None
     if EXCLUDED_NICHE_RE.search(title) or EXCLUDED_NICHE_RE.search(company):
         return None
@@ -1032,6 +1069,14 @@ def classify_job(title: str, location: str, company: str, body: str = ""):
     if METAL_SERVICE_RE.search(blob):
         score += 6
 
+    # Loading outbound freight is not production staging. Prefer learning to
+    # run shop equipment over shipping-only roles even if both use a lift.
+    actions = duty_text(body)
+    if (re.search(r"\b(?:shipping|receiving)\b", title, re.I)
+            and not SHOP_DUTY_RE.search(actions)
+            and not re.search(r"\b(?:stage|deliver|supply|feed|kit)\w*.{0,65}\b(?:production|machines?|machinists?|assembly line)\b", actions, re.I)):
+        score -= 24
+
     schedule_text, end_minutes = schedule
     if end_minutes is not None:
         desired_end = 16 * 60 + (30 if re.search(r"\b(?:oakland|alameda|emeryville)\b", location, re.I) else 0)
@@ -1060,6 +1105,7 @@ def classify_job(title: str, location: str, company: str, body: str = ""):
 
     return {
         "score": score, "resume": resume, "category": category, "tier": tier,
+        "non_registration": confirmation[0] if confirmation else "",
         "duties": duties, "duty_score": duty_score, "schedule": schedule_text,
     }
 
@@ -1129,6 +1175,10 @@ def online_job(source: str, prefix: str, title: str, loc: str, company: str, url
         "kind": "online",
         "source": source,
         "employer": company if source not in ("craigslist", "express") else "",
+        "posting_confirmation": {
+            "source": url, "date": now_pt().date().isoformat(),
+            "status": "confirmed_non_itar", "evidence": fit["non_registration"],
+        } if fit.get("non_registration") and source in DIRECT_SOURCES else None,
         "title": title,
         "company": f"{company} ({loc})",
         "action": f"Apply with {fit['resume']} resume. Confirm the shift gets you to Laney by 6 PM.",
@@ -1531,7 +1581,7 @@ def select_daily_items(
     def can_add(item):
         iid = item.get("id")
         dkey = _item_dedupe_key(item)
-        if iid in seen_ids or dkey in seen_keys:
+        if not permitted(item, now_dt) or iid in seen_ids or dkey in seen_keys:
             return False
         return len(selected) < MAX_ITEMS and (minutes + int(item.get("est_min", 6))) <= MAX_MINUTES
 
@@ -1569,13 +1619,6 @@ def select_daily_items(
             continue
         if is_snoozed_and_waiting(rec, now_dt):
             continue
-        if task["id"] == "setup-express-onboard" and (rec or {}).get("resume_sent"):
-            if weekend:
-                continue
-            task = {**task, "title": "Follow up with Express Fremont", "url": "",
-                    "action": "If you haven’t heard back, confirm receipt and ask about next steps.",
-                    "script": "Hi, I sent my résumé and preferences on Friday. Could you check whether Hayward Material Handler #14623126 is still open and confirm the shift hours? Can you refer me with my existing profile?",
-                    "resume": "On file", "est_min": 5, "call_window": "8 AM–4:30 PM weekdays"}
         if can_add(task):
             add_item(task)
 
@@ -1613,14 +1656,14 @@ def select_daily_items(
             continue
         if is_snoozed_and_waiting(rec, now_dt):
             continue
-        eligible_online.append(express_guidance(job))
+        eligible_online.append(job)
     eligible_online.sort(key=lambda job: job.get("score", 0), reverse=True)
     featured_employers = set()
     for job in eligible_online:
         if len(selected) >= MAX_ITEMS:
             break
         employer = (job.get("employer") or "").casefold()
-        if employer and employer in featured_employers:
+        if employer and employer in featured_employers and not is_foundational(job):
             continue
         if can_add(job):
             add_item(job)
@@ -1666,6 +1709,8 @@ def select_daily_items(
 
 def render_email(items: list[dict], cfg: dict, now_dt: dt.datetime):
     """Render concise HTML + text email: idiot-proof action checklist ONLY (no status/progress report)."""
+    if any(not permitted(item, now_dt) for item in items):
+        raise ValueError("Job Scout refused an unverified employer or paused action")
     day_label = now_dt.strftime("%a %b %-d")
     total_min = sum(int(i.get("est_min", 6)) for i in items)
     subject = f"Job actions — {day_label} ({len(items)} items, ~{total_min}m)"
@@ -1740,7 +1785,7 @@ def render_email(items: list[dict], cfg: dict, now_dt: dt.datetime):
         if notes:
             text_lines.append(f"   Saved notes: {notes}")
         if url:
-            label = "View posting" if it.get("source") == "express" else "Apply"
+            label = "Apply" if it.get("kind") == "online" else "Open"
             text_lines.append(f"   {label}: {url}")
         if notes_u:
             text_lines.append(f"   Log answers: {notes_u}")
@@ -1972,6 +2017,9 @@ def run_daily(
     cfg = load_or_init_config()
     source_stats: dict = {}
     online_jobs = fetch_online_jobs(now_dt, source_stats=source_stats)
+    held = sorted({job["company"] for job in online_jobs if not permitted(job, now_dt)})
+    if held:
+        print("Job Scout employer review required before release", json.dumps(held))
 
     if send_at and not dry_run:
         while (remaining := send_at.timestamp() - time.time()) > 0:
@@ -2007,7 +2055,6 @@ def run_daily(
                 prev = state["items"].get(it["id"], {})
                 state["items"][it["id"]] = {
                     **it,
-                    **({"resume_sent": True} if prev.get("resume_sent") else {}),
                     "status": "pending",
                     "first_shown_at": prev.get("first_shown_at") or ts,
                     "last_shown_at": ts,

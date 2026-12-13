@@ -29,7 +29,7 @@ def render_checklist_page(cfg: dict, state: dict, banner: str = "", undo_url: st
     rows = []
     for iid in ids:
         it = items_map.get(iid)
-        if not it:
+        if not it or not scout.permitted(it, scout.now_pt()):
             continue
         status = it.get("status", "pending")
         title_e = html.escape(it.get("title", iid))
@@ -212,6 +212,12 @@ def make_handler(cfg: dict):
                 job_id = rel[len("/apply/"):]
                 if not scout.POSTING_ID.fullmatch(job_id):
                     self._send(404, "Unknown posting", "text/plain")
+                    return
+                with scout.state_lock():
+                    postings = scout.load_state()["items"].values()
+                if not any(it.get("url") == scout.FOUNDATIONAL_BOARD + job_id
+                           and scout.permitted(it, scout.now_pt()) for it in postings):
+                    self._send(410, "This opening is on hold. No application recommended.", "text/plain")
                     return
                 self.send_response(302)
                 self.send_header("Location", scout.FOUNDATIONAL_BOARD + job_id + "/application")
