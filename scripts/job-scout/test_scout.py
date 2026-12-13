@@ -36,6 +36,10 @@ def check(name, cond):
 
 
 # 1. Role & industry filters
+check("Newark CA only", scout.local_job_location("Newark, California") and
+      not any(scout.local_job_location("Newark, " + state) for state in ["Delaware", "DE", "NJ", "Ohio"]))
+check("no Newark Delaware material handling", scout.classify_job("Material Handler", "Newark, Delaware",
+      "Bloom Energy", "Stage raw materials for production.") is None)
 check("tool & die Hayward included -> Machining",
       (scout.classify_job("Tool and Die Maker", "Hayward, CA", "Acme Medtech") or {}).get("resume") == "Machining")
 check("injection mold tech Alameda included -> Machining",
@@ -278,7 +282,7 @@ check("Aerotek setup uses named recruiter + direct phone",
 check("Aerotek warm lead uses named recruiter + direct phone",
       "Joseline Estrada" in aero_warm["title"] and aero_warm["phone"] == "510-394-8211" and "Hi Joseline," in aero_warm["script"])
 
-# 2. Weekday (2..7 items, <=60m, no 1/day call cap) vs Weekend (0 calls/warm)
+# 2. Weekday (2..6 items, <=60m, no 1/day call cap) vs Weekend (0 calls/warm)
 fake_online = [
     {"id": f"job-{i}", "kind": "online", "source": "greenhouse", "title": f"Forklift Helper {i}",
      "company": "MedCo (Alameda)", "action": "Apply", "resume": "Manufacturing",
@@ -292,18 +296,15 @@ sun = scout.now_pt("2026-12-13")  # Sunday
 thu17 = scout.now_pt("2026-12-17")  # Thursday Dec 17 (walk-in reminder active)
 empty_state = {"schema": "job-scout/v1", "items": {}, "last_sent_ids": []}
 
-confirmed = {"status": "confirmed_non_itar", "date": "2026-12-01",
-             "source": "https://example.test/policy", "evidence": "We are not ITAR registered."}
-check("unscreened online jobs and shop calls are held",
-      not scout.select_daily_items(fake_online, empty_state, fri, setup_tasks=[], warm_leads=[]))
-for site in ["Co", "MedCo (Alameda)"] + [i["company"] for i in scout.DEFAULT_SHOP_TARGETS]:
-    scout.SITE_REVIEWS[site] = confirmed
-check("anonymous Craigslist employer cannot inherit clearance",
-      not scout.permitted({**fake_online[0], "source": "craigslist"}, fri))
-check("expired clearance fails closed", not scout.permitted(fake_online[0], scout.now_pt("2027-01-02")))
-with patch.dict(scout.SITE_REVIEWS, {"Unverified": {**confirmed, "status": "registered"}}):
-    check("registered shop blocked even with high score",
-          not scout.permitted({**fake_online[0], "company": "Unverified", "score": 1000}, fri))
+check("silence on ITAR is eligible", scout.permitted(fake_online[0], fri))
+check("no proof requirement for local listings", scout.permitted({**fake_online[0], "source": "craigslist"}, fri))
+for company in ("Machina Labs", "Xometry", "Example Defense"):
+    check("excluded employer overrides neutral posting " + company,
+          not scout.permitted({**fake_online[0], "company": company, "score": 1000}, fri))
+with patch.object(scout, "_http_text", side_effect=["We serve the military.", "We build factories.", OSError()]):
+    flags = [scout.advertises_defense("Flex") for _ in range(3)]
+check("company claims count, missing evidence does not", flags == [True, False, False])
+check("company defense marketing excludes neutral posting", not scout.permitted({**fake_online[0], "defense_marketing": True}, fri))
 direct_body = "Run CNC mills.\nWe are not ITAR-registered."
 fit = scout.classify_job("Operator", "Fremont", "Example", direct_body)
 live = scout.online_job("ashby", "ab-", "Operator", "Fremont", "Example", "https://example.test/job", fit)
@@ -319,7 +320,7 @@ handler = scout.classify_job("Material Handler", "Fremont", "Machine Shop", hybr
 check("hybrid production and trained operator outrank dock shipping", handler["score"] > operator["score"] > clerk["score"])
 fri_items = scout.select_daily_items(fake_online, empty_state, fri, cfg=test_cfg)
 fri_ids = [i["id"] for i in fri_items]
-check("weekday hard cap <= 7 items", 2 <= len(fri_items) <= 7)
+check("weekday hard cap <= 6 items", 2 <= len(fri_items) <= 6)
 check("weekday <= 60 min", sum(i["est_min"] for i in fri_items) <= 60)
 check("Friday includes Aerotek, CEG and PeopleReady without Express",
       {"setup-aerotek-phone", "setup-ceg-onboard", "setup-peopleready-screen"}.issubset(set(fri_ids)) and "setup-express-onboard" not in fri_ids
@@ -334,13 +335,13 @@ check("walk-in reminder shown starting Dec 17",
 sat_items = scout.select_daily_items(fake_online, empty_state, sat, cfg=test_cfg)
 check("Saturday has 0 phone calls / warm leads",
       all(i["kind"] not in ("call", "warm") and not i.get("weekday_only") for i in sat_items))
-check("Saturday cap <= 7 items and <= 60 min",
-      2 <= len(sat_items) <= 7 and sum(i["est_min"] for i in sat_items) <= 60)
+check("Saturday cap <= 6 items and <= 60 min",
+      2 <= len(sat_items) <= 6 and sum(i["est_min"] for i in sat_items) <= 60)
 
 # 2a. Weekday with 0 online matches fills multiple named calls (NO 1/day cap, NO vague fallbacks)
 fri_no_online = scout.select_daily_items([], empty_state, fri, setup_tasks=[], warm_leads=[], cfg=test_cfg)
 check("weekday with 0 online matches fills multiple named calls (no 1/day cap)",
-      len(fri_no_online) == 7 and sum(1 for i in fri_no_online if i["kind"] == "call") == 7)
+      len(fri_no_online) == 6 and sum(1 for i in fri_no_online if i["kind"] == "call") == 6)
 check("weekday with 0 online matches <= 60 min", sum(i["est_min"] for i in fri_no_online) <= 60)
 check("all shop call items have phone and verbatim script",
       all(i.get("phone") and i.get("script") for i in fri_no_online if i["kind"] == "call"))
@@ -348,8 +349,8 @@ check("no vague fallback items", all(i["kind"] != "fallback" for i in fri_no_onl
 
 wed = scout.now_pt("2026-12-16")  # Wednesday
 wed_items = scout.select_daily_items(fake_online, empty_state, wed, cfg=test_cfg)
-check("Wednesday behaves as normal weekday (2..7 items, <=60m)",
-      2 <= len(wed_items) <= 7 and sum(i["est_min"] for i in wed_items) <= 60)
+check("Wednesday behaves as normal weekday (2..6 items, <=60m)",
+      2 <= len(wed_items) <= 6 and sum(i["est_min"] for i in wed_items) <= 60)
 
 # 2a-bis. Online leads rank by evidence and schedule rather than role title family.
 mixed_online = (
@@ -362,8 +363,8 @@ mixed_online = (
 )
 mixed_pick = scout.select_daily_items(mixed_online, empty_state, sat, setup_tasks=[], warm_leads=[], shop_targets=[])
 tier_counts = {t: sum(1 for i in mixed_pick if i.get("tier") == t) for t in ("A", "B", "C")}
-check("7-item online pool selects the seven highest scores",
-      tier_counts == {"A": 5, "B": 2, "C": 0})
+check("6-item online pool selects the six highest scores",
+      tier_counts == {"A": 5, "B": 1, "C": 0})
 c_overflow_pick = scout.select_daily_items(mixed_online[:2] + mixed_online[5:6] + mixed_online[10:], empty_state, sat, setup_tasks=[], warm_leads=[], shop_targets=[])
 check("lower-scoring CNC jobs fill available slots",
       sum(1 for i in c_overflow_pick if i.get("tier") == "C") == 3 and len(c_overflow_pick) == 6)
@@ -440,15 +441,13 @@ site = "Foundational Industries (Fremont, CA)"
 roles = [{**fake_online[i], "company": site, "employer": "Foundational Industries",
           "url": scout.FOUNDATIONAL_BOARD + job_id, "title": title}
          for i, title in enumerate(("Material Handler", "Operator", "Shipping and Receiving Clerk", "Deburr Technician"))]
-check("Foundational held until checked", not any(scout.permitted(i, fri) for i in roles))
-with patch.dict(scout.SITE_REVIEWS, {site: confirmed}):
-    allowed = scout.select_daily_items(roles, empty_state, fri, setup_tasks=[], warm_leads=[], shop_targets=[])
-    check("only two requested Foundational roles after clearance", allowed == roles[:2])
-    _, markup, plain = scout.render_email(allowed, cfg, fri)
-    check("both email versions keep the board space out of the link",
-          all("/apply/" + job_id in body and "%20" not in body for body in (markup, plain)))
+allowed = scout.select_daily_items(roles, empty_state, fri, setup_tasks=[], warm_leads=[], shop_targets=[])
+check("only two requested Foundational roles", allowed == roles[:2])
+_, markup, plain = scout.render_email(allowed, cfg, fri)
+check("both email versions keep the board space out of the link",
+      all("/apply/" + job_id in body and "%20" not in body for body in (markup, plain)))
 express_job = {**fake_online[0], "source": "express", "url": "https://jobs.expresspros.com/job/14623126"}
-for blocked in [express_job, roles[0]]:
+for blocked in [express_job, roles[2]]:
     try:
         scout.render_email([blocked], cfg, fri)
     except ValueError:

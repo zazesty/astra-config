@@ -38,7 +38,7 @@ LOCK_PATH = STATE_DIR / "state.lock"
 METRICS_PATH = STATE_DIR / "metrics.jsonl"
 ENV_FILE = Path(os.environ.get("NOTIFY_ENV", "/etc/grok-mcp.env"))
 
-MAX_ITEMS = 7
+MAX_ITEMS = 6
 MIN_ITEMS = 2
 MAX_MINUTES = 60
 STALE_DAYS = 29
@@ -825,17 +825,57 @@ NON_REGISTRATION = re.compile(
     r"^(?:we are|our company is) not (?:ITAR[- ]registered|registered (?:under|with) ITAR)\.?$",
     re.I | re.M,
 )
-DIRECT_SOURCES = {"greenhouse", "lever", "ashby", "workday", "bamboohr"}
 FOUNDATIONAL_ROLES = ("Material Handler", "Operator")
-# Exact employer/site labels only. Populate from documented first-party confirmation,
-# never from a lack of ITAR keywords. Entries expire and need independent re-review.
-SITE_REVIEWS = {
-    "Foundational Industries (Fremont, CA)": {
-        "status": "unknown", "date": "2026-12-12",
-        "source": "https://foundational.industries/mission",
-        "note": "No explicit non-registration confirmation. Separate business systems ad mentions ITAR/CMMC.",
-    },
+# Employer-level evidence applies even to a neutral job ad.
+# https://machinalabs.ai/quality and https://www.xometry.com/capabilities/data-protection/
+BLOCKED_EMPLOYERS = {"machina labs", "xometry"}
+DEFENSE_MARKETING = re.compile(
+    r"\b(?:ITAR[- ](?:registered|certified|compliant)|registered (?:under|with) ITAR|"
+    r"defen[cs]e (?:contractor|customers|clients|industry|sector|market|solutions|manufacturing)|"
+    r"(?:serving|serve|supporting|support|supply) (?:the )?(?:U\.S\. )?(?:military|warfighters?|department of defense)|"
+    r"aerospace (?:&|and) defen[cs]e|military (?:customers|contracts|applications))\b", re.I,
+)
+# Only read employer-controlled pages, never arbitrary links in a vacancy.
+EMPLOYER_PAGES = {
+    "Foundational Industries": "https://foundational.industries/mission",
+    "South Bay Solutions": "https://southbaysolutions.com/",
+    "Rigetti": "https://www.rigetti.com/",
+    "Formlabs": "https://formlabs.com/",
+    "Fictiv": "https://www.fictiv.com/",
+    "Flex": "https://flex.com/",
+    "Hyve Solutions": "https://hyvesolutions.com/",
+    "Bloom Energy": "https://www.bloomenergy.com/",
+    "Bedrock Robotics": "https://bedrockrobotics.com/",
+    "Lucid Motors": "https://lucidmotors.com/",
+    "Zoox": "https://zoox.com/",
+    "Zipline": "https://www.flyzipline.com/",
+    "Pivot Bio": "https://www.pivotbio.com/",
+    "Zenni Optical": "https://www.zennioptical.com/",
+    "Twist Bioscience": "https://www.twistbioscience.com/",
+    "Natera": "https://www.natera.com/",
+    "Veracyte": "https://www.veracyte.com/",
+    "Freenome": "https://www.freenome.com/",
+    "Outset Medical": "https://www.outsetmedical.com/",
+    "Neuralink": "https://neuralink.com/",
+    "Butterfly Network": "https://www.butterflynetwork.com/",
+    "Oldcastle BuildingEnvelope": "https://www.obe.com/",
+    "Sila Nanotechnologies": "https://www.silanano.com/",
+    "SPAN": "https://www.span.io/",
+    "1X": "https://www.1x.tech/",
+    "Peet's Coffee": "https://www.peets.com/",
 }
+
+
+def advertises_defense(employer):
+    page = EMPLOYER_PAGES.get(employer)
+    if not page:
+        return False
+    try:
+        markup = _http_text(page, timeout=6)
+    except (OSError, ValueError):
+        return False  # Missing information is not a positive signal.
+    visible = posting_html_to_text(re.sub(r"<(script|style)\b.*?</\1>", "", markup, flags=re.I | re.S))
+    return bool(DEFENSE_MARKETING.search(NON_REGISTRATION.sub("", visible)))
 
 
 def is_foundational(item):
@@ -854,22 +894,10 @@ def permitted(item, now):
         return True
     if is_foundational(item) and item.get("title") not in FOUNDATIONAL_ROLES:
         return False
-    if item.get("source") == "craigslist" or not item.get("company"):
-        return False
-    review = SITE_REVIEWS.get(item["company"])
-    if review is None and item.get("source") in DIRECT_SOURCES and not is_foundational(item):
-        review = item.get("posting_confirmation")
-        if not review or review.get("source") != item.get("url") or not NON_REGISTRATION.fullmatch(review.get("evidence", "")):
-            return False
-    if not review:
-        return False
-    if review.get("status") != "confirmed_non_itar" or not review.get("source", "").startswith("https://"):
-        return False
-    try:
-        age = (now.date() - dt.date.fromisoformat(review.get("date", ""))).days
-    except (TypeError, ValueError):
-        return False
-    return 0 <= age <= 30 and bool(review.get("evidence"))
+    employer = item.get("employer") or item.get("company", "").split(" (")[0].split(" —")[0]
+    return (employer.casefold() not in BLOCKED_EMPLOYERS
+            and not item.get("defense_marketing")
+            and not DEFENSE_RE.search(f"{item.get('company', '')} {item.get('title', '')}"))
 
 
 def action_url(cfg: dict, item_id: str, action: str) -> str:
@@ -1022,7 +1050,6 @@ def potential_role(title: str) -> bool:
 def classify_job(title: str, location: str, company: str, body: str = ""):
     """Return dict(score, resume, category) if job passes all filters, else None."""
     blob = f"{title} {company} {location} {body}"
-    confirmation = NON_REGISTRATION.search(body)
     if DEFENSE_RE.search(f"{title} {company} {location} {NON_REGISTRATION.sub('', body)}"):
         return None
     if EXCLUDED_NICHE_RE.search(title) or EXCLUDED_NICHE_RE.search(company):
@@ -1032,8 +1059,7 @@ def classify_job(title: str, location: str, company: str, body: str = ""):
         return None
 
     in_core = bool(CORE_CITIES_RE.search(location))
-    in_nearby = bool(NEARBY_EB_RE.search(location))
-    if not (in_core or in_nearby):
+    if not local_job_location(location):
         return None
 
     is_mfg_handling = bool(MFG_HANDLING_ROLE_RE.search(title))
@@ -1105,7 +1131,6 @@ def classify_job(title: str, location: str, company: str, body: str = ""):
 
     return {
         "score": score, "resume": resume, "category": category, "tier": tier,
-        "non_registration": confirmation[0] if confirmation else "",
         "duties": duties, "duty_score": duty_score, "schedule": schedule_text,
     }
 
@@ -1175,10 +1200,6 @@ def online_job(source: str, prefix: str, title: str, loc: str, company: str, url
         "kind": "online",
         "source": source,
         "employer": company if source not in ("craigslist", "express") else "",
-        "posting_confirmation": {
-            "source": url, "date": now_pt().date().isoformat(),
-            "status": "confirmed_non_itar", "evidence": fit["non_registration"],
-        } if fit.get("non_registration") and source in DIRECT_SOURCES else None,
         "title": title,
         "company": f"{company} ({loc})",
         "action": f"Apply with {fit['resume']} resume. Confirm the shift gets you to Laney by 6 PM.",
@@ -1228,7 +1249,11 @@ def parse_craigslist_html(body: str, source_label: str, fetch_body=None) -> list
 
 
 def local_job_location(location: str) -> bool:
-    return isinstance(location, str) and bool(CORE_CITIES_RE.search(location) or NEARBY_EB_RE.search(location))
+    if not isinstance(location, str):
+        return False
+    if re.search(r"\bnewark[ ,–-]+(?:DE|Delaware|NJ|New Jersey|OH|Ohio)\b", location, re.I):
+        return False
+    return bool(CORE_CITIES_RE.search(location) or NEARBY_EB_RE.search(location))
 
 
 def resolve_posting_location(location: str, body: str) -> str:
@@ -1486,6 +1511,11 @@ def fetch_online_jobs(now_dt: dt.datetime, source_stats: dict | None = None):
                 if fit:
                     _add(online_job(source, prefix, title, loc, company, url, fit), source)
 
+    employers = sorted({j["employer"] for j in found if j.get("employer") in EMPLOYER_PAGES})
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        flags = dict(zip(employers, pool.map(advertises_defense, employers)))
+    for job in found:
+        job["defense_marketing"] = flags.get(job.get("employer"), False)
     found.sort(key=lambda x: x["score"], reverse=True)
     return found
 
@@ -1560,7 +1590,7 @@ def select_daily_items(
     setup_tasks=None,
     cfg: dict | None = None,
 ):
-    """Pick 2..7 distinct actionable items within <=60 min.
+    """Pick up to 6 distinct actionable items within <=60 min.
 
     - Weekdays: setup/reminders + due warm staffers + filtered online postings + named metal/shop calls (no 1/day call cap).
     - Weekends: 0 phone calls / warm leads; online postings + non-call setup/reminders only.
@@ -1670,7 +1700,7 @@ def select_daily_items(
             if employer:
                 featured_employers.add(employer)
 
-    # 4. Weekdays only: fill remaining slots (up to 7 items / 60 min) with named local metal/shop calls (~60% A / ~40% B)
+    # 4. Weekdays only: fill remaining slots (up to 6 items / 60 min) with named local metal/shop calls (~60% A / ~40% B)
     if not weekend and len(selected) < MAX_ITEMS:
         shop_ranked = []
         for idx, s in enumerate(shop_targets):
@@ -1710,7 +1740,7 @@ def select_daily_items(
 def render_email(items: list[dict], cfg: dict, now_dt: dt.datetime):
     """Render concise HTML + text email: idiot-proof action checklist ONLY (no status/progress report)."""
     if any(not permitted(item, now_dt) for item in items):
-        raise ValueError("Job Scout refused an unverified employer or paused action")
+        raise ValueError("Job Scout refused an excluded employer or paused action")
     day_label = now_dt.strftime("%a %b %-d")
     total_min = sum(int(i.get("est_min", 6)) for i in items)
     subject = f"Job actions — {day_label} ({len(items)} items, ~{total_min}m)"
@@ -2019,7 +2049,7 @@ def run_daily(
     online_jobs = fetch_online_jobs(now_dt, source_stats=source_stats)
     held = sorted({job["company"] for job in online_jobs if not permitted(job, now_dt)})
     if held:
-        print("Job Scout employer review required before release", json.dumps(held))
+        print("Job Scout excluded by preferences", json.dumps(held))
 
     if send_at and not dry_run:
         while (remaining := send_at.timestamp() - time.time()) > 0:
