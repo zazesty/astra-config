@@ -78,8 +78,6 @@ def label(r):
     f = r.get("file")
     base = r["id"] if not f or f == "statements/" + r["id"] + ".lean" else "%s (%s)" % (r["id"], f)
     tags = []
-    if r.get("points") is not None:
-        tags.append("%spt" % r["points"])
     if r.get("kind") == "step":
         if r.get("remaining_hyps") is not None:
             tags.append("known-step:%sleft" % r["remaining_hyps"])
@@ -87,6 +85,8 @@ def label(r):
             tags.append("known-step")
     elif r.get("kind") == "known":
         tags.append("known")
+    if r.get("difficulty") is not None and r.get("kind") != "open":
+        tags.append("D%s" % r["difficulty"])
     return "%s [%s]" % (base, ", ".join(tags)) if tags else base
 for key in ("starter", "reserve"):
     rows = data.get(key, [])
@@ -98,10 +98,10 @@ if not data.get("starter"):
 
 oma_scout_guidance() {
     cat <<EOF
-   - Maximize verified published points across three paying veins (skip \`mo-*\` and skip reductions on \`open\` conjectures):
-     (1) **Primary — non-MO full statements (\`arxiv-*\`, \`mse-*\`, \`oeis-*\`)**: immediate payout, zero escrow. **Always test small cases first for \`OMA.disproof\`** (\`theorem OMA.disproof : ¬ (type_of% @OMA.S_<id>.main) := ...\`), which pays full points immediately when a statement is false or missing a boundary hypothesis, alongside direct \`OMA.solution\` proofs.
-     (2) **Secondary — proved-root reduction steps (\`kind: step\`, \`root_kind: known\`)**: reductions of proved theorems only (no open-conjecture escrow). Note: \`OMA.disproof\` on reduction steps is rejected by upstream \`tools/lint.py\` unless \`step_disproofs_enabled\` is true in Preflight.
-     (3) **Tertiary — closure-filtered \`kind: known\` theorems** (\`FormalConjectures\`, lower difficulty / compact statements).
+   - Maximize **verified mathematical progress per hour** (distinct Lean-verified proofs and disproofs published to upstream PRs; optimize for tractable closures, not point trophies). Skip \`mo-*\` and skip reductions on \`open\` conjectures:
+     (1) **Primary — non-MO full statements (\`arxiv-*\`, \`oeis-*\`, \`mse-*\`)**: ranked by empirical solve rate and compactness. **Always test small cases first for \`OMA.disproof\`** (\`theorem OMA.disproof : ¬ (type_of% @OMA.S_<id>.main) := ...\`), which closes false or under-constrained statements quickly, alongside direct \`OMA.solution\` proofs.
+     (2) **Secondary — proved-root reduction steps (\`kind: step\`, \`root_kind: known\`)**: reductions of proved theorems only (closest to closing and lowest difficulty first). Note: \`OMA.disproof\` on reduction steps is rejected by upstream \`tools/lint.py\` unless \`step_disproofs_enabled\` is true in Preflight.
+     (3) **Tertiary — closure-filtered \`kind: known\` theorems** (\`FormalConjectures\`, lowest difficulty and most compact first).
    - The host aborts at five minutes without a fresh Lean check. Stay active until the wrap-up deadline — refill with \`nightly_scout.py\` whenever the current batch stalls rather than wrapping up early.
    - Use the prepared checkout and host snapshots for discovery. Do not fetch or deepen upstream during solving. Keep live clearance and publication checks.
    - Pivot fast (<=5-8 min) if a statement looks like an unproved open research problem with no small counterexample; invest 10-20 min only on concrete multi-lemma proofs or clean counterexamples where Mathlib has the needed definitions.

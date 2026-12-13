@@ -93,28 +93,27 @@ def eligible_target(row, *, explicit=False):
 
 
 def known_rank_score(row):
-    pts = float(row.get("points") or 0)
+    """Rank known theorems by tractability (low difficulty + compactness), not points."""
     lean_len = float(row.get("lean_len") or 0)
     diff = float(row.get("difficulty") if row.get("difficulty") is not None else 45)
-    # Steeply discount D>=38 landmark theorems so tractable lower-difficulty known theorems surface first.
-    if diff <= 30:
-        diff_factor = 1.0
-    elif diff <= 40:
-        diff_factor = 1.0 - (diff - 30) * 0.045
-    else:
-        diff_factor = max(0.20, 0.55 - (diff - 40) * 0.05)
-    return round((pts * diff_factor) / (1.0 + lean_len / 500.0), 2)
+    tractability = max(5.0, 100.0 - min(95.0, diff))
+    return round(tractability / (1.0 + lean_len / 400.0), 2)
 
 
 def statement_rank_score(row):
-    pts = float(row.get("points") or 0)
+    """Rank non-MO statements by expected progress/hour (empirical solve rate + compactness + freshness)."""
     lean_len = float(row.get("lean_len") or 0)
     pid = str(row.get("id", ""))
-    # Favor higher-point arxiv/mse slightly over raw volume of oeis while rewarding compact statements.
-    family_mult = 1.25 if pid.startswith(("arxiv-", "mse-")) else 1.0
+    # Empirical main solve rates: arxiv ~81%, oeis ~68%, mse ~55%.
+    if pid.startswith("arxiv-"):
+        family_mult = 1.30
+    elif pid.startswith("oeis-"):
+        family_mult = 1.15
+    else:
+        family_mult = 0.90
     age = row.get("age_hours")
-    fresh_mult = 1.6 if (age is not None and age <= 24) else (1.2 if (age is not None and age <= 72) else 1.0)
-    return round((pts * family_mult * fresh_mult) / (1.0 + lean_len / 500.0), 2)
+    fresh_mult = 1.5 if (age is not None and age <= 24) else (1.2 if (age is not None and age <= 72) else 1.0)
+    return round((100.0 * family_mult * fresh_mult) / (1.0 + lean_len / 400.0), 2)
 
 
 def candidate_pool(repo, run_id=None, requested_ids=None):
@@ -142,7 +141,7 @@ def candidate_pool(repo, run_id=None, requested_ids=None):
             known.append(row)
 
     stmts.sort(key=lambda row: (-row["rank_score"], row.get("lean_len", 0), row["id"]))
-    steps.sort(key=lambda row: (row.get("remaining_hyps", 9), -row.get("points", 0), row.get("lean_len", 0), row["id"]))
+    steps.sort(key=lambda row: (row.get("remaining_hyps", 9), row.get("difficulty", 45), row.get("lean_len", 0), row["id"]))
     known.sort(key=lambda row: (-row["rank_score"], row.get("difficulty", 45), row.get("lean_len", 0), row["id"]))
     pool = stmts + steps + known
     return [

@@ -54,6 +54,7 @@ class TestSolverGuidance(unittest.TestCase):
                 self.assertNotIn("last 5 lines", prompt)
                 self.assertNotIn("Preflight shortlist:", prompt)
                 self.assertIn("kaizen=", prompt)
+                self.assertIn("verified mathematical progress per hour", prompt)
                 self.assertIn("OMA.disproof", prompt)
                 self.assertIn("non-MO full statements", prompt)
                 self.assertIn("proved-root reduction steps", prompt)
