@@ -67,12 +67,20 @@ GREENHOUSE_BOARDS = [
     ("fictiv", "Fictiv"),
     ("flyzipline", "Zipline"),
     ("oldcastlebuildingenvelope", "Oldcastle BuildingEnvelope"),
+    ("silananotechnologies", "Sila Nanotechnologies"),
+    ("figureai", "Figure AI"),
+    ("ginkgobioworks", "Ginkgo Bioworks"),
+    ("tulip", "Tulip"),
+    ("paperlessparts", "Paperless Parts"),
+    ("samsara", "Samsara"),
 ]
 
 LEVER_BOARDS = [
-    ("sila", "Sila Nanotechnologies"),
+    ("penumbrainc", "Penumbra"),
     ("rigetti", "Rigetti"),
     ("zoox", "Zoox"),
+    ("ambirobotics", "Ambi Robotics"),
+    ("bluebottlecoffee", "Blue Bottle Coffee"),
 ]
 
 ASHBY_BOARDS = [
@@ -81,14 +89,23 @@ ASHBY_BOARDS = [
     ("span", "SPAN"),
     ("1x", "1X"),
     ("Foundational Industries", "Foundational Industries"),
+    ("twelve", "Twelve"),
+    ("fulcrum", "Fulcrum"),
+    ("standardbots", "Standard Bots"),
 ]
 
-WORKDAY_BOARDS = [
-    ("https://synnex.wd5.myworkdayjobs.com/wday/cxs/synnex/hyvecareers", "Hyve Solutions"),
-    ("https://bloomenergy.wd1.myworkdayjobs.com/wday/cxs/bloomenergy/BloomEnergyCareers", "Bloom Energy"),
-    ("https://peets.wd12.myworkdayjobs.com/wday/cxs/peets/Peets", "Peet's Coffee"),
+# Workday forces account creation — excluded under the no-login policy.
+WORKDAY_BOARDS: list[tuple[str, str]] = []
+BAMBOOHR_BOARDS = [
+    ("southbaysolutions", "South Bay Solutions"),
+    ("pivotalsys", "Pivotal Systems"),
+    ("olsonsteel", "Olson Steel"),
 ]
-BAMBOOHR_BOARDS = [("southbaysolutions", "South Bay Solutions")]
+PAYLOCITY_BOARDS = [
+    ("https://recruiting.paylocity.com/recruiting/jobs/All/c3eb3108-ec6a-4180-8380-697d7de90a59/AEM", "Davis Instruments"),
+    ("https://recruiting.paylocity.com/recruiting/jobs/All/0826371d-4874-445c-9ec6-e5d359f4b3d7/Golden-State-Assembly-LLC", "Golden State Assembly"),
+    ("https://recruiting.paylocity.com/recruiting/jobs/All/06b3cfd5-88b3-498c-847c-9e1687852028/Plasma-Therm-LLC", "CHA Industries"),
+]
 EXPRESS_BOARDS = []  # Agency is handling placements. Keep only the due follow-up.
 
 # Search both regions, retaining the same city and schedule filters.
@@ -549,7 +566,43 @@ NEARBY_EB_RE = re.compile(
     re.I,
 )
 
-# Role inclusion patterns: hybrid mfg forklift/material handling FIRST, entry machining/shop helper SECOND
+# Role inclusion patterns:
+# Tier A: Systems / Automation / Robotics / Mfg-Tech Implementation
+# Tier B: Setup-adjacent Machining / Prototype / Fab / Mold
+# Tier C: Hybrid Mfg Forklift / Material Handling (survival safety net)
+SYSTEMS_AUTO_ROLE_RE = re.compile(
+    r"\b("
+    r"automation\s+(?:technician|tech|specialist|integrat\w*|engineer)|"
+    r"(?:robotics|cobot|mechatronics)\s+(?:technician|tech|integrat\w*|specialist|deployment|field)|"
+    r"manufacturing\s+systems(?:\s+(?:technician|tech|specialist|analyst|engineer|admin\w*))?|"
+    r"(?:erp|mes|shop[\s-]*floor\s+systems?)\s+(?:implementation|specialist|admin\w*|analyst|consultant)|"
+    r"(?:solutions|implementation|deployment|field\s+application|forward[\s-]*deployed|customer\s+solutions)\s+"
+    r"(?:engineer|specialist|technician|tech|architect)|"
+    r"(?:internal\s+tools|ai\s+ops|ai\s+automation|workflow\s+automation|industrial\s+automation|controls\s+tech\w*)"
+    r")\b",
+    re.I,
+)
+SYSTEMS_MFG_CONTEXT_RE = re.compile(
+    r"\b(?:manufactur\w*|machine\s*shop|cnc\b|robotics?|cobot|automation|erp\b|mes\b|"
+    r"industrial|hardware|factory|shop\s*floor|plc\b|mtconnect|opc[\s-]*ua|cad\b|cam\b|"
+    r"tulip|fulcrum|paperless\s+parts|standard\s+bots|samsara|fictiv|formlabs|zipline)\b",
+    re.I,
+)
+SETUP_ADJACENT_RE = re.compile(
+    r"\b(?:set[\s-]*ups?|apprentice\w*|trainee|prototype|r&d|research\s+and\s+development|"
+    r"cam\b|fusion\s*360|mastercam|program(?:ming|mer)|tooling|workholding|fixtur\w*|high[\s-]*mix)\b",
+    re.I,
+)
+REMOTE_US_RE = re.compile(
+    r"\b(?:remote|work\s+from\s+home|anywhere\s+in\s+(?:the\s+)?u\.?s\.?a?)\b",
+    re.I,
+)
+NON_US_REMOTE_RE = re.compile(
+    r"\b(?:uk|united\s+kingdom|canada|europe|emea|apac|latam|india|germany|france|australia|mexico|brazil|japan|singapore)\b",
+    re.I,
+)
+SENIOR_SYS_EXP_RE = re.compile(r"\b(?:[5-9]|1\d)\+?\s*(?:-\s*\d+\s*)?(?:years?|yrs?)\b", re.I)
+
 MFG_HANDLING_ROLE_RE = re.compile(
     r"\b("
     r"forklift|material\s*handl\w*|shipping\s*(?:and|&|/)\s*receiving|production\s*support|"
@@ -816,6 +869,19 @@ NON_REGISTRATION = re.compile(
     re.I | re.M,
 )
 FOUNDATIONAL_ROLES = ("Material Handler", "Operator")
+# Portals that force account creation before submitting an application.
+LOGIN_WALL_URL_RE = re.compile(
+    r"(?:myworkdayjobs\.com|careers\.mizuhosi\.com|successfactors\.|sapsf\.com|"
+    r"taleo\.net|icims\.com|ultipro\.com|ukg\.net|paycomonline\.net|"
+    r"(?:workforcenow|recruiting|myjobs)\.adp\.com|brassring\.com|dayforcehcm\.com)",
+    re.I,
+)
+LOGIN_WALL_HTML_RE = re.compile(
+    r"(?:myworkdayjobs\.com|sapsf\.com|successfactors|j2w\.|taleo\.net|icims\.com|"
+    r"ultipro\.com|paycomonline\.net|dayforcehcm\.com)",
+    re.I,
+)
+
 # Employer-level evidence applies even to a neutral job ad.
 # https://machinalabs.ai/quality and https://www.xometry.com/capabilities/data-protection/
 # https://www.adprecision.com/ advertises ITAR registration and defense work.
@@ -883,8 +949,11 @@ def permitted(item, now):
     if is_weekend(now) and (item.get("phone") or item.get("weekday_only") or item.get("kind") == "warm"):
         return False
     if item.get("kind") == "online":
+        if item.get("source") == "workday" or LOGIN_WALL_URL_RE.search(item.get("url", "")):
+            return False
         location = item.get("location") or item.get("company", "").rsplit("(", 1)[-1].rstrip(")")
-        if not local_job_location(location) or SOUTH_RE.search(item.get("title", "")):
+        allow_remote = item.get("resume") == "Systems" and remote_us_location(location)
+        if not (local_job_location(location) or allow_remote) or (not allow_remote and SOUTH_RE.search(item.get("title", ""))):
             return False
     if item.get("id") == "warm-express" or item.get("source") == "express":
         return False
@@ -1043,8 +1112,14 @@ def learning_duties(body: str) -> tuple[int, list[str]]:
 
 def potential_role(title: str) -> bool:
     return any(pattern.search(title) for pattern in (
-        MFG_HANDLING_ROLE_RE, MACHINING_ROLE_RE, PRODUCTION_SUPPORT_ROLE_RE, SHOP_SUPPORT_ROLE_RE,
+        SYSTEMS_AUTO_ROLE_RE, MFG_HANDLING_ROLE_RE, MACHINING_ROLE_RE, PRODUCTION_SUPPORT_ROLE_RE, SHOP_SUPPORT_ROLE_RE,
     ))
+
+
+def remote_us_location(location: str) -> bool:
+    if not isinstance(location, str):
+        return False
+    return bool(REMOTE_US_RE.search(location)) and not bool(NON_US_REMOTE_RE.search(location))
 
 
 def classify_job(title: str, location: str, company: str, body: str = ""):
@@ -1060,11 +1135,24 @@ def classify_job(title: str, location: str, company: str, body: str = ""):
     if schedule is None:
         return None
 
+    is_systems_auto = bool(SYSTEMS_AUTO_ROLE_RE.search(title))
     in_core = bool(CORE_CITIES_RE.search(location))
-    if (not local_job_location(location) or SOUTH_RE.search(title)
-            or any(SOUTH_RE.search(line) for line in body.splitlines()
-                   if re.match(r"^\s*(?:job location|work location|location|worksite|based in|site)\s*[:–-]", line, re.I))):
-        return None
+    is_remote_us = remote_us_location(location)
+    is_local = local_job_location(location)
+    if is_systems_auto:
+        if not (is_local or is_remote_us):
+            return None
+        if not is_remote_us and SOUTH_RE.search(title):
+            return None
+        if not SYSTEMS_MFG_CONTEXT_RE.search(blob):
+            return None
+        if SENIOR_SYS_EXP_RE.search(f"{title} {body}"):
+            return None
+    else:
+        if (not is_local or SOUTH_RE.search(title)
+                or any(SOUTH_RE.search(line) for line in body.splitlines()
+                       if re.match(r"^\s*(?:job location|work location|location|worksite|based in|site)\s*[:–-]", line, re.I))):
+            return None
 
     is_mfg_handling = bool(MFG_HANDLING_ROLE_RE.search(title))
     is_machining = bool(MACHINING_ROLE_RE.search(title))
@@ -1075,29 +1163,35 @@ def classify_job(title: str, location: str, company: str, body: str = ""):
         shop_support = SHOP_SUPPORT_ROLE_RE.search(title)
         if shop_support and (title.lower() != "operator" or shop_evidence):
             is_machining = True
-    if not (is_mfg_handling or is_machining):
+    if not (is_systems_auto or is_mfg_handling or is_machining):
         return None
     if body and is_spanish_only(body):
         return None
 
+    # Pure CNC Operator postings must show setup/apprentice/prototype/tooling/CAM signals.
+    if is_machining and not is_systems_auto and not is_mfg_handling:
+        if CNC_OPERATOR_ONLY_RE.search(title) or title.lower() == "operator":
+            if not (SETUP_ADJACENT_RE.search(f"{title} {body}") or TRAINING_DUTY_RE.search(body)):
+                return None
+
     # Drop veteran-only machining/laser postings (3+ yrs required)
-    if is_machining and not is_mfg_handling and HIGH_EXP_RE.search(f"{title} {body}"):
+    if is_machining and not is_mfg_handling and not is_systems_auto and HIGH_EXP_RE.search(f"{title} {body}"):
         return None
     if re.search(r"\bcnc programmer\b", title, re.I) and not re.search(r"\b(?:trainee|apprentice)\b", title, re.I):
         return None
 
     # A lift, pallet jack or warehouse title alone says nothing about production.
-    if is_mfg_handling and not is_machining:
+    if is_mfg_handling and not is_machining and not is_systems_auto:
         context = f"{title} {company} {duty_text(body)}"
         if not (MFG_CONTEXT_RE.search(context) or PRODUCTION_SITE_RE.search(context)
                 or SHOP_DUTY_RE.search(duty_text(body))):
             return None
 
-    score = duty_score + (12 if in_core else 6)
-    if MEDTECH_RE.search(blob):
-        score += 8
+    score = duty_score + (12 if (in_core or is_remote_us) else 6)
     if METAL_SERVICE_RE.search(blob):
         score += 6
+    if is_machining and SETUP_ADJACENT_RE.search(f"{title} {body}"):
+        score += 8
 
     # Loading outbound freight is not production staging. Prefer learning to
     # run shop equipment over shipping-only roles even if both use a lift.
@@ -1114,24 +1208,25 @@ def classify_job(title: str, location: str, company: str, body: str = ""):
     elif schedule_text:
         score += 4
 
-    # Priority: Pri A = hybrid mfg forklift / material handling FIRST;
-    # Pri B = entry machining / shop helper / sheet metal / mold SECOND;
-    # Pri C = pure CNC operator (overflow only).
-    if is_mfg_handling:
-        score += 14
+    # Priority:
+    # Pri A = Systems / Automation / Robotics / Mfg-Tech Implementation FIRST;
+    # Pri B = Setup-adjacent Machining / Prototype / Fab / Mold SECOND;
+    # Pri C = Hybrid mfg forklift / material handling (survival safety net / overflow).
+    if is_systems_auto:
+        score += 18
+        resume = "Systems"
+        category = "systems/automation"
+        tier = "A"
+    elif is_machining:
+        score += 12
+        resume = "Machining"
+        category = "machining/setup-adjacent" if SETUP_ADJACENT_RE.search(f"{title} {body}") else "machining/fab/mold"
+        tier = "B"
+    else:
+        score += 8
         resume = "Manufacturing"
         category = "mfg-handling"
-        tier = "A"
-    elif CNC_OPERATOR_ONLY_RE.search(title) or title.lower() == "operator":
-        score += 3
-        resume = "Machining"
-        category = "cnc-operator"
         tier = "C"
-    else:
-        score += 10
-        resume = "Machining"
-        category = "machining/fab/mold"
-        tier = "B"
 
     return {
         "score": score, "resume": resume, "category": category, "tier": tier,
@@ -1182,8 +1277,8 @@ def extract_craigslist_body(post_html: str) -> str:
     return txt.strip()
 
 
-def recent_posting(value, now: dt.datetime) -> bool:
-    """Use the provider's publication date and include postings exactly 29 days old."""
+def recent_posting(value, now: dt.datetime, max_days: int | None = None) -> bool:
+    """Validate provider publication date; enforce max_days only when requested (e.g. Craigslist)."""
     try:
         if isinstance(value, (int, float)):
             posted = dt.datetime.fromtimestamp(value / 1000, PT).date()
@@ -1194,7 +1289,10 @@ def recent_posting(value, now: dt.datetime) -> bool:
             posted = published.astimezone(PT).date() if published.tzinfo else published.date()
     except (TypeError, ValueError, OverflowError, OSError):
         return False
-    return 0 <= (now.astimezone(PT).date() - posted).days <= STALE_DAYS
+    age = (now.astimezone(PT).date() - posted).days
+    if age < 0:
+        return False
+    return True if max_days is None else age <= max_days
 
 
 def online_job(source: str, prefix: str, title: str, loc: str, company: str, url: str, fit: dict) -> dict:
@@ -1409,8 +1507,50 @@ def fetch_express_records(office: str, now: dt.datetime):
         yield record
 
 
+def fetch_paylocity_records(board_url: str, now: dt.datetime):
+    page = _http_text(board_url, timeout=10)
+    match = re.search(r"window\.pageData\s*=\s*(\{.*?\});\s*</script>", page, re.S)
+    if not match:
+        return
+    data = json.loads(match.group(1))
+    for job in data.get("Jobs") or []:
+        title = (job.get("JobTitle") or "").strip()
+        jid = job.get("JobId")
+        if not title or not jid or not potential_role(title):
+            continue
+        if not recent_posting(job.get("PublishedDate"), now):
+            continue
+        loc_info = job.get("JobLocation") or {}
+        loc = ", ".join(filter(None, (loc_info.get("City"), loc_info.get("State")))) or (job.get("LocationName") or "")
+        if not local_job_location(loc):
+            continue
+        detail_url = f"https://recruiting.paylocity.com/Recruiting/Jobs/Details/{jid}"
+        body = ""
+        try:
+            detail_html = _http_text(detail_url, timeout=8)
+            for raw in re.findall(r'<script\b[^>]*type=["\']application/ld\+json["\'][^>]*>(.*?)</script>', detail_html, re.S | re.I):
+                try:
+                    ld = json.loads(raw)
+                except ValueError:
+                    continue
+                if isinstance(ld, dict) and ld.get("@type") == "JobPosting" and ld.get("description"):
+                    body = posting_html_to_text(ld["description"])
+                    break
+        except (OSError, ValueError):
+            pass
+        if not body and job.get("Description"):
+            body = posting_html_to_text(job["Description"])
+        if body:
+            yield title, loc, detail_url, body
+
+
 def fetch_added_board(source: str, prefix: str, board: str, company: str, now: dt.datetime):
-    reader = {"workday": fetch_workday_records, "bamboohr": fetch_bamboohr_records, "express": fetch_express_records}[source]
+    reader = {
+        "workday": fetch_workday_records,
+        "bamboohr": fetch_bamboohr_records,
+        "paylocity": fetch_paylocity_records,
+        "express": fetch_express_records,
+    }[source]
     records = []
     error = None
     try:
@@ -1429,7 +1569,7 @@ def fetch_online_jobs(now_dt: dt.datetime, source_stats: dict | None = None, ext
         return {**(extra_boards or {}).get(source, {}), **dict(defaults)}.items()
 
     stats = source_stats if source_stats is not None else {}
-    for key in ("greenhouse", "lever", "ashby", "craigslist", "workday", "bamboohr", "express"):
+    for key in ("greenhouse", "lever", "ashby", "craigslist", "workday", "bamboohr", "paylocity", "express"):
         stats[key] = {"ok": 0, "err": 0, "hits": 0}
 
     def _add(item: dict, src: str):
@@ -1512,7 +1652,7 @@ def fetch_online_jobs(now_dt: dt.datetime, source_stats: dict | None = None, ext
         date = re.search(r'"datePosted"\s*:\s*"([^"]+)"', page)
         if not date:
             date = re.search(r'<time\b[^>]*\bdatetime="([^"]+)"', page)
-        if not date or not recent_posting(date[1], now_dt):
+        if not date or not recent_posting(date[1], now_dt, max_days=STALE_DAYS):
             return ""
         cl_dates[post_url] = dt.datetime.fromisoformat(date[1].replace("Z", "+00:00")).timestamp()
         return extract_craigslist_body(page)
@@ -1529,9 +1669,9 @@ def fetch_online_jobs(now_dt: dt.datetime, source_stats: dict | None = None, ext
             continue
 
     added_boards = [
-        ("workday", "wd-", board, company, now_dt) for board, company in boards("workday", WORKDAY_BOARDS)
-    ] + [
         ("bamboohr", "bh-", board, company, now_dt) for board, company in boards("bamboohr", BAMBOOHR_BOARDS)
+    ] + [
+        ("paylocity", "pl-", board, company, now_dt) for board, company in boards("paylocity", PAYLOCITY_BOARDS)
     ] + [
         ("express", "ex-", board, company, now_dt) for board, company in EXPRESS_BOARDS
     ]
@@ -1600,7 +1740,9 @@ def _item_tier(item: dict) -> str:
     t = item.get("tier")
     if t in ("A", "B", "C"):
         return t
-    return "A" if item.get("resume") == "Manufacturing" else "B"
+    if item.get("resume") == "Systems":
+        return "A"
+    return "B" if item.get("resume") == "Machining" else "C"
 
 
 def _interleave_ab_then_c(items: list[dict]) -> list[dict]:
@@ -1745,19 +1887,15 @@ def select_daily_items(
         job["id"] in tracked and tracked[job["id"]].get("status") != "snoozed",
         bool(job.get("invited")), -job.get("score", 0),
         previous.get(job["id"], {}).get("first_seen", now_dt.date().isoformat())))
-    invited_count = 0
     featured_employers = set()
     for job in eligible_online:
         if len(selected) >= MAX_ITEMS:
             break
-        if job.get("invited") and invited_count >= 2:
-            continue
         employer = (job.get("employer") or "").casefold()
         if employer and employer in featured_employers and not is_foundational(job):
             continue
         if can_add(job) and not any(same_cl_post(job, other) for other in selected):
             add_item(job)
-            invited_count += int(bool(job.get("invited")))
             if employer:
                 featured_employers.add(employer)
 

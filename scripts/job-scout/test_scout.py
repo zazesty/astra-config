@@ -52,11 +52,22 @@ check("metal service center forklift Hayward INCLUDED -> Manufacturing",
       (scout.classify_job("Warehouse Forklift Operator", "Hayward, CA", "Bay Metal Service Center") or {}).get("resume") == "Manufacturing")
 check("Fremont core city included",
       scout.classify_job("Material Handler / Forklift", "Fremont, CA", "MedTech Manufacturing") is not None)
-fork_score = (scout.classify_job("Forklift / Material Handler", "Hayward, CA", "Bay Metal Fabrication") or {}).get("score", 0)
-helper_score = (scout.classify_job("Machine Shop Helper", "Hayward, CA", "Bay Metal Fabrication") or {}).get("score", 0)
-cnc_op_score = (scout.classify_job("CNC Operator", "Hayward, CA", "Bay Metal Fabrication") or {}).get("score", 0)
-check("priority: forklift/material handling > shop helper > CNC operator",
-      fork_score > helper_score > cnc_op_score > 0)
+sys_fit = scout.classify_job("Manufacturing Systems Specialist", "Remote - US", "Fulcrum", "Configure ERP/MES workflows and shop-floor automations for CNC job shops.")
+setup_cnc_fit = scout.classify_job("CNC Operator", "Hayward, CA", "Bay Metal Fabrication", "Assist with CNC mill setups, workholding fixtures, and tooling changes.")
+helper_fit = scout.classify_job("Machine Shop Helper", "Hayward, CA", "Bay Metal Fabrication")
+fork_fit = scout.classify_job("Forklift / Material Handler", "Hayward, CA", "Bay Metal Fabrication")
+check("priority: systems/automation (A) > setup-adjacent machining (B) > forklift/handling (C)",
+      sys_fit is not None and sys_fit["tier"] == "A" and sys_fit["resume"] == "Systems"
+      and setup_cnc_fit is not None and setup_cnc_fit["tier"] == "B" and setup_cnc_fit["resume"] == "Machining"
+      and helper_fit is not None and helper_fit["tier"] == "B"
+      and fork_fit is not None and fork_fit["tier"] == "C"
+      and sys_fit["score"] > fork_fit["score"] > 0)
+check("pure button-pushing CNC operator without setup/training signals is dropped",
+      scout.classify_job("CNC Operator", "Hayward, CA", "Bay Metal Fabrication", "Load parts, press cycle start, deburr.") is None)
+check("remote non-US systems role excluded",
+      scout.classify_job("Implementation Specialist", "Remote - Europe", "Tulip", "Deploy MES workflows for manufacturing.") is None)
+check("non-manufacturing solutions role excluded",
+      scout.classify_job("Solutions Engineer", "Remote - US", "AdTech Co", "Help marketing teams optimize ad spend.") is None)
 check("CMM / QC inspector excluded",
       scout.classify_job("CMM Quality Control Inspector", "Hayward, CA", "MedCo") is None)
 check("electro-mechanical assembly excluded",
@@ -108,8 +119,10 @@ check("implicit 6 PM and afternoon-to-midnight finishes stay excluded",
       and scout.day_schedule("Material Handler", "Schedule: 3:30 PM to 12:10 AM") is None)
 
 dated_today = scout.now_pt("2026-12-12")
-check("postings exactly 29 days old are eligible and day 30 is excluded",
-      scout.recent_posting("2026-11-13", dated_today) and not scout.recent_posting("2026-11-12", dated_today))
+check("ATS postings have no age cap while optional max_days enforces 29-day window",
+      scout.recent_posting("2026-09-21", dated_today)
+      and scout.recent_posting("2026-11-13", dated_today, max_days=29)
+      and not scout.recent_posting("2026-11-12", dated_today, max_days=29))
 check("postings with missing dates are unverified",
       not scout.recent_posting(None, dated_today))
 hybrid_body = (
@@ -119,8 +132,8 @@ hybrid_body = (
 )
 hybrid_fit = scout.classify_job("Stockroom Clerk", "Hayward", "Bay Fab", hybrid_body)
 generic_fit = scout.classify_job("Material Handler", "Hayward", "Bay Metal Fabrication", "Count boxes. Forklift certification preferred.")
-check("stockroom title qualifies when duties are in production",
-      hybrid_fit is not None and hybrid_fit["tier"] == "A")
+check("stockroom title qualifies when duties are in production (Tier C safety net)",
+      hybrid_fit is not None and hybrid_fit["tier"] == "C")
 check("hybrid lift and shop-floor duties outrank a certification mention",
       hybrid_fit["score"] > generic_fit["score"] and generic_fit["duty_score"] == 0)
 check("qualifications do not claim machine tool experience as an actual duty",
@@ -305,7 +318,7 @@ with patch.object(scout, "_http_text", side_effect=["We serve the military.", "W
     flags = [scout.advertises_defense("Flex") for _ in range(3)]
 check("company claims count, missing evidence does not", flags == [True, False, False])
 check("company defense marketing excludes neutral posting", not scout.permitted({**fake_online[0], "defense_marketing": True}, fri))
-direct_body = "Run CNC mills.\nWe are not ITAR-registered."
+direct_body = "Run CNC mills and assist with setups.\nWe are not ITAR-registered."
 fit = scout.classify_job("Operator", "Fremont", "Example", direct_body)
 live = scout.online_job("ashby", "ab-", "Operator", "Fremont", "Example", "https://example.test/job", fit)
 check("direct employer explicit non-registration accepted", scout.permitted(live, scout.now_pt()))
@@ -317,7 +330,9 @@ clerk = scout.classify_job("Shipping and Receiving Clerk", "Fremont", "Machine S
 operator = scout.classify_job("Operator", "Fremont", "Machine Shop",
     "Run CNC mills. Inspect parts. Learn setups and tooling alongside machinists.")
 handler = scout.classify_job("Material Handler", "Fremont", "Machine Shop", hybrid_body)
-check("hybrid production and trained operator outrank dock shipping", handler["score"] > operator["score"] > clerk["score"])
+check("setup-adjacent operator and hybrid handler outrank dock shipping",
+      operator["score"] > clerk["score"] and handler["score"] > clerk["score"]
+      and operator["tier"] == "B" and handler["tier"] == "C")
 check("standing cap is seven", scout.MAX_ITEMS == 7)
 check("South Bay manufacturing searched", "sby/mnu" in dict(scout.CRAIGSLIST_BOARDS))
 ads = [{**fake_online[i], "url": f"https://www.craigslist.org/view/d/santa-clara-deburr/{i}",
@@ -506,8 +521,14 @@ check("new leads outrank repeats and yesterday stays off", [j["id"] for j in
 check("inventory omits sent, blocked and invitation items",
       list(scout.reserve_for(fake_online[:2]+[{**fake_online[2],"invited":True},
             {**fake_online[3],"location":"Santa Clara"}], recent, sat)) == ["job-1"])
-check("standing invitations capped at two",
-      len(scout.select_daily_items([{**j,"invited":True} for j in fake_online], empty_state,sat,setup_tasks=[]))==2)
+check("standing invitations are not capped at two",
+      len(scout.select_daily_items([{**j,"invited":True} for j in fake_online], empty_state,sat,setup_tasks=[]))==min(len(fake_online), scout.MAX_ITEMS))
+check("login-wall portals are blocked by permitted()",
+      not scout.permitted({**fake_online[0], "source": "workday", "url": "https://synnex.wd5.myworkdayjobs.com/hyvecareers/job/1"}, sat)
+      and not scout.permitted({**fake_online[0], "url": "https://careers.mizuhosi.com/job/Union-City-Material-Handler-CA-94587/1423762100/"}, sat)
+      and not scout.permitted({**fake_online[0], "url": "https://acme.taleo.net/careersection/job/1"}, sat)
+      and not scout.permitted({**fake_online[0], "url": "https://careers-acme.icims.com/jobs/1"}, sat)
+      and scout.permitted({**fake_online[0], "url": "https://boards.greenhouse.io/acme/jobs/1"}, sat))
 check("explicit intake only", not list(discovery.intake(scout,discovery.EFCO,"Contact us",sat)))
 check("walk-ins and phone calls remain hidden on weekends",
       not scout.permitted({"id":"setup-other","kind":"setup","phone":"555"},sat))
@@ -518,19 +539,37 @@ check("directory extracts official site", list(discovery.directory_page(
       "Fremont", "directory"))[0]["site"]=="https://example.com")
 boards = discovery.linked_boards([{"name":"Example","info":{"boards":[
     "https://example.bamboohr.com/jobs/","https://jobs.ashbyhq.com/Example",
+    "https://boards.greenhouse.io/embed/job_board/js?for=silananotechnologies",
+    "https://recruiting.paylocity.com/recruiting/jobs/All/0826371d-4874-445c-9ec6-e5d359f4b3d7/Golden-State-Assembly-LLC",
     "https://test.wd2.myworkdayjobs.com/en-US/Example", "https://example.org/unknown/"]}}])
-check("recognized careers platforms become searchable",
+check("recognized zero-login careers platforms become searchable and workday is skipped",
       "example" in boards["bamboohr"] and "Example" in boards["ashby"]
-      and "https://test.wd2.myworkdayjobs.com/wday/cxs/test/Example" in boards["workday"])
+      and "silananotechnologies" in boards["greenhouse"]
+      and any("Golden-State-Assembly-LLC" in k for k in boards["paylocity"])
+      and "workday" not in boards)
+check("direct HR email careers page produces zero-login invited action",
+      len(discovery.email_intake(scout, "Applied Ceramics", "Fremont", "https://www.appliedceramics.net/about/careers/",
+                                 '<html><body>Apply now! Send resume to <a href="mailto:hr@apceramics.com">hr@apceramics.com</a></body></html>')) == 1
+      and not discovery.email_intake(scout, "Defense Co", "Fremont", "https://defense.example/careers",
+                                     '<html><body>ITAR-registered. Send resume to <a href="mailto:hr@defense.example">hr</a></body></html>'))
+pl_list = '<script>window.pageData = ' + json.dumps({"Jobs": [
+    {"JobId": 123, "JobTitle": "Production Worker", "PublishedDate": "2026-12-01T10:00:00-06:00",
+     "JobLocation": {"City": "Hayward", "State": "CA"}}
+]}) + ';</script>'
+pl_detail = '<script type="application/ld+json">' + json.dumps({"@type": "JobPosting", "description": english_body}) + '</script>'
+with patch.object(scout, "_http_text", side_effect=[pl_list, pl_detail]):
+    pl_recs = list(scout.fetch_paylocity_records("https://recruiting.paylocity.com/recruiting/jobs/All/abc/Test", sat))
+check("Paylocity extractor parses window.pageData and detail JSON-LD",
+      len(pl_recs) == 1 and pl_recs[0][0] == "Production Worker" and "Details/123" in pl_recs[0][2])
 def vacancy(city, date, text):
     item = {"@type":"JobPosting", "datePosted":date, "title":"Material Handler",
             "jobLocation":{"address":{"addressLocality":city,"addressRegion":"CA"}}, "description":text}
     markup = '<script type="application/ld+json">' + json.dumps(item) + '</script>'
     return list(discovery.postings(scout,"Example","https://example.org/jobs/1",markup,sat))
-check("employer postings require a recent date, local site and qualified duties",
+check("employer postings require a valid date, local site and qualified duties",
       len(vacancy("Newark","2026-12-11",english_body)) == 1
       and not vacancy("Milpitas","2026-12-11",english_body)
-      and not vacancy("Hayward","2026-10-01",english_body)
+      and len(vacancy("Hayward","2026-10-01",english_body)) == 1
       and not vacancy("Hayward","2026-12-11",english_body + " ITAR"))
 
 # Exercise weekly refresh, daily batch rotation and public-source failures offline.
