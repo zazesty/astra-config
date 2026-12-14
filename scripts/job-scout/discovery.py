@@ -93,7 +93,7 @@ class Links(HTMLParser):
         self.feed(markup)
 
     def handle_starttag(self, tag, attrs):
-        if tag not in ("a", "iframe"):
+        if tag not in ("a", "iframe", "script"):
             return
         attrs = dict(attrs)
         dest = attrs.get("href" if tag == "a" else "src")
@@ -114,8 +114,10 @@ class Links(HTMLParser):
             self.active = None
 
 
-CAREER = re.compile(r"\b(?:careers?|jobs?|employment|opportunities|open positions|join (?:our team|us)|work with us)\b", re.I)
-ATS = re.compile(r"^https://(?:(?:job-)?boards.greenhouse.io|jobs.lever.co|jobs.ashbyhq.com|[\w-]+.bamboohr.com|[\w.-]+.myworkdayjobs.com)/",re.I)
+CAREER = re.compile(r"\b(?:careers?|jobs?|employment|opportunities|open positions|join (?:our team|us)|work (?:with|for) us|hiring|apply now)\b", re.I)
+ATS = re.compile(r"^https://(?:(?:job-)?boards\.greenhouse\.io|jobs\.lever\.co|jobs\.ashbyhq\.com|[\w-]+\.bamboohr\.com|recruiting\.paylocity\.com/recruiting/jobs/All)/", re.I)
+HR_MAILTO = re.compile(r"mailto:((?:hr|jobs|careers?|employment|recruiting|apply|talent)@[a-z0-9.-]+\.[a-z]{2,})", re.I)
+HIRING_TEXT = re.compile(r"\b(?:resume|résumé|apply|openings?|positions?|hiring|opportunities)\b", re.I)
 
 
 def careers(home, markup):
@@ -197,6 +199,8 @@ def microdata(markup):
 
 
 def postings(scout, name, address, markup, now):
+    if scout.LOGIN_WALL_URL_RE.search(address) or scout.LOGIN_WALL_HTML_RE.search(markup):
+        return
     for item in list(structured(markup)) or list(microdata(markup)):
         title = item.get("title", "").strip()
         if not scout.potential_role(title) or not scout.recent_posting(item.get("datePosted"), now):
@@ -247,13 +251,47 @@ def aggregator_names(scout, markup):
             yield key(org["name"])
 
 
+def email_intake(scout, name, city, address, markup):
+    """Turn a zero-login East Bay shop careers page with an explicit HR email into an invited action."""
+    if scout.LOGIN_WALL_URL_RE.search(address) or scout.LOGIN_WALL_HTML_RE.search(markup):
+        return []
+    text = " ".join(visible(scout, markup).split())
+    if scout.DEFENSE_MARKETING.search(text) or not HIRING_TEXT.search(text):
+        return []
+    m = HR_MAILTO.search(markup)
+    if not m:
+        return []
+    email = m.group(1)
+    if not scout.local_job_location(f"{city}, CA"):
+        return []
+    if address in (MOSS, EFCO, QUARTZ):
+        return []
+    action = (f"Zero-login direct email ({email}). Send your manufacturing/machining résumé "
+              f"and ask about 1st-shift production, material handling, or shop openings.")
+    return [{
+        "kind": "online", "source": "intake", "invited": True,
+        "id": "intake-" + hashlib.sha1(address.encode()).hexdigest()[:12],
+        "title": "Direct HR email application",
+        "location": f"{city}, CA",
+        "company": f"{name} ({city}, CA)",
+        "employer": name,
+        "url": address,
+        "action": action,
+        "est_min": 6,
+        "resume": "Manufacturing",
+        "score": 28,
+    }]
+
+
 def employer_scan(scout, record, now, get):
     home, raw = get(record["site"])
     if scout.DEFENSE_MARKETING.search(visible(scout, raw)):
         return {"excluded": True}, []
+    home_links = Links(home, raw).links
     link = careers(home, raw)
-    if not link or url.urlsplit(link).hostname in ("www.linkedin.com", "www.indeed.com", "archive.org"):
-        return {}, []
+    if not link or url.urlsplit(link).hostname in ("www.linkedin.com", "www.indeed.com", "archive.org") or scout.LOGIN_WALL_URL_RE.search(link):
+        boards = list(dict.fromkeys(k for k in home_links if ATS.match(k)))[:3]
+        return ({"boards": boards} if boards else {}), []
     page, markup = get(link)
     if scout.DEFENSE_MARKETING.search(visible(scout, markup)):
         return {"excluded": True}, []
@@ -268,8 +306,10 @@ def employer_scan(scout, record, now, get):
             jobs.extend(postings(scout, record["name"], address, detail, now))
         except (OSError, ValueError, AttributeError, TypeError):
             continue
-    return {"careers": page, "boards": list(dict.fromkeys(
-        k for k in [page, *links] if ATS.match(k)))[:3]}, jobs
+    boards = list(dict.fromkeys(k for k in [page, *links, *home_links] if ATS.match(k)))[:3]
+    if not jobs and not boards:
+        jobs.extend(email_intake(scout, record["name"], record.get("city", ""), page, markup))
+    return {"careers": page, "boards": boards}, jobs
 
 
 def save(path, data):
@@ -340,24 +380,15 @@ def discover(scout, now, stats, low=True, persist=True, get=public_page):
     if persist and rows:
         db["employers"] = rows
         save(path, db)
-    for page in (MIZUHO, MOSS, EFCO, QUARTZ):
+    for page in (MOSS, EFCO, QUARTZ):
         counter = stats.setdefault("local_careers", {"ok":0,"err":0,"hits":0})
         try:
             address, markup = get(page)
             if url.urlsplit(address).hostname != url.urlsplit(page).hostname:
                 raise ValueError("changed destination")
-            if page == MIZUHO:
-                for link, label in Links(address, markup).links.items():
-                    if link.startswith("https://careers.mizuhosi.com/job/") and scout.potential_role(label):
-                        dest, detail = get(link)
-                        for job in postings(scout,"Mizuho OSI",dest,detail,now):
-                            if not any(key(x["employer"]) == key(job["employer"]) and x["title"] == job["title"] for x in jobs):
-                                jobs.append(job)
-                                counter["hits"] += 1
-            else:
-                for job in intake(scout,page,markup,now):
-                    jobs.append(job)
-                    counter["hits"] += 1
+            for job in intake(scout,page,markup,now):
+                jobs.append(job)
+                counter["hits"] += 1
             counter["ok"] += 1
         except (OSError, ValueError, AttributeError, TypeError, KeyError):
             counter["err"] += 1
@@ -365,29 +396,33 @@ def discover(scout, now, stats, low=True, persist=True, get=public_page):
 
 
 def linked_boards(rows):
-    """Take board identifiers only from employer-linked ATS domains we support."""
-    result = {src: {} for src in ("greenhouse","ashby","lever","bamboohr","workday")}
+    """Take board identifiers only from zero-login employer-linked ATS domains we support."""
+    result = {src: {} for src in ("greenhouse","ashby","lever","bamboohr","paylocity")}
     for row in rows:
         for link in row.get("info", {}).get("boards", []):
             parts = url.urlsplit(link)
             host = parts.hostname or ""
             path = parts.path.strip("/").split("/")
             slug = url.unquote(path[0])
-            if not re.fullmatch(r"[A-Za-z0-9_ .-]{1,80}", slug):
-                continue
             if host in ("job-boards.greenhouse.io","boards.greenhouse.io"):
+                if slug == "embed":
+                    qs = dict(url.parse_qsl(parts.query))
+                    slug = qs.get("for", "")
+                if not re.fullmatch(r"[A-Za-z0-9_ .-]{1,80}", slug):
+                    continue
                 src = "greenhouse"
             elif host == "jobs.ashbyhq.com":
+                if not re.fullmatch(r"[A-Za-z0-9_ .-]{1,80}", slug):
+                    continue
                 src = "ashby"
             elif host == "jobs.lever.co":
+                if not re.fullmatch(r"[A-Za-z0-9_ .-]{1,80}", slug):
+                    continue
                 src = "lever"
             elif re.fullmatch(r"[\w-]+\.bamboohr\.com",host):
                 src, slug = "bamboohr", host.split(".")[0]
-            elif re.fullmatch(r"[\w-]+\.wd\d+\.myworkdayjobs\.com",host):
-                site = path[1] if slug == "en-US" and len(path)>1 else slug
-                if not re.fullmatch(r"[\w-]+",site):
-                    continue
-                src, slug = "workday", f"https://{host}/wday/cxs/{host.split('.')[0]}/{site}"
+            elif host == "recruiting.paylocity.com" and parts.path.lower().startswith("/recruiting/jobs/all/"):
+                src, slug = "paylocity", f"https://{host}{parts.path}"
             else:
                 continue
             result[src].setdefault(slug, row["name"])

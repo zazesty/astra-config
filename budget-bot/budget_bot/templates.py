@@ -237,7 +237,11 @@ def pace_body(
             f"Spend pace is near allotted. "
             f"Committed {committed} versus {allotted} allotted.\n"
         )
-    return pace_action(snap) + "\n"
+    lines = [pace_action(snap)]
+    disc = discretionary_pace_line(snap)
+    if disc:
+        lines.append(f"{disc}.")
+    return "\n".join(lines) + "\n"
 
 
 def cash_vs_bills_line(
@@ -300,6 +304,14 @@ def cash_short_body(
     return f"{line} {tail}\n" if line else ""
 
 
+def discretionary_pace_line(snap: BudgetSnapshot) -> str:
+    """Second pace line excluding lumpy reserve shocks (steady-state reserve accrual)."""
+    disc = getattr(snap, "discretionary_days_off_pace", None)
+    if disc is None:
+        return ""
+    return f"Discretionary: {_days_off_from_raw(float(disc))}"
+
+
 def budget_status_text(
     calendar_snap: BudgetSnapshot,
     rolling_snap: BudgetSnapshot,
@@ -309,13 +321,16 @@ def budget_status_text(
     cash_piles: list[tuple[str | None, int, int]] | None = None,
     amount_asks: list[dict[str, Any]] | None = None,
 ) -> str:
-    """One rolling pace sentence. Photon and Pushover both use this count.
+    """Rolling pace sentence, plus discretionary pace when reserves are configured.
 
     Optional cash-vs-bills lines follow when unpaid dues are in the canned horizon.
     A subscription that jumped past the larger of $10 or 10% adds one ask line. No push.
     """
     del calendar_snap
     lines = [pace_action(rolling_snap).rstrip(".")]
+    disc = discretionary_pace_line(rolling_snap)
+    if disc:
+        lines.append(disc)
     extra = cash_vs_bills_line(cash_cents, upcoming_bills_cents)
     if extra:
         lines.append(extra)
@@ -348,6 +363,19 @@ def xai_month_body(month_label: str, total_cents: int, limit_cents: int) -> str:
     return (
         f"{month_label} xAI is {money_dollars(total_cents)}, "
         f"over {money_dollars(limit_cents)}.\n"
+    )
+
+
+def savings_drain_subject(month_label: str, withdrawn_cents: int) -> str:
+    return f"Budget Bot: {month_label} savings withdrawals {money_dollars(withdrawn_cents)}"
+
+
+def savings_drain_body(
+    month_label: str, withdrawn_cents: int, budget_cents: int
+) -> str:
+    return (
+        f"{month_label} net savings withdrawals hit {money_dollars(withdrawn_cents)}, "
+        f"over your {money_dollars(budget_cents)} monthly budget.\n"
     )
 
 

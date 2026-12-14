@@ -13,10 +13,12 @@ cannot establish a position's worksite. Check title, location and the full
 posting. Reject affirmative defense and ITAR signals. Leave Express sourcing off.
 
 Cold outreach and walk-ins remain disabled until the operator reopens them.
-Warm recruiter follow-ups are weekday actions. Explicit application forms
-and employer invitations can be used on weekends. Never submit on the user's
-behalf. Show up to two invitations per digest. Undated invitations are separate
-from advertised vacancies, which need a verified posting date within 29 days.
+Warm recruiter follow-ups are weekday actions. Explicit zero-login application
+forms and employer invitations can be used on weekends (no login-wall portals
+such as Workday, SuccessFactors, Taleo, or iCIMS). Never submit on the user's
+behalf. Undated invitations rank after advertised vacancies (ATS/employer boards have
+no age cap; Craigslist keeps a 29-day window) and are uncapped within the
+seven-item digest limit.
 Unfinished online leads wait three days and rank below new leads. Done,
 Skipped and active snoozes stay out.
 

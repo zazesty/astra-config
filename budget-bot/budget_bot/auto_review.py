@@ -343,6 +343,18 @@ def rule_review(t: Transaction) -> ReviewResult:
 
     _maybe_refresh_merchant(t)
     blob = _blob(t)
+    # Dec 2026 $91 PayPal insurance reimbursement — nets spend (not Income/Transfer).
+    if (
+        (t.institution or "").lower() == "paypal"
+        and t.amount_cents == -9100
+        and "2026-12-10" <= (t.date or "") <= "2026-12-20"
+        and not re.search(r"ALLIANT|TRANSFER FROM BANK|ADD FUNDS", blob, re.I)
+    ):
+        t.transfer = False
+        t.excluded = False
+        return ReviewResult(
+            "Insurance", 0.95, "auto_accepted", "owner:paypal_insurance_refund_91"
+        )
     if t.transfer or t.excluded:
         return ReviewResult("Transfer", 0.99, "excluded", "flagged_transfer_or_excluded")
 
@@ -558,8 +570,12 @@ def apply_review(
         elif r.confidence >= auto_threshold and r.review_status == "auto_accepted":
             status = "auto_accepted"
             t.category = r.category
-            # repair prior false transfer tags on debit purchases (not import twins)
-            if debit_purchase and t.transfer and r.category != "Transfer":
+            # repair prior false transfer tags on debit purchases or explicit owner spend pins
+            if (
+                (debit_purchase or r.reason.startswith("owner:"))
+                and r.category != "Transfer"
+                and (t.transfer or t.excluded)
+            ):
                 t.transfer = False
                 if not is_import_institution(t.institution):
                     t.excluded = False

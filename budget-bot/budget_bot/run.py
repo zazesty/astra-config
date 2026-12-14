@@ -16,6 +16,7 @@ from .rules import (
     budget_alerts,
     detect_anomalies,
     detect_calfresh_irt,
+    detect_savings_drain,
     detect_xai_month,
     eom_leftover_event,
     evaluate_budget,
@@ -128,6 +129,21 @@ def cmd_notifications(args: argparse.Namespace) -> int:
                 print(f"  {line}")
         print()
     return 0
+
+
+@ruling_snapshot()
+def cmd_recovery_coach(args: argparse.Namespace) -> int:
+    """Morning recovery coaching buzz via Photon when discretionary pace > 0."""
+    from .recovery import run_recovery_coach
+
+    as_of = date.fromisoformat(args.as_of) if getattr(args, "as_of", None) else None
+    res = run_recovery_coach(
+        as_of=as_of,
+        dry_run=bool(getattr(args, "dry_run", False)),
+        force=bool(getattr(args, "force", False)),
+    )
+    print(json.dumps(res, indent=2, sort_keys=True))
+    return 1 if res.get("status") == "send_failed" else 0
 
 
 @ruling_snapshot()
@@ -1020,12 +1036,14 @@ def cmd_watch(args: argparse.Namespace) -> int:
     anomalies = detect_anomalies(all_tx, cfg, as_of=as_of)
     xai_month = detect_xai_month(all_tx, cfg, as_of=as_of)
     calfresh_irt = detect_calfresh_irt(all_tx, cfg, as_of=as_of)
+    savings_drain = detect_savings_drain(all_tx, cfg, as_of=as_of, balances=load_balances())
     coaching_anomalies = bool(cfg.get("coaching_anomalies", True))
     flags = list(balerts)
     if coaching_anomalies:
         flags.extend(anomalies)
     flags.extend(xai_month)
     flags.extend(calfresh_irt)
+    flags.extend(savings_drain)
 
     results = send_alerts(flags, dry_run=dry_run)
     if not args.fixture:
@@ -1328,6 +1346,15 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--dry-run", action="store_true", help="Print the body. Does not email or mark sent")
     s.add_argument("--no-llm", action="store_true", help="Skip OpenRouter LLM call; use deterministic rules")
     s.set_defaults(func=cmd_cull_review)
+
+    s = sub.add_parser(
+        "recovery-coach",
+        help="Send 10am PT Photon recovery buzz when discretionary pace > 0",
+    )
+    s.add_argument("--as-of", default=None, help="YYYY-MM-DD (default: today PT)")
+    s.add_argument("--dry-run", action="store_true", help="Print JSON only, do not send or save state")
+    s.add_argument("--force", action="store_true", help="Ignore daily dedup")
+    s.set_defaults(func=cmd_recovery_coach)
 
     s = sub.add_parser("watch", help="Full watch cycle (default dry-run notify)")
     s.add_argument("--fixture", default=None)

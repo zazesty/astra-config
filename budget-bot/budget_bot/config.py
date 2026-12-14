@@ -87,7 +87,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "soft_pace_frac": 0.90,
     # Firm (pri 1) at 1–4 rolling days ahead. Loud (pri 2) at this many.
     "pace_loud_days": 5,
-    "rolling_past_days": 21,
+    # Tapered rolling window: today + 14d back @ 100%, 14d further @ 50%, 7d ahead
+    # (effective elapsed = 15 + 14*0.5 = 22 days; effective period = 29 days).
+    "rolling_past_days": 14,
+    "rolling_half_past_days": 14,
+    "rolling_half_weight": 0.5,
     # Includes today, so 8 means 7 days strictly ahead.
     "rolling_future_days": 8,
     "pace_warn_ratio": 1.0,
@@ -97,6 +101,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # PINNED 2026-08-02: no daily digests
     "digest_enabled": False,
     "coaching_anomalies": True,
+    # Alert once/month if net savings withdrawals surpass the monthly budget.
+    "savings_drain_enabled": True,
     # xAI card posts in the calendar month. One review the first time the
     # total is over this many cents. A ~$30 plan post on day 28–31 counts
     # in the next month. Prepaid balance is not a trigger.

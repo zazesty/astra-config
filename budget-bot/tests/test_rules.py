@@ -20,6 +20,7 @@ from budget_bot.rules import (
     budget_alerts,
     counts_as_spend,
     detect_anomalies,
+    detect_savings_drain,
     detect_xai_month,
     effective_bills_reserve_cents,
     eom_leftover_event,
@@ -115,12 +116,148 @@ class TestBudget(unittest.TestCase):
         self.assertIn(snap.risk, ("ok", "warn", "breach"))
         self.assertEqual(snap.period_kind, "calendar")
 
-    def test_rolling_period_bounds_21_plus_7(self):
+    def test_rolling_period_bounds_taper_14_14_7(self):
         start, end, days_in, days_elapsed = period_bounds_rolling(date(2026, 8, 15))
-        self.assertEqual(days_in, 29)  # 21 back + today + 7 ahead
+        # 14 back + today @ 100% (15) + 14 further @ 50% (7) = 22 effective elapsed, + 7 ahead = 29
+        self.assertEqual(days_in, 29)
         self.assertEqual(days_elapsed, 22)
-        self.assertEqual(start, date(2026, 7, 25))
-        self.assertEqual(end, date(2026, 8, 22))
+        self.assertEqual(start, date(2026, 7, 18))  # 28 days back
+        self.assertEqual(end, date(2026, 8, 22))  # 7 days ahead
+
+    def test_rolling_taper_weights_spend_annual_and_reserves(self):
+        cfg = {
+            **self.cfg,
+            "hardcap_cents": 124_000,  # $40/day in a 31-day month
+            "bills": [
+                {
+                    "name": "Annual Club",
+                    "annual_cents": 12_000,
+                    "cadence": "annual",
+                    "match": r"ANNUAL CLUB",
+                    "day_of_month": 2,
+                    "month": 12,
+                }
+            ],
+            "reserves": [
+                {
+                    "id": "taxes",
+                    "name": "Taxes",
+                    "monthly_cents": 5_000,
+                    "initial_cents": 40_000,
+                    "start_month": "2026-12",
+                    "match": r"IRS",
+                }
+            ],
+        }
+        as_of = date(2026, 12, 20)
+        txns = [
+            # Day 0 (full band @ 100%): +$100
+            Transaction(id="t-full", date="2026-12-20", amount_cents=10_000, name="Groceries"),
+            # Day 14 (edge of full band @ 100%): +$100
+            Transaction(id="t-edge-full", date="2026-12-06", amount_cents=10_000, name="Fuel"),
+            # Day 15 (edge of half band @ 50%): $200 -> $100
+            Transaction(id="t-edge-half", date="2026-12-05", amount_cents=20_000, name="Shop"),
+            # Day 28 (oldest half band @ 50%): $100 -> $50
+            Transaction(id="t-old-half", date="2026-11-22", amount_cents=10_000, name="OldShop"),
+            # Day 29 (outside window @ 0%): $500 -> $0
+            Transaction(id="t-out", date="2026-11-21", amount_cents=50_000, name="TooOld"),
+            # Annual bill in half band (day 18): 1/12 of $120 = $10, @ 50% -> $5
+            Transaction(id="t-ann", date="2026-12-02", amount_cents=12_000, name="Annual Club"),
+            # Reserve spend in half band (day 18): $450 - $400 prior offset = $50, @ 50% -> $25
+            Transaction(id="t-res", date="2026-12-02", amount_cents=45_000, name="IRS"),
+        ]
+        snap = evaluate_budget(txns, cfg, as_of=as_of, period_kind="rolling_30d")
+        # Full band net: 10_000 + 10_000 = 20_000
+        # Half band net: (20_000 + 10_000 + 1_000 + 5_000) * 0.5 = 18_000
+        # Total weighted spend = 38_000; weighted reserve offset = 40_000 * 0.5 = 20_000
+        self.assertEqual(snap.days_elapsed, 22)
+        self.assertEqual(snap.days_in_period, 29)
+        self.assertEqual(snap.spend_to_date, 38_000)
+        self.assertEqual(snap.reserves_offset_cents, 20_000)
+        # Daily = $40/day, bills = 0 (annual posted this month), committed = $380 = 9.5d -> 9.5 - 22 = -12.5d
+        self.assertAlmostEqual(snap.days_off_pace, -12.5, places=2)
+
+    def test_discretionary_pace_smooths_unfunded_reserve_shock(self):
+        cfg = {
+            **self.cfg,
+            "hardcap_cents": 124_000,  # $40/day in a 31-day month
+            "bills": [],
+            "reserves": [
+                {
+                    "id": "car-maintenance",
+                    "name": "Car maintenance",
+                    "monthly_cents": 12_400,  # $4/day steady-state reserve
+                    "start_month": "2026-12",
+                    "match": r"(?i)autozone|auto\s*repair",
+                }
+            ],
+        }
+        as_of = date(2026, 12, 13)
+        txns = [
+            # Unfunded car shock in 50% band (Nov 17): $800 -> $400 weighted
+            Transaction(id="c1", date="2026-11-17", amount_cents=80_000, name="AutoZone"),
+            # Unfunded car shock in 100% band (Dec 8): $400
+            Transaction(id="c2", date="2026-12-08", amount_cents=40_000, name="Yao Auto Repair"),
+            # Normal non-reserve spend in 100% band: $800 (20 days of $40/day)
+            Transaction(id="n1", date="2026-12-10", amount_cents=80_000, name="Groceries"),
+        ]
+        snap = evaluate_budget(txns, cfg, as_of=as_of, period_kind="rolling_30d")
+        # Headline: $1600 / $40 - 22 = +18.0d
+        self.assertAlmostEqual(snap.days_off_pace, 18.0, places=2)
+        # Discretionary: replaces $800 weighted car shock with 22 * $4 = $88 accrual -> ($800 + $88) / $40 - 22 = +0.2d
+        self.assertIsNotNone(snap.discretionary_days_off_pace)
+        self.assertAlmostEqual(snap.discretionary_days_off_pace, 0.2, places=2)
+        # Headline is +18d (>=5), but Discretionary is +0.2d (<5) -> pri-1 warn, NOT pri-2 breach!
+        self.assertEqual(snap.risk, "warn")
+        alerts = budget_alerts(snap, cfg, prev_risk="ok", new_txn_ids=["n1"], new_txns=[txns[2]])
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0].kind, "pace_warn")
+        self.assertEqual(alerts[0].payload["push_priority"], 1)
+
+        # Once discretionary crosses >=5d, escalate to pri-2 hardcap_breach
+        txns.append(Transaction(id="n2", date="2026-12-12", amount_cents=25_000, name="eBay"))
+        snap2 = evaluate_budget(txns, cfg, as_of=as_of, period_kind="rolling_30d")
+        self.assertEqual(snap2.risk, "breach")
+        alerts2 = budget_alerts(snap2, cfg, prev_risk="warn", new_txn_ids=["n2"], new_txns=[txns[-1]])
+        self.assertEqual(len(alerts2), 1)
+        self.assertEqual(alerts2[0].kind, "hardcap_breach")
+        self.assertEqual(alerts2[0].payload["push_priority"], 2)
+
+    def test_detect_savings_drain_surpasses_monthly_budget(self):
+        cfg = {**self.cfg, "hardcap_cents": 125_000}
+        balances = {
+            "items": [
+                {
+                    "institution": "alliant-credit-union",
+                    "accounts": [
+                        {"account_id": "sav1", "subtype": "savings"},
+                        {"account_id": "chk1", "subtype": "checking"},
+                    ],
+                }
+            ]
+        }
+        txns = [
+            # Savings outflows (Dec) = $1,500; checking twin should NOT double-count
+            Transaction(id="s1", date="2026-12-01", amount_cents=90_000, name="Transfer To Share 40", account_id="sav1", transfer=True),
+            Transaction(id="c1", date="2026-12-01", amount_cents=-90_000, name="Transfer From Share 01", account_id="chk1", transfer=True),
+            Transaction(id="s2", date="2026-12-07", amount_cents=60_000, name="Transfer To Share 40", account_id="sav1", transfer=True),
+            # External mobile deposit into savings must NOT mask drain
+            Transaction(id="d1", date="2026-12-05", amount_cents=-200_000, name="Mobile Deposit", account_id="sav1", transfer=False),
+            # Transfer back into savings DOES offset ($100) -> net $1,400 > $1,250
+            Transaction(id="b1", date="2026-12-08", amount_cents=-10_000, name="Transfer From Share 40", account_id="sav1", transfer=True),
+        ]
+        evs = detect_savings_drain(txns, cfg, as_of=date(2026, 12, 13), balances=balances)
+        self.assertEqual(len(evs), 1)
+        self.assertEqual(evs[0].kind, "savings_drain")
+        self.assertEqual(evs[0].key, "savings_drain|2026-12")
+        self.assertEqual(evs[0].payload["withdrawn_cents"], 140_000)
+        self.assertEqual(evs[0].payload["push_priority"], 1)
+        self.assertIn("$1,400", evs[0].body)
+        self.assertIn("$1,250", evs[0].body)
+
+        # Transferring another $200 back drops net to $1,200 <= $1,250 -> silent
+        txns.append(Transaction(id="b2", date="2026-12-09", amount_cents=-20_000, name="Transfer From Share 40", account_id="sav1", transfer=True))
+        self.assertEqual(detect_savings_drain(txns, cfg, as_of=date(2026, 12, 13), balances=balances), [])
 
     def test_rolling_parallel_snapshot(self):
         both = evaluate_budget_both(self.txns, self.cfg, as_of=date(2026, 7, 21))

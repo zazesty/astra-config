@@ -2,9 +2,9 @@
 Description=Tuesday ChatGPT Plus weekly usage calibration
 
 [Timer]
-# Resume in December 2026 without catching up earlier occurrences.
+# Resume Dec 22, 2026 and stop after Jan 11, 2027 (last Tue is Jan 5; Plus sub ends).
 OnCalendar=Tue 2026-12-22..31 03:00:00 America/Los_Angeles
-OnCalendar=Tue 2027/1-*-* 03:00:00 America/Los_Angeles
+OnCalendar=Tue 2027-01-01..11 03:00:00 America/Los_Angeles
 AccuracySec=1s
 Persistent=true
 

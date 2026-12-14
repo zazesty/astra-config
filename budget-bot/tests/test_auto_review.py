@@ -549,6 +549,26 @@ class TestSeptember2026Labels(unittest.TestCase):
         self.assertEqual(first.review_status, "auto_accepted")
         self.assertEqual(second.review_status, "needs_review")
 
+    def test_dec_2026_paypal_insurance_refund_nets_spend(self):
+        t = Transaction(
+            id="pp91",
+            date="2026-12-13",
+            amount_cents=-9100,
+            name="Payment from CSAA",
+            merchant_name="CSAA",
+            institution="paypal",
+            category="TRANSFER_IN",
+            transfer=True,
+            excluded=True,
+        )
+        r = rule_review(t)
+        self.assertEqual(r.category, "Insurance")
+        self.assertEqual(r.reason, "owner:paypal_insurance_refund_91")
+        txns, _ = apply_review([t])
+        self.assertFalse(txns[0].transfer)
+        self.assertFalse(txns[0].excluded)
+        self.assertTrue(counts_as_spend(txns[0]))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -110,6 +110,8 @@ for u in \
   budget-bot-tax-quarterly.timer \
   budget-bot-cull-review.service \
   budget-bot-cull-review.timer \
+  budget-bot-recovery.service \
+  budget-bot-recovery.timer \
   health-bot.service \
   hermes-gateway.service \
   hermes-dashboard.service \
@@ -397,6 +399,7 @@ systemctl enable --now \
   budget-bot-eom-leftover.timer \
   budget-bot-tax-quarterly.timer \
   budget-bot-cull-review.timer \
+  budget-bot-recovery.timer \
   budget-bot-norcal-plaid-nudge.timer \
   budget-bot-norcal-quarantine-recheck.timer \
   budget-bot-poll.timer

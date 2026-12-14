@@ -75,6 +75,16 @@ class TestPaceCopy(unittest.TestCase):
         self.assertNotIn("allotted", body)
         self.assertNotIn("Pertinent txn", body)
 
+    def test_pushover_pace_body_includes_discretionary_line(self):
+        snap = self._snap()
+        snap.days_off_pace = 43.0
+        snap.discretionary_days_off_pace = 22.0
+        self.assertEqual(
+            pace_body(snap),
+            "43 days ahead of pace.\nDiscretionary: 22 days ahead of pace.\n",
+        )
+        self.assertEqual(hardcap_body(snap, True), pace_body(snap))
+
     def test_pertinent_collapses_duplicate_names(self):
         self.assertEqual(
             pertinent_txn_line(["MasterMoney"] * 10),
@@ -190,6 +200,27 @@ class TestPaceCopy(unittest.TestCase):
         roll.days_off_pace = 2.0
         text = budget_status_text(cal, roll)
         self.assertEqual(text, "2 days ahead of pace")
+
+    def test_budget_status_includes_discretionary_line_when_present(self):
+        cal = self._snap()
+        roll = self._snap()
+        roll.period_kind = "rolling_30d"
+        roll.days_off_pace = 51.67
+        roll.discretionary_days_off_pace = 30.88
+        self.assertEqual(
+            budget_status_text(cal, roll),
+            "52 days ahead of pace\nDiscretionary: 31 days ahead of pace",
+        )
+        roll.discretionary_days_off_pace = -2.1
+        self.assertEqual(
+            budget_status_text(cal, roll),
+            "52 days ahead of pace\nDiscretionary: 2 days under pace",
+        )
+        roll.discretionary_days_off_pace = 0.1
+        self.assertEqual(
+            budget_status_text(cal, roll),
+            "52 days ahead of pace\nDiscretionary: on pace",
+        )
 
     def test_photon_ignores_calendar_cap(self):
         cal = self._snap()

@@ -118,6 +118,7 @@ See `references/txns-store-repair.md`.
 ## Verification
 
 - [ ] status CLI clean; days-ahead when off pace
+- [ ] **Before/after `bills_reserved_cents` diff on any `bills[]` edit:** changing a bill's `amount_cents` going forward MUST set `active_from` (next billing month) so past lower posts don't fail matching and stack 6 months of ghost arrears
 - [ ] Calendar near-horizon bills; rolling can include more
 - [ ] Bad Items quarantined; Link only when needed
 - [ ] Alert silence = dedup and/or sync failure

@@ -11,4 +11,4 @@ finish() {
     exit "$status"
 }
 trap finish EXIT
-/usr/bin/python3 -u "$evaluator" --report-limit "$1" --seconds 5760
+/usr/bin/python3 -u "$evaluator" --adaptive-batch --report-limit "$1" --seconds 5760

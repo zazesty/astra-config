@@ -24,6 +24,7 @@ from email.utils import parsedate_to_datetime
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import Request, urlopen
+from zoneinfo import ZoneInfo
 
 import oma_graphql
 from oma_proof_history import DEFAULT_MIRROR, PROBLEM_ID, ProofHistory
@@ -33,8 +34,14 @@ REPO = "lefttosolve2/open-math-agents"
 API = f"https://api.github.com/repos/{REPO}"
 REVIEWER = "zazesty"
 STATE = Path(os.environ.get("STATE_DIRECTORY", "/var/lib/oma-eval"))
+PACIFIC = ZoneInfo("America/Los_Angeles")
+CODEX_LAST_RUN_DATE = datetime.date(2027, 1, 11)
+NOTIFY_EMAIL = Path(__file__).resolve().with_name("notify-email.sh")
 REVISIT_SECONDS = 7 * 24 * 3600
 WRAP_SECONDS = 360
+ADAPTIVE_MAX_BATCH = 4
+ADAPTIVE_CHAR_BUDGET = 18000
+ADAPTIVE_HEAVY_CHARS = 8000
 TRANSIENT_HTTP = {408, 429, 500, 502, 503, 504}
 DISPOSITIONS = {"evidence_supported", "new_mismatch", "already_covered", "needs_evidence"}
 REVIEW_LABEL = "review-report"
@@ -1413,6 +1420,70 @@ def replay_authorship(metrics, reports, pending):
             "outcomes": dict(Counter(row["status"] for row in results.values())), "results": results}
 
 
+def packet_char_count(candidate):
+    return len(json.dumps(candidate["evidence_packet"]))
+
+
+def candidate_lane(candidate):
+    return "issue" if "number" in candidate else "proof"
+
+
+def _adaptive_selection_plan(ready, *, max_batch=ADAPTIVE_MAX_BATCH, char_budget=ADAPTIVE_CHAR_BUDGET,
+                             heavy_chars=ADAPTIVE_HEAVY_CHARS, core_cooldown=False):
+    if not ready:
+        return 0, 0, 0
+    first = ready[0][0]
+    first_lane = candidate_lane(first)
+    first_chars = packet_char_count(first)
+    if first_lane == "proof" or first_chars > heavy_chars:
+        cap = min(2, max_batch)
+    elif core_cooldown and len(ready) <= 2:
+        cap = min(2, max_batch)
+    else:
+        cap = max_batch
+    count, total_chars = 1, first_chars
+    for idx in range(1, min(len(ready), cap)):
+        candidate = ready[idx][0]
+        if candidate_lane(candidate) != first_lane:
+            break
+        chars = packet_char_count(candidate)
+        if chars > heavy_chars and count >= 2:
+            break
+        if total_chars + chars > char_budget:
+            break
+        count += 1
+        total_chars += chars
+    return count, total_chars, cap
+
+
+def adaptive_batch_ready(ready, *, max_batch=ADAPTIVE_MAX_BATCH, char_budget=ADAPTIVE_CHAR_BUDGET,
+                         heavy_chars=ADAPTIVE_HEAVY_CHARS, core_cooldown=False):
+    if not ready:
+        return False
+    if core_cooldown:
+        return True
+    count, total_chars, cap = _adaptive_selection_plan(
+        ready, max_batch=max_batch, char_budget=char_budget,
+        heavy_chars=heavy_chars, core_cooldown=core_cooldown,
+    )
+    return count >= cap or total_chars >= char_budget or count < len(ready)
+
+
+def select_batch(ready, batch_size, *, adaptive=False, max_batch=ADAPTIVE_MAX_BATCH,
+                 char_budget=ADAPTIVE_CHAR_BUDGET, heavy_chars=ADAPTIVE_HEAVY_CHARS,
+                 core_cooldown=False):
+    if not ready:
+        return []
+    if not adaptive:
+        count = min(batch_size, len(ready))
+    else:
+        count, _, _ = _adaptive_selection_plan(
+            ready, max_batch=max_batch, char_budget=char_budget,
+            heavy_chars=heavy_chars, core_cooldown=core_cooldown,
+        )
+    return [ready.popleft() for _ in range(count)]
+
+
 def evaluate(args):
     global proof_history
     started = time.monotonic()
@@ -1420,6 +1491,10 @@ def evaluate(args):
     reserve = 90 if args.no_publish else WRAP_SECONDS
     workers = 1 if args.benchmark else getattr(args, "workers", 1)
     batch_size = getattr(args, "batch_size", 2)
+    adaptive_batch = bool(getattr(args, "adaptive_batch", False))
+    adaptive_max_batch = getattr(args, "adaptive_max_batch", ADAPTIVE_MAX_BATCH)
+    adaptive_char_budget = getattr(args, "adaptive_char_budget", ADAPTIVE_CHAR_BUDGET)
+    batch_cap = max(batch_size, adaptive_max_batch) if adaptive_batch else batch_size
     intake_cutoff = reserve + 120
     if not args.queue_only:
         mirror_path = Path(os.environ.get("OMA_EVAL_GIT_MIRROR", str(DEFAULT_MIRROR)))
@@ -1492,7 +1567,7 @@ def evaluate(args):
     open_report_problems = {row["problem"] for row in reports}
     deferred, ready = [], deque()
     retry_order = count()
-    ready_capacity = batch_size * 2
+    ready_capacity = batch_cap * 2
     briefs, usage = [], []
     authorship_review = []
     authorship_waiting = 0
@@ -1542,10 +1617,15 @@ def evaluate(args):
                     continue
                 # Fill one batch for a free worker, or prefetch while all workers are busy.
                 prep_started = time.monotonic()
-                ready_target = ready_capacity if workers_full else batch_size
-                for _ in range(max(4, batch_size + 2)):
+                ready_target = ready_capacity if workers_full else batch_cap
+                for _ in range(max(4, batch_cap + 2)):
                     clock = time.monotonic()
                     if deadline - clock < intake_cutoff or len(ready) >= ready_target:
+                        break
+                    if (adaptive_batch and not workers_full and adaptive_batch_ready(
+                        ready, max_batch=adaptive_max_batch, char_budget=adaptive_char_budget,
+                        core_cooldown=clock < github_reads.bucket_until["core"],
+                    )):
                         break
                     if (ready and clock - prep_started >= 30) or (
                         workers_full and any(job.done() for job in active)
@@ -1670,9 +1750,14 @@ def evaluate(args):
                         if rate_limited:
                             cooldown_idle += max(0, min(time.monotonic(), wake) - waiting)
                     continue
+                core_cooldown = time.monotonic() < github_reads.bucket_until["core"]
+                selected = select_batch(
+                    ready, batch_size, adaptive=adaptive_batch,
+                    max_batch=adaptive_max_batch, char_budget=adaptive_char_budget,
+                    core_cooldown=core_cooldown,
+                )
                 candidates, keys, packets = [], {}, []
-                for _ in range(min(batch_size, len(ready))):
-                    candidate, fingerprint = ready.popleft()
+                for candidate, fingerprint in selected:
                     identifier, packet = candidate["id"], candidate["evidence_packet"]
                     candidates.append(candidate)
                     keys[identifier] = fingerprint
@@ -1810,7 +1895,11 @@ def evaluate(args):
                     saved_evidence.pop(identifier, None)
                 if identifier in retries:
                     retries[identifier] = "reviewed"
-            usage.append({"ids": list(reviews), "evidence_packets": packets, **metrics})
+            usage.append({
+                "ids": list(reviews), "evidence_packets": packets,
+                "batch_chars": sum(packet["characters"] for packet in packets),
+                **metrics,
+            })
             print(json.dumps(usage[-1]), flush=True)
             if args.benchmark and reviews:
                 print("\n\n".join(briefs))
@@ -1836,7 +1925,9 @@ def evaluate(args):
                  if entry["status"] in {"pending_verification", "deferred"}]
         summary = {
             "model": args.model, "elapsed_seconds": round(time.monotonic() - started),
-            "workers": workers, "batch_size": batch_size,
+            "workers": workers, "batch_size": batch_size, "adaptive_batch": adaptive_batch,
+            **({"adaptive_max_batch": adaptive_max_batch, "adaptive_char_budget": adaptive_char_budget}
+               if adaptive_batch else {}),
             "reviewed": sum(dispositions.values()), "dispositions": dispositions,
             "authorship_reused": sum(len(batch.get("reused_review_ids", [])) for batch in usage),
             "authorship_waiting_without_model": authorship_waiting,
@@ -2135,6 +2226,35 @@ def completion_message(result, summary, baseline=None):
     return message
 
 
+def maybe_send_codex_cutoff_email(*, today=None, ran_today=False, recap=None):
+    marker = STATE / "codex-cutoff-emailed"
+    if marker.exists():
+        return False
+    today = today or datetime.datetime.now(PACIFIC).date()
+    if today < CODEX_LAST_RUN_DATE or (today == CODEX_LAST_RUN_DATE and not ran_today):
+        return False
+    subject = "OMA eval: last run with Codex completed — alter model to continue"
+    lines = [
+        f"This was the last scheduled OMA eval run with Codex ({CODEX_LAST_RUN_DATE.isoformat()}; ChatGPT Plus subscription ends).",
+        "Alter the model to continue (update scripts/oma-eval.py and extend systemd/oma-eval.timer).",
+    ]
+    if recap:
+        lines.extend(["", f"Final run: {recap}"])
+    body = "\n".join(lines) + "\n"
+    sent = subprocess.run(
+        [str(NOTIFY_EMAIL), subject],
+        input=body,
+        text=True,
+        capture_output=True,
+        timeout=30,
+    )
+    if sent.returncode or "notify-email: sent (" not in sent.stdout:
+        raise RuntimeError(sent.stderr.strip() or sent.stdout.strip() or "Codex cutoff email failed")
+    write_atomic(marker, today.isoformat())
+    print("Codex cutoff email sent", flush=True)
+    return True
+
+
 def notify_completion():
     unit = os.environ.get("OMA_EVAL_ONESHOT_UNIT")
     notified = STATE / ("last-oneshot-photon" if unit else "last-photon-invocation")
@@ -2155,7 +2275,9 @@ def notify_completion():
         invocation = props.get("InvocationID", "").strip()
         result = props.get("Result", "unknown").strip() or "unknown"
         start = props.get("ExecMainStartTimestampMonotonic", "").strip()
-    if invocation and notified.exists() and notified.read_text() == invocation:
+    if not invocation or (notified.exists() and notified.read_text() == invocation):
+        if not unit:
+            maybe_send_codex_cutoff_email(ran_today=False)
         return
     metrics = STATE / "metrics.jsonl"
     summary = baseline = None
@@ -2175,12 +2297,15 @@ def notify_completion():
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "budget-bot"))
     from budget_bot.photon_asks import send_photon_text
 
-    ok, detail = send_photon_text(completion_message(result, summary, baseline))
+    message = completion_message(result, summary, baseline)
+    ok, detail = send_photon_text(message)
     if not ok:
         raise RuntimeError(f"Photon update failed: {detail}")
     if invocation:
         write_atomic(notified, invocation)
     print("Photon completion update sent", flush=True)
+    if not unit:
+        maybe_send_codex_cutoff_email(ran_today=True, recap=message)
 
 
 def main():
@@ -2195,13 +2320,23 @@ def main():
     parser.add_argument("--check-readiness", type=int, action="append", help="Print read-only readiness for a GitHub issue")
     parser.add_argument("--report-limit", type=int, help="cap distinct existing reports after deduplication")
     parser.add_argument("--workers", type=int, choices=(1, 2, 3, 4), default=3)
-    parser.add_argument("--batch-size", type=int, choices=range(1, 7), default=2)
+    parser.add_argument("--batch-size", type=int, default=2)
+    parser.add_argument("--adaptive-batch", action="store_true",
+                        help="adapt batch size to packet byte budget, lane, and GitHub cooldowns")
+    parser.add_argument("--adaptive-max-batch", type=int, default=ADAPTIVE_MAX_BATCH)
+    parser.add_argument("--adaptive-char-budget", type=int, default=ADAPTIVE_CHAR_BUDGET)
     parser.add_argument("--seconds", type=int, default=3600)
     parser.add_argument("--model", default="gpt-6.2-sol")
     parser.add_argument("--effort", choices=["default", "low", "medium", "high"], default="medium")
     args = parser.parse_args()
     if args.report_limit is not None and args.report_limit < 1:
         parser.error("--report-limit must be positive")
+    if not 1 <= args.batch_size <= 20:
+        parser.error("--batch-size must be between 1 and 20")
+    if not 1 <= args.adaptive_max_batch <= 20:
+        parser.error("--adaptive-max-batch must be between 1 and 20")
+    if args.adaptive_char_budget < 2000:
+        parser.error("--adaptive-char-budget must be at least 2000")
     if args.warm_queue:
         warm_queue()
         return

@@ -20,6 +20,7 @@ PUSH_KINDS = frozenset(
         "sync_break",
         "cash_short",
         "xai_month",
+        "savings_drain",
     }
 )
 # Kinds that route to email automatically under channel="auto" (never Pushover)

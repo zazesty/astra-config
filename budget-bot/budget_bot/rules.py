@@ -14,10 +14,13 @@ from .models import AlertEvent, Transaction
 from .balances import CU_PILE_LABELS, checking_cash_by_cu
 from .transfers import is_opaque_mastermoney, looks_like_transfer
 from .templates import (
+    _round_half_away,
     anomaly_body,
     anomaly_subject,
     xai_month_body,
     xai_month_subject,
+    savings_drain_body,
+    savings_drain_subject,
     cash_short_body,
     cash_short_subject,
     digest_body,
@@ -57,22 +60,28 @@ def period_bounds(as_of: date, tz_name: str = "America/Los_Angeles") -> tuple[da
 
 def period_bounds_rolling(
     as_of: date,
-    past_days: int = 21,
+    past_days: int = 14,
     future_days: int = 8,
+    *,
+    half_past_days: int = 14,
+    half_weight: float = 0.5,
 ) -> tuple[date, date, int, int]:
-    """21 days back, today, and 7 days ahead.
+    """Tapered rolling window: 14 days back + today @ 100%, 14 further @ 50%, 7 ahead.
 
     future_days includes today, so 8 means 7 days strictly ahead.
-    Window: [as_of - past_days, as_of + (future_days - 1)] inclusive.
-    days_elapsed counts start..as_of (spend only accrues through as_of).
+    Calendar span: [as_of - (past_days + half_past_days), as_of + (future_days - 1)].
+    days_elapsed and days_in are effective day-equivalents
+    (15 + 14*0.5 = 22 elapsed, 22 + 7 = 29 in period).
     """
-    if past_days < 0 or future_days < 1:
-        raise ValueError("past_days >= 0 and future_days >= 1 required")
-    start = as_of - timedelta(days=past_days)
+    if past_days < 0 or half_past_days < 0 or future_days < 1:
+        raise ValueError("past_days >= 0, half_past_days >= 0, and future_days >= 1 required")
+    if half_weight < 0.0 or half_weight > 1.0:
+        raise ValueError("half_weight must be in [0, 1]")
+    start = as_of - timedelta(days=past_days + half_past_days)
     end = as_of + timedelta(days=future_days - 1)
-    days_in = (end - start).days + 1
-    days_elapsed = (as_of - start).days + 1
-    return start, end, days_in, days_elapsed
+    eff_elapsed = float(past_days + 1) + float(half_past_days) * float(half_weight)
+    eff_days_in = eff_elapsed + float(future_days - 1)
+    return start, end, int(round(eff_days_in)), int(round(eff_elapsed))
 
 
 def counts_as_spend(tx: Transaction, exclude_pending: bool = True) -> bool:
@@ -2093,6 +2102,33 @@ def reserve_spend_offset_cents(
     return total_offset
 
 
+def reserve_matched_spend_cents(
+    reserves: list[dict[str, Any]] | None,
+    txns: list[Transaction] | None,
+    period_start: date,
+    period_end: date,
+    *,
+    exclude_pending: bool = True,
+) -> int:
+    """Raw countable spend in [period_start, period_end] matching any active reserve."""
+    active = [
+        r for r in (reserves or [])
+        if isinstance(r, dict) and int(r.get("monthly_cents") or 0) > 0
+    ]
+    if not active:
+        return 0
+    total = 0
+    for t in txns or []:
+        if not counts_as_spend(t, exclude_pending=exclude_pending):
+            continue
+        d = parse_ymd(t.date)
+        if not (period_start <= d <= period_end):
+            continue
+        if any(reserve_matches_txn(r, t) for r in active):
+            total += int(t.amount_cents)
+    return total
+
+
 def reserves_month_remaining_cents(
     reserves: list[dict[str, Any]] | None,
     txns: list[Transaction] | None,
@@ -2161,8 +2197,8 @@ def safe_to_spend_cents(
 def pace_ratio(
     spend_to_date: int,
     hardcap_cents: int,
-    days_elapsed: int,
-    days_in_period: int,
+    days_elapsed: float,
+    days_in_period: float,
     *,
     bills_reserved_cents: int = 0,
 ) -> float:
@@ -2209,6 +2245,8 @@ class BudgetSnapshot:
     committed_cents: int = 0  # spend_to_date + bills_reserved_cents
     # Positive => ahead of spend schedule (over pace); negative => under pace.
     days_off_pace: float = 0.0
+    # Reserve-smoothed pace: replaces lumpy reserve-matched spend with steady monthly accrual.
+    discretionary_days_off_pace: float | None = None
     reserves_reserved_cents: int = 0
     reserves_offset_cents: int = 0
     reserves: list[dict[str, Any]] = field(default_factory=list)
@@ -2232,6 +2270,11 @@ class BudgetSnapshot:
             "pct": round(self.pct, 4),
             "pace_ratio": round(self.pace_ratio, 4),
             "days_off_pace": round(self.days_off_pace, 2),
+            **(
+                {"discretionary_days_off_pace": round(self.discretionary_days_off_pace, 2)}
+                if self.discretionary_days_off_pace is not None
+                else {}
+            ),
             "safe_to_spend_cents": self.safe_to_spend_cents,
             "risk": self.risk,
             "reserves": self.reserves,
@@ -2244,8 +2287,8 @@ class BudgetSnapshot:
 def days_off_pace(
     committed_cents: int,
     hardcap_cents: int,
-    days_elapsed: int,
-    days_in_period: int,
+    days_elapsed: float,
+    days_in_period: float,
 ) -> float:
     """Days ahead (+) / under (−) linear spend schedule from committed spend.
 
@@ -2265,15 +2308,27 @@ def top_merchants(
     period_end: date,
     exclude_pending: bool = True,
     n: int = 8,
+    *,
+    half_start: date | None = None,
+    half_end: date | None = None,
+    half_weight: float = 0.5,
 ) -> list[tuple[str, int]]:
-    bag: dict[str, int] = defaultdict(int)
+    bag: dict[str, float] = defaultdict(float)
     for t in txns:
         if not counts_as_spend(t, exclude_pending):
             continue
         d = parse_ymd(t.date)
         if period_start <= d <= period_end:
-            bag[t.display_name()] += t.amount_cents
-    return sorted(bag.items(), key=lambda x: -x[1])[:n]
+            bag[t.display_name()] += float(t.amount_cents)
+        elif (
+            half_start is not None
+            and half_end is not None
+            and half_weight > 0.0
+            and half_start <= d <= half_end
+        ):
+            bag[t.display_name()] += float(t.amount_cents) * float(half_weight)
+    ranked = [(k, int(round(v))) for k, v in bag.items()]
+    return sorted(ranked, key=lambda x: -x[1])[:n]
 
 
 def evaluate_budget(
@@ -2287,30 +2342,47 @@ def evaluate_budget(
 
     period_kind:
       - calendar: calendar month PT. Hardcap stays the monthly dollar cap.
-      - rolling_30d: 21 back + today + 7 ahead. Notify SSOT.
+      - rolling_30d: tapered 14d back + today @ 100%, 14d further @ 50%, 7d ahead.
+        Notify SSOT. Effective elapsed = 22d (15 + 14×0.5), effective window = 29d.
         Pace uses the calendar daily allotment, so the on-pace line is
-        elapsed days × that allotment (22 × $35 in a 30-day month).
+        effective elapsed × that allotment.
     """
     tz = ZoneInfo(cfg.get("timezone") or "America/Los_Angeles")
     if as_of is None:
         as_of = datetime.now(tz).date()
     kind = (period_kind or "calendar").strip().lower()
+    full_start: date | None = None
+    half_start: date | None = None
+    half_end: date | None = None
+    half_weight: float = 0.0
     if kind in ("rolling", "rolling_30d", "rolling30", "r30"):
         kind = "rolling_30d"
-        past = int(cfg.get("rolling_past_days", 21))
+        past = int(cfg.get("rolling_past_days", 14))
+        half_past = int(cfg.get("rolling_half_past_days", 14))
+        half_weight = float(cfg.get("rolling_half_weight", 0.5))
         future = int(cfg.get("rolling_future_days", 8))
-        start, end, days_in, days_elapsed = period_bounds_rolling(as_of, past, future)
+        start, end, days_in, days_elapsed = period_bounds_rolling(
+            as_of, past, future, half_past_days=half_past, half_weight=half_weight
+        )
+        full_start = as_of - timedelta(days=past)
+        if half_past > 0 and half_weight > 0.0:
+            half_end = full_start - timedelta(days=1)
+            half_start = full_start - timedelta(days=half_past)
+        eff_elapsed = float(past + 1) + float(half_past) * half_weight
+        eff_days_in = eff_elapsed + float(future - 1)
     else:
         kind = "calendar"
         start, end, days_in, days_elapsed = period_bounds(as_of)
+        eff_elapsed = float(days_elapsed)
+        eff_days_in = float(days_in)
 
     monthly_cap = effective_hardcap_cents(cfg, as_of)
     if kind == "rolling_30d":
         # Daily allotment is the calendar month's, not monthly_cap / rolling length.
-        # hardcap = daily × window length keeps days_off = committed/daily − elapsed,
-        # so the on-pace committed amount is elapsed × daily.
+        # hardcap = daily × effective window length keeps days_off = committed/daily − eff_elapsed,
+        # so the on-pace committed amount is eff_elapsed × daily.
         cal_days = month_end(as_of).day
-        hardcap = int(round(monthly_cap * days_in / cal_days))
+        hardcap = int(round(monthly_cap * eff_days_in / cal_days))
     else:
         hardcap = monthly_cap
     exclude_pending = bool(cfg.get("exclude_pending", True))
@@ -2324,24 +2396,77 @@ def evaluate_budget(
     # Spend only through as_of (never count future dates in a centered window).
     # Known annual bills count 1/12 in the charge month (timing spread).
     spend_through = min(as_of, end)
-    spend = spend_in_period(txns, start, spend_through, exclude_pending)
-    spend -= annual_spend_overage_cents(
-        txns,
-        cfg.get("bills"),
-        start,
-        spend_through,
-        exclude_pending,
-        fuzzy_amount_tol_cents=fuzzy_tol,
-    )
-    reserves_offset = reserve_spend_offset_cents(
-        cfg.get("reserves"),
-        txns,
-        start,
-        spend_through,
-        as_of,
-        exclude_pending=exclude_pending,
-    )
-    spend -= reserves_offset
+    if kind == "rolling_30d" and full_start is not None and half_start is not None and half_end is not None:
+        full_raw = spend_in_period(txns, full_start, spend_through, exclude_pending)
+        full_ann = annual_spend_overage_cents(
+            txns,
+            cfg.get("bills"),
+            full_start,
+            spend_through,
+            exclude_pending,
+            fuzzy_amount_tol_cents=fuzzy_tol,
+        )
+        full_res_off = reserve_spend_offset_cents(
+            cfg.get("reserves"),
+            txns,
+            full_start,
+            spend_through,
+            as_of,
+            exclude_pending=exclude_pending,
+        )
+        half_raw = spend_in_period(txns, half_start, half_end, exclude_pending)
+        half_ann = annual_spend_overage_cents(
+            txns,
+            cfg.get("bills"),
+            half_start,
+            half_end,
+            exclude_pending,
+            fuzzy_amount_tol_cents=fuzzy_tol,
+        )
+        half_res_off = reserve_spend_offset_cents(
+            cfg.get("reserves"),
+            txns,
+            half_start,
+            half_end,
+            as_of,
+            exclude_pending=exclude_pending,
+        )
+        full_net = full_raw - full_ann - full_res_off
+        half_net = half_raw - half_ann - half_res_off
+        spend = int(round(full_net + half_weight * half_net))
+        reserves_offset = int(round(full_res_off + half_weight * half_res_off))
+        full_res_matched = reserve_matched_spend_cents(
+            cfg.get("reserves"), txns, full_start, spend_through, exclude_pending=exclude_pending
+        )
+        half_res_matched = reserve_matched_spend_cents(
+            cfg.get("reserves"), txns, half_start, half_end, exclude_pending=exclude_pending
+        )
+        weighted_res_net = (full_res_matched - full_res_off) + half_weight * (
+            half_res_matched - half_res_off
+        )
+    else:
+        spend = spend_in_period(txns, start, spend_through, exclude_pending)
+        spend -= annual_spend_overage_cents(
+            txns,
+            cfg.get("bills"),
+            start,
+            spend_through,
+            exclude_pending,
+            fuzzy_amount_tol_cents=fuzzy_tol,
+        )
+        reserves_offset = reserve_spend_offset_cents(
+            cfg.get("reserves"),
+            txns,
+            start,
+            spend_through,
+            as_of,
+            exclude_pending=exclude_pending,
+        )
+        spend -= reserves_offset
+        res_matched = reserve_matched_spend_cents(
+            cfg.get("reserves"), txns, start, spend_through, exclude_pending=exclude_pending
+        )
+        weighted_res_net = float(res_matched - reserves_offset)
     remaining = hardcap - spend
     pct = (spend / hardcap) if hardcap else 0.0
     # Bills: arrears stack + horizon/window upcoming
@@ -2365,8 +2490,8 @@ def evaluate_budget(
     pr = pace_ratio(
         spend,
         hardcap,
-        days_elapsed,
-        days_in,
+        eff_elapsed,
+        eff_days_in,
         bills_reserved_cents=bills_reserved,
     )
     reserves_summary = evaluate_reserves(
@@ -2391,10 +2516,21 @@ def evaluate_budget(
         payment_grace_days=pay_grace,
         reserves=cfg.get("reserves"),
     )
-    dop = days_off_pace(committed, hardcap, days_elapsed, days_in)
+    dop = days_off_pace(committed, hardcap, eff_elapsed, eff_days_in)
+    reserves_monthly_total = sum(
+        max(0, int((r or {}).get("monthly_cents") or 0))
+        for r in (cfg.get("reserves") or [])
+        if isinstance(r, dict)
+    )
+    disc_dop: float | None = None
+    if reserves_monthly_total > 0 and hardcap > 0:
+        cal_days_ref = month_end(as_of).day
+        reserves_allotted = reserves_monthly_total * (eff_elapsed / cal_days_ref)
+        disc_committed = int(round((spend - weighted_res_net) + reserves_allotted + bills_reserved))
+        disc_dop = days_off_pace(disc_committed, hardcap, eff_elapsed, eff_days_in)
 
     # Pro-rated lines use **committed** (spend + unposted bills) for pace risk.
-    month_frac = days_elapsed / max(days_in, 1)
+    month_frac = eff_elapsed / max(eff_days_in, 1.0)
     expected = hardcap * month_frac
     soft_pace = float(cfg.get("soft_pace_frac", 0.90))
     abs_soft = float(cfg.get("hardcap_warn_pct", 0.90))  # absolute % of full hardcap
@@ -2421,7 +2557,8 @@ def evaluate_budget(
             )
         )
         loud = int(cfg.get("pace_loud_days", 5))
-        if whole >= loud:
+        loud_days = _round_half_away(float(disc_dop)) if disc_dop is not None else whole
+        if whole >= 1 and loud_days >= loud:
             risk = "breach"
         elif whole >= 1:
             risk = "warn"
@@ -2449,12 +2586,21 @@ def evaluate_budget(
         pace_ratio=pr,
         safe_to_spend_cents=sts,
         risk=risk,
-        top_merchants=top_merchants(txns, start, spend_through, exclude_pending),
+        top_merchants=top_merchants(
+            txns,
+            full_start if (kind == "rolling_30d" and full_start is not None) else start,
+            spend_through,
+            exclude_pending,
+            half_start=half_start if kind == "rolling_30d" else None,
+            half_end=half_end if kind == "rolling_30d" else None,
+            half_weight=half_weight if kind == "rolling_30d" else 0.0,
+        ),
         period_kind=kind,
         spend_through=spend_through,
         bills_reserved_cents=bills_reserved,
         committed_cents=committed,
         days_off_pace=dop,
+        discretionary_days_off_pace=disc_dop,
         reserves_reserved_cents=reserves_reserved,
         reserves_offset_cents=reserves_offset,
         reserves=reserves_summary,
@@ -2862,6 +3008,77 @@ def detect_calfresh_irt(
     ]
 
 
+def detect_savings_drain(
+    txns: list[Transaction],
+    cfg: dict[str, Any],
+    *,
+    as_of: date | None = None,
+    balances: dict[str, Any] | None = None,
+) -> list[AlertEvent]:
+    """Alert once/month if net savings withdrawals surpass the monthly budget."""
+    if not bool(cfg.get("savings_drain_enabled", True)):
+        return []
+    tz = ZoneInfo(cfg.get("timezone") or "America/Los_Angeles")
+    ref = as_of or datetime.now(tz).date()
+    limit = effective_hardcap_cents(cfg, ref)
+    if limit <= 0:
+        return []
+
+    month_start = date(ref.year, ref.month, 1)
+    savings_ids: set[str] = set()
+    for item in (balances or {}).get("items") or []:
+        for acct in item.get("accounts") or []:
+            sub = str(acct.get("subtype") or "").strip().lower()
+            aid = str(acct.get("account_id") or "").strip()
+            if aid and sub in ("savings", "money market"):
+                savings_ids.add(aid)
+
+    net_withdrawn = 0
+    for t in txns:
+        if t.pending:
+            continue
+        d = parse_ymd(t.date)
+        if not (month_start <= d <= ref):
+            continue
+        if savings_ids:
+            if t.account_id not in savings_ids:
+                continue
+            if t.amount_cents > 0:
+                net_withdrawn += int(t.amount_cents)
+            elif t.amount_cents < 0 and t.transfer:
+                # Internal transfers back into savings offset drain; external deposits do not.
+                net_withdrawn += int(t.amount_cents)
+        else:
+            name = (t.name or "").upper()
+            if not t.transfer:
+                continue
+            if t.amount_cents < 0 and re.search(r"TRANSFER FROM SHARE 01|FROM SAVINGS", name):
+                net_withdrawn += abs(int(t.amount_cents))
+            elif t.amount_cents > 0 and re.search(r"TRANSFER TO SHARE 01|TO SAVINGS", name):
+                net_withdrawn -= int(t.amount_cents)
+
+    if net_withdrawn <= limit:
+        return []
+
+    period = ref.strftime("%Y-%m")
+    month_label = ref.strftime("%b")
+    return [
+        AlertEvent(
+            kind="savings_drain",
+            subject=savings_drain_subject(month_label, net_withdrawn),
+            body=savings_drain_body(month_label, net_withdrawn, limit),
+            key=f"savings_drain|{period}",
+            payload={
+                "withdrawn_cents": net_withdrawn,
+                "limit_cents": limit,
+                "month": period,
+                "push_priority": 1,
+                "interrupt": True,
+            },
+        )
+    ]
+
+
 def _pace_lines(
     snap: BudgetSnapshot, cfg: dict[str, Any]
 ) -> tuple[float, float, float, bool, bool]:
@@ -2948,7 +3165,9 @@ def budget_alerts(
 
     loud_n = int(cfg.get("pace_loud_days", 5))
     whole_days = pace_days_signed(snap)
-    if whole_days >= loud_n:
+    disc_raw = getattr(snap, "discretionary_days_off_pace", None)
+    loud_days = _round_half_away(float(disc_raw)) if disc_raw is not None else whole_days
+    if whole_days >= 1 and loud_days >= loud_n:
         # 5+ days ahead. Emergency, including further txns while still there.
         first_breach = prev_risk != "breach"
         rest = list(ids)

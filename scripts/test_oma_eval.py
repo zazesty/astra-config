@@ -1158,6 +1158,22 @@ class EvaluatorTests(unittest.TestCase):
         self.assertNotIn("template=review-report.yml", message)
         self.assertNotIn("/var/lib/oma-eval/action-queue.md", message)
 
+    def test_notify_completion_skips_when_evaluator_did_not_run(self):
+        sender = Mock(return_value=(True, "test"))
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            systemd_props = "InvocationID=\nResult=success\nExecMainStartTimestampMonotonic=0\n"
+            clean_env = {k: v for k, v in os.environ.items() if k not in {"INVOCATION_ID", "SERVICE_RESULT"}}
+            with (
+                patch.object(evaluator, "STATE", state),
+                patch.object(evaluator.subprocess, "check_output", return_value=systemd_props),
+                patch.dict(sys.modules, {"budget_bot.photon_asks": SimpleNamespace(send_photon_text=sender)}),
+                patch.dict(os.environ, clean_env, clear=True),
+            ):
+                evaluator.notify_completion()
+            self.assertFalse((state / "last-photon-invocation").exists())
+        sender.assert_not_called()
+
     def test_anomaly_detection_and_daily_dedup_escalation(self):
         self.assertEqual(evaluator.detect_anomalies({"reviewed": 50, "total_seconds": 3600, "failures": [], "rate_limits": []}), [])
         anomalies = evaluator.detect_anomalies({
@@ -1180,6 +1196,111 @@ class EvaluatorTests(unittest.TestCase):
         self.assertIn("--author", cmd)
         self.assertIn("oma-eval", cmd)
         self.assertIn("2", cmd)
+
+    def test_codex_cutoff_email_sends_once_after_jan_11_run(self):
+        sent_ok = SimpleNamespace(returncode=0, stdout="notify-email: sent (200) to test\n", stderr="")
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            with (
+                patch.object(evaluator, "STATE", state),
+                patch.object(evaluator.subprocess, "run", return_value=sent_ok) as run,
+            ):
+                # Before Jan 11: silent
+                self.assertFalse(evaluator.maybe_send_codex_cutoff_email(
+                    today=evaluator.datetime.date(2027, 1, 10), ran_today=True
+                ))
+                # Jan 11 before final run notified: silent
+                self.assertFalse(evaluator.maybe_send_codex_cutoff_email(
+                    today=evaluator.datetime.date(2027, 1, 11), ran_today=False
+                ))
+                run.assert_not_called()
+                # Jan 11 after final run completes: emails once
+                self.assertTrue(evaluator.maybe_send_codex_cutoff_email(
+                    today=evaluator.datetime.date(2027, 1, 11), ran_today=True, recap="OMA eval completed."
+                ))
+                self.assertEqual(run.call_count, 1)
+                cmd = run.call_args.args[0]
+                self.assertIn("notify-email.sh", cmd[0])
+                self.assertIn("last run with Codex", cmd[1])
+                body = run.call_args.kwargs["input"]
+                self.assertIn("last scheduled OMA eval run with Codex", body)
+                self.assertIn("Alter the model to continue", body)
+                self.assertIn("OMA eval completed.", body)
+                self.assertEqual((state / "codex-cutoff-emailed").read_text(), "2027-01-11")
+                # Subsequent days: deduplicated
+                self.assertFalse(evaluator.maybe_send_codex_cutoff_email(
+                    today=evaluator.datetime.date(2027, 1, 12), ran_today=False
+                ))
+                self.assertEqual(run.call_count, 1)
+
+    def test_codex_cutoff_email_fallback_on_jan_12_if_jan_11_missed(self):
+        sent_ok = SimpleNamespace(returncode=0, stdout="notify-email: sent (200) to test\n", stderr="")
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            with (
+                patch.object(evaluator, "STATE", state),
+                patch.object(evaluator.subprocess, "run", return_value=sent_ok) as run,
+            ):
+                self.assertTrue(evaluator.maybe_send_codex_cutoff_email(
+                    today=evaluator.datetime.date(2027, 1, 12), ran_today=False
+                ))
+                self.assertEqual(run.call_count, 1)
+
+    def test_select_batch_fixed_and_adaptive_rules(self):
+        from collections import deque
+
+        def mk(iid, chars, *, issue=True):
+            cand = {
+                "id": iid,
+                "evidence_packet": {"statement": "x" * max(1, chars - 40), "source_links": []},
+            }
+            if issue:
+                cand["number"] = 100
+            return (cand, f"fp-{iid}")
+
+        # Fixed mode supports wider batches (e.g. 15)
+        q_fixed = deque(mk(f"issue:{i}", 1000) for i in range(15))
+        picked = evaluator.select_batch(q_fixed, 15, adaptive=False)
+        self.assertEqual(len(picked), 15)
+        self.assertEqual(len(q_fixed), 0)
+
+        # Adaptive compact issues pack up to max_batch=4 within 18k char budget
+        q_compact = deque(mk(f"issue:{i}", 4000) for i in range(6))
+        self.assertTrue(evaluator.adaptive_batch_ready(q_compact, max_batch=4, char_budget=18000))
+        picked = evaluator.select_batch(q_compact, 2, adaptive=True, max_batch=4, char_budget=18000)
+        self.assertEqual([c["id"] for c, _ in picked], ["issue:0", "issue:1", "issue:2", "issue:3"])
+        self.assertEqual(len(q_compact), 2)
+
+        # Adaptive char budget stops before overflow (always keeps at least 1 oversized item)
+        q_budget = deque([mk("issue:a", 7000), mk("issue:b", 7000), mk("issue:c", 7000)])
+        picked = evaluator.select_batch(q_budget, 2, adaptive=True, max_batch=4, char_budget=18000)
+        self.assertEqual([c["id"] for c, _ in picked], ["issue:a", "issue:b"])
+
+        q_huge = deque([mk("issue:huge", 22000), mk("issue:next", 2000)])
+        picked = evaluator.select_batch(q_huge, 2, adaptive=True, max_batch=4, char_budget=18000)
+        self.assertEqual([c["id"] for c, _ in picked], ["issue:huge"])
+
+        # Heavy first packet (>8k) caps at 2 even if budget fits more
+        q_heavy = deque([mk("issue:h1", 9000), mk("issue:s2", 2000), mk("issue:s3", 2000)])
+        picked = evaluator.select_batch(q_heavy, 2, adaptive=True, max_batch=4, char_budget=18000)
+        self.assertEqual([c["id"] for c, _ in picked], ["issue:h1", "issue:s2"])
+
+        # Pending proof lane caps at 2 and never mixes with issues
+        q_mixed = deque([mk("issue:1", 2000, issue=True), mk("proof:p1", 2000, issue=False)])
+        self.assertTrue(evaluator.adaptive_batch_ready(q_mixed, max_batch=4, char_budget=18000))
+        picked = evaluator.select_batch(q_mixed, 2, adaptive=True, max_batch=4, char_budget=18000)
+        self.assertEqual([c["id"] for c, _ in picked], ["issue:1"])
+
+        q_proofs = deque(mk(f"proof:p{i}", 2000, issue=False) for i in range(4))
+        picked = evaluator.select_batch(q_proofs, 2, adaptive=True, max_batch=4, char_budget=18000)
+        self.assertEqual([c["id"] for c, _ in picked], ["proof:p0", "proof:p1"])
+
+        # GitHub core cooldown flushes immediately even with 1 compact item
+        q_one = deque([mk("issue:only", 3000)])
+        self.assertFalse(evaluator.adaptive_batch_ready(q_one, max_batch=4, char_budget=18000, core_cooldown=False))
+        self.assertTrue(evaluator.adaptive_batch_ready(q_one, max_batch=4, char_budget=18000, core_cooldown=True))
+        picked = evaluator.select_batch(q_one, 2, adaptive=True, max_batch=4, char_budget=18000, core_cooldown=True)
+        self.assertEqual([c["id"] for c, _ in picked], ["issue:only"])
 
 
 if __name__ == "__main__":

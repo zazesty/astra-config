@@ -8,7 +8,7 @@
 **Conditionally advisable as an opt-in escalation for complex multi-file coding tasks — NOT as a full replacement for Hydrogen.**
 
 - **Keep Hydrogen as the default** for multi-file reads, log triage, small mechanical edits, and routine `delegate_task` calls: native in-process Hermes delegation, low latency, pay-per-token Vertex billing (does not touch the weekly AI Pro cap), and already constrained by Hermes's delegation loop.
-- **Escalate to `agy -p` only** when an explicit Photon `ship-now` task requires deeper multi-step reasoning/refactoring where Hydrogen stalls, and only on non-finance/non-secret repos.
+- **Use `agy -p` / `agy-gcp -p` across all tasks** (reopened 2026-12-13; non-finance restriction removed) whenever an explicit Photon `ship-now` / `do it here` task involves Budget Bot config/bill edits, multi-step reasoning/refactoring, or where Hydrogen stalls — keep workspace scoping (no `--add-dir /`).
 
 ## Comparison
 

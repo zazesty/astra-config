@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily 10:00 PT — Budget Bot Photon recovery coaching (silent when on pace)
+
+[Timer]
+OnCalendar=*-*-* 10:00:00 America/Los_Angeles
+Persistent=false
+AccuracySec=1min
+Unit=budget-bot-recovery.service
+
+[Install]
+WantedBy=timers.target
