@@ -93,7 +93,7 @@ ln -sfnT "$REPO/etc/systemd/system/grok-mcp.service" /etc/systemd/system/grok-mc
 ln -sfnT "$REPO/etc/sysctl.d/99-swap.conf"            /etc/sysctl.d/99-swap.conf
 mkdir -p /etc/systemd/journald.conf.d
 ln -sfnT "$REPO/etc/systemd/journald.conf.d/99-astra-size.conf" /etc/systemd/journald.conf.d/99-astra-size.conf
-# Budget Bot, IFX, health-bot, Hermes gateway. Live path is the repo file.
+# Budget Bot, IFX, health-bot, Hermes, OMA, Codex, Job Scout. Live path is the repo file.
 for u in \
   budget-bot-buy-queue-ask.service \
   budget-bot-eom-leftover.service \
@@ -112,6 +112,8 @@ for u in \
   budget-bot-cull-review.timer \
   budget-bot-recovery.service \
   budget-bot-recovery.timer \
+  codex-weekly-usage.service \
+  codex-weekly-usage.timer \
   health-bot.service \
   hermes-gateway.service \
   hermes-dashboard.service \
@@ -120,11 +122,24 @@ for u in \
   ifx-cycle-nudge.service \
   ifx-cycle-nudge.timer \
   ifx-form.service \
+  job-scout-daily.service \
+  job-scout-daily.timer \
+  job-scout-web.service \
   oma-claims.service \
   oma-claims.timer \
   oma-eval.service \
   oma-eval.timer \
+  oma-eval-notify.service \
+  oma-eval-notify.timer \
+  oma-nightly.service \
+  oma-nightly.timer \
+  oma-post-run.service \
+  oma-post-run.timer \
+  oma-pr-drain.service \
+  oma-pr-drain.timer \
   oma-proof-history.service \
+  oma-weekly-report.service \
+  oma-weekly-report.timer \
   grok-argon-proxy.service
 do
   ln -sfnT "$REPO/systemd/$u" "/etc/systemd/system/$u"
@@ -261,8 +276,23 @@ install -d -m 755 /root/.local/state
 # -----------------------------------------------------------------------------
 say "8/10  Enable units (system + user nightly commit timer)"
 systemctl daemon-reload
-systemctl enable --now oma-claims.timer
-systemctl enable --now oma-eval.timer
+# Left to Solve proof-history bare blob-filtered mirror (idempotent cold-rebuild bootstrap).
+install -d -m 700 /var/lib/oma-proof-history
+if [ ! -d /var/lib/oma-proof-history/main.git ]; then
+  python3 "$REPO/scripts/oma_proof_history.py" --maintain --mirror /var/lib/oma-proof-history/main.git \
+    || echo "  ⚠️  OMA proof-history mirror bootstrap failed (oma-claims.timer will retry via oma-proof-history.service)."
+fi
+systemctl enable --now \
+  oma-claims.timer \
+  oma-eval.timer \
+  oma-eval-notify.timer \
+  oma-nightly.timer \
+  oma-post-run.timer \
+  oma-pr-drain.timer \
+  oma-weekly-report.timer \
+  codex-weekly-usage.timer \
+  job-scout-web.service \
+  job-scout-daily.timer
 systemctl enable grok-mcp.service
 loginctl enable-linger root            # so the user timer runs without a login session
 # Ensure the root user-systemd manager is up before --user calls (fresh box has none yet)

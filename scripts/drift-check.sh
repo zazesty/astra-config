@@ -69,13 +69,39 @@ for u in \
   budget-bot-poll.timer \
   budget-bot-tax-quarterly.service \
   budget-bot-tax-quarterly.timer \
+  budget-bot-cull-review.service \
+  budget-bot-cull-review.timer \
+  budget-bot-recovery.service \
+  budget-bot-recovery.timer \
+  codex-weekly-usage.service \
+  codex-weekly-usage.timer \
   health-bot.service \
   hermes-gateway.service \
+  hermes-dashboard.service \
   photon-heal.service \
   photon-heal.timer \
   ifx-cycle-nudge.service \
   ifx-cycle-nudge.timer \
-  ifx-form.service
+  ifx-form.service \
+  job-scout-daily.service \
+  job-scout-daily.timer \
+  job-scout-web.service \
+  oma-claims.service \
+  oma-claims.timer \
+  oma-eval.service \
+  oma-eval.timer \
+  oma-eval-notify.service \
+  oma-eval-notify.timer \
+  oma-nightly.service \
+  oma-nightly.timer \
+  oma-post-run.service \
+  oma-post-run.timer \
+  oma-pr-drain.service \
+  oma-pr-drain.timer \
+  oma-proof-history.service \
+  oma-weekly-report.service \
+  oma-weekly-report.timer \
+  grok-argon-proxy.service
 do
   symlinks+=("/etc/systemd/system/$u|systemd/$u")
 done
@@ -109,7 +135,7 @@ while read -r u; do
     findings+=("unit: enabled custom system unit '$u' has no tracked file in the repo")
   fi
 done < <(systemctl list-unit-files --state=enabled --no-legend 2>/dev/null \
-           | grep -oiE '(grok|astra|journal|budget-bot|hermes|ifx|health-bot)[A-Za-z0-9_.@-]*\.(service|timer)' | sort -u)
+           | grep -oiE '(grok|astra|journal|budget-bot|hermes|ifx|health-bot|oma-|codex-|job-scout-)[A-Za-z0-9_.@-]*\.(service|timer)' | sort -u)
 
 # --- check 3: live root crontab == tracked crontab.txt -----------------------
 if [ -f "$CRONTAB_TRACKED" ]; then
