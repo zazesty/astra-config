@@ -21,8 +21,9 @@ SITE_SCREEN_LIMIT = 120
 REFILL_INTERVAL = 60
 ERROR_BACKOFF = 120
 STARTER_SIZE = 8
-STEPS_PER_BLOCK = 5
+STEPS_PER_BLOCK = 4
 STMTS_PER_BLOCK = 2
+OPEN_STEPS_PER_BLOCK = 1
 KNOWN_PER_BLOCK = 1
 KNOWN_MAX_DIFFICULTY = 65
 NON_MO_STATEMENT_PREFIXES = ("arxiv-", "mse-", "oeis-")
@@ -90,12 +91,22 @@ def known_root_step(row):
 
 
 def open_root_step(row):
-    """Tier 3 deep fallback: open-conjecture reduction steps."""
+    """Open-conjecture reduction steps (bounded/closer in Tier 1 slot; all in Tier 3 fallback)."""
     return row.get("kind") == "step" and row.get("root_kind") != "known"
 
 
+def bounded_open_root_step(row):
+    """Bounded/closer open-root step eligible for the 1/8 Tier 1 slot."""
+    if not open_root_step(row):
+        return False
+    pid = str(row.get("id", ""))
+    return pid.count(".H") >= 2 or (
+        int(row.get("solved_hyps") or 0) >= 1 and int(row.get("remaining_hyps") or 99) <= 2
+    )
+
+
 def eligible_target(row, *, explicit=False, tier=1):
-    """Tier 1: non-MO statements + proved-root steps + known; Tier 2: +MO; Tier 3: +open-root steps."""
+    """Tier 1: 4 proved-root steps + 2 non-MO statements + 1 bounded open-root step + 1 known; Tier 2: +MO; Tier 3: +open-root steps."""
     kind = row.get("kind")
     if tier == 2 and not explicit:
         return mo_statement(row)
@@ -106,7 +117,7 @@ def eligible_target(row, *, explicit=False, tier=1):
     if kind == "known":
         return explicit or float(row.get("difficulty", 45)) <= KNOWN_MAX_DIFFICULTY
     if kind == "step":
-        return known_root_step(row) or (tier >= 3 and open_root_step(row))
+        return known_root_step(row) or bounded_open_root_step(row) or (tier >= 3 and open_root_step(row))
     return False
 
 
@@ -151,7 +162,7 @@ def candidate_pool(repo, run_id=None, requested_ids=None, *, tier=1):
             max_difficulty=KNOWN_MAX_DIFFICULTY,
             merged_ages=ages,
             exclude_prefixes=EXCLUDED_STATEMENT_PREFIXES,
-            known_root_steps_only=True,
+            known_root_steps_only=False,
         )
     elif tier == 2:
         scan_kwargs = dict(
@@ -243,15 +254,18 @@ def _order_non_mo_statements(stmts, head_limit):
 
 
 def order_available(pool, run_id, previous):
-    """Lead with proved-root reduction steps (5/8) + non-MO statements (2/8) + known theorems (1/8)."""
-    merged, stmts, steps, known, deferred = [], [], [], [], []
+    """Lead with proved-root steps (4/8) + non-MO statements (2/8) + bounded open-root steps (1/8) + known (1/8)."""
+    merged, stmts, steps, open_steps, known, deferred = [], [], [], [], [], []
     for row in pool:
         if row.get("age_hours", 25) <= 24 and row.get("file", "").startswith("statements/"):
             merged.append(row)
         elif row["id"] in previous:
             deferred.append(row)
         elif row.get("kind") == "step":
-            steps.append(row)
+            if known_root_step(row):
+                steps.append(row)
+            else:
+                open_steps.append(row)
         elif row.get("kind") == "known":
             known.append(row)
         else:
@@ -260,36 +274,46 @@ def order_available(pool, run_id, previous):
     # Allocate deterministic opening starter quotas (fill any shortfall from other lanes)
     steps_head = min(STEPS_PER_BLOCK, len(steps))
     stmts_head = min(STMTS_PER_BLOCK, len(stmts))
+    open_steps_head = min(OPEN_STEPS_PER_BLOCK, len(open_steps))
     known_head = min(KNOWN_PER_BLOCK, len(known))
-    shortfall = max(0, STARTER_SIZE - (steps_head + stmts_head + known_head))
+    shortfall = max(0, STARTER_SIZE - (steps_head + stmts_head + open_steps_head + known_head))
     for _ in range(shortfall):
         if steps_head < len(steps):
             steps_head += 1
         elif stmts_head < len(stmts):
             stmts_head += 1
+        elif open_steps_head < len(open_steps):
+            open_steps_head += 1
         elif known_head < len(known):
             known_head += 1
     steps = _diversify_leaders(
         steps, max(steps_head, STEPS_PER_BLOCK), 2,
         lambda r: r.get("root_id") or r["id"].rpartition(".H")[0],
     )
+    open_steps = _diversify_leaders(
+        open_steps, max(open_steps_head, OPEN_STEPS_PER_BLOCK), 2,
+        lambda r: r.get("root_id") or r["id"].rpartition(".H")[0],
+    )
     stmts = _order_non_mo_statements(stmts, stmts_head)
     known = _diversify_leaders(known, max(known_head, KNOWN_PER_BLOCK), 2, _group_key)
-    for rows, head_keep in ((steps, steps_head), (stmts, stmts_head), (known, known_head)):
+    for rows, head_keep in ((steps, steps_head), (stmts, stmts_head), (open_steps, open_steps_head), (known, known_head)):
         for pos in range(head_keep, min(36, len(rows) // 2), 3):
             other = rng.randrange(pos, len(rows))
             rows[pos], rows[other] = rows[other], rows[pos]
     ordered = []
-    ti = si = ki = 0
-    while ti < len(steps) or si < len(stmts) or ki < len(known):
+    ti = si = oi = ki = 0
+    while ti < len(steps) or si < len(stmts) or oi < len(open_steps) or ki < len(known):
         take_t = steps[ti:ti + STEPS_PER_BLOCK]
         ti += len(take_t)
         take_s = stmts[si:si + STMTS_PER_BLOCK]
         si += len(take_s)
+        take_o = open_steps[oi:oi + OPEN_STEPS_PER_BLOCK]
+        oi += len(take_o)
         take_k = known[ki:ki + KNOWN_PER_BLOCK]
         ki += len(take_k)
         ordered.extend(take_t)
         ordered.extend(take_s)
+        ordered.extend(take_o)
         ordered.extend(take_k)
     merged.sort(key=lambda row: (int(row["age_hours"]), row["id"] in previous))
     return merged + ordered + deferred

@@ -187,6 +187,8 @@ def fetch_leaderboard_rank() -> str:
 
 def evaluate_and_report(date_str: str, dry_run: bool = False) -> dict[str, Any]:
     log_path = LOG_DIR / f"{date_str}.log"
+    if not log_path.exists():
+        return {"date": date_str, "parsed": {"status": "skipped", "reason": "no nightly run log"}, "actions": []}
     res = parse_log(log_path)
     if res["status"] == "ok" and log_path.exists():
         from validation_recap import model_seconds, published_files

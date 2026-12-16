@@ -28,7 +28,7 @@ from submission_checks import LookupFailed, github, pending_earliest, screen
 
 UPSTREAM_REPO = "lefttosolve2/open-math-agents"
 FORK_OWNER = "zazesty"
-DEFAULT_BATCH_SIZE = 25
+DEFAULT_BATCH_SIZE = 1
 MAX_BATCH_SIZE = 50
 
 

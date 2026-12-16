@@ -104,6 +104,8 @@ class TestSubmissionFlow(unittest.TestCase):
             dict(id="OpenProb.conjecture", file="FC/OpenProb.lean", kind="open", points=50, difficulty=45, lean_len=100),
             dict(id="OpenStep.R1.H2", file="reductions/OpenStep.R1.lean", kind="step", root_id="OpenStep", root_kind="open",
                  points=22, difficulty=30, lean_len=150, solved_hyps=1, remaining_hyps=1),
+            dict(id="OpenStepUnbounded.R1.H1", file="reductions/OpenStepUnbounded.R1.lean", kind="step", root_id="OpenStepUnbounded", root_kind="open",
+                 points=22, difficulty=30, lean_len=150, solved_hyps=0, remaining_hyps=4),
             dict(id="KnownA.R1.H2", file="reductions/KnownA.R1.lean", kind="step", root_id="KnownA", root_kind="known",
                  points=18, difficulty=20, lean_len=150, solved_hyps=1, remaining_hyps=1),
             dict(id="KnownB.R1.H1.R1.H2", file="reductions/KnownB.R1.H1.R1.lean", kind="step", root_id="KnownB", root_kind="known",
@@ -122,11 +124,13 @@ class TestSubmissionFlow(unittest.TestCase):
         ids = {x["id"] for x in first}
         self.assertNotIn("mo-99999", ids)
         self.assertNotIn("OpenProb.conjecture", ids)
-        self.assertNotIn("OpenStep.R1.H2", ids)
+        self.assertNotIn("OpenStepUnbounded.R1.H1", ids)
+        self.assertIn("OpenStep.R1.H2", ids)
         self.assertIn("KnownA.R1.H2", ids)
         self.assertIn("KnownB.R1.H1.R1.H2", ids)
         self.assertEqual(first[:8], second[:8])
-        self.assertEqual(sum(1 for x in first[:8] if x["kind"] == "step"), 5)
+        self.assertEqual(sum(1 for x in first[:8] if x["kind"] == "step" and x.get("root_kind") == "known"), 4)
+        self.assertEqual(sum(1 for x in first[:8] if x["kind"] == "step" and x.get("root_kind") != "known"), 1)
         self.assertEqual(sum(1 for x in first[:8] if x["kind"] == "open"), 2)
         self.assertEqual(sum(1 for x in first[:8] if x["kind"] == "known"), 1)
         self.assertNotEqual(first[:24], second[:24])
@@ -465,7 +469,7 @@ class TestSubmissionFlow(unittest.TestCase):
         self.assertEqual(len(res["errors"]), 1)
 
     def test_batch_size_clamping_supports_25_to_50(self):
-        self.assertEqual(batch_submit.DEFAULT_BATCH_SIZE, 25)
+        self.assertEqual(batch_submit.DEFAULT_BATCH_SIZE, 1)
         self.assertEqual(batch_submit.clamp_batch_size(0), 1)
         self.assertEqual(batch_submit.clamp_batch_size(30), 30)
         self.assertEqual(batch_submit.clamp_batch_size(99), 50)

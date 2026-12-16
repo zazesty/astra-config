@@ -5,7 +5,7 @@ prepare_oma_scout() {
     tools_dir="$(dirname "${BASH_SOURCE[0]}")"
     ssh -o ConnectTimeout=10 -o BatchMode=yes "$vm" 'mkdir -p ~/.local/share/astra-oma'
     scp -q -o ConnectTimeout=10 -o BatchMode=yes \
-        "$tools_dir"/{proof_presubmit,batch_submit,submission_checks,nightly_scout,scanner,scoring}.py \
+        "$tools_dir"/{proof_presubmit,batch_submit,submission_checks,nightly_scout,scanner,scoring,prepass}.py \
         "$vm:.local/share/astra-oma/"
     ssh -o ConnectTimeout=10 -o BatchMode=yes "$vm" \
         'cd ~/open-math-agents && python3 ~/.local/share/astra-oma/proof_presubmit.py install'
@@ -40,6 +40,7 @@ prepare_oma_scout() {
     OMA_WARMUP_OK=0
     if wait "$warmup_pid"; then
         OMA_WARMUP_OK=1
+        run_oma_prepass "$vm" || echo "[$(date -Is)] OMA prepass failed (non-fatal)"
     else
         echo "[$(date -Is)] OMA_WARMUP unavailable; using checker cold-start path"
     fi
@@ -53,6 +54,21 @@ oma_timing() {
     local vm="$1" mode="$2"
     timeout --kill-after=3s 20s ssh -o ConnectTimeout=8 -o BatchMode=yes "$vm" \
         "cd ~/open-math-agents && python3 ~/.local/share/astra-oma/proof_presubmit.py $mode $SCOUT_RUN_ID"
+}
+
+run_oma_prepass() {
+    local vm="$1"
+    timeout --kill-after=5s 95s ssh -o ConnectTimeout=8 -o BatchMode=yes "$vm" '
+        set -euo pipefail
+        cd ~/open-math-agents
+        python3 ~/.local/share/astra-oma/scanner.py --repo . --tier prepass --limit 12 --max-lean-bytes 1800 > /tmp/oma_prepass_cands.json
+        python3 ~/.local/share/astra-oma/prepass.py --repo . --candidates /tmp/oma_prepass_cands.json --disproof --max-seconds 60 --out /tmp/oma_prepass_solved.json
+        ids=$(python3 -c "import json; d=json.load(open(\"/tmp/oma_prepass_solved.json\")); print(\",\".join(x[\"id\"] for x in d.get(\"solved\", [])))")
+        if [ -n "$ids" ]; then
+            echo "[prepass] solved: $ids"
+            OMA_USE_CHECKER_CGROUP=1 python3 ~/.local/share/astra-oma/batch_submit.py --ids "$ids" --batch-size 1 --agent antigravity --model prepass || true
+        fi
+    '
 }
 
 log_oma_timing() {
@@ -112,7 +128,7 @@ oma_scout_guidance() {
    - Keep the checkout pinned. From main, refill with \`python3 ~/.local/share/astra-oma/nightly_scout.py --run-id $SCOUT_RUN_ID\`. Add \`--prioritize ID1,ID2\` to screen your own leads eligible for the active tier (non-MO statements, \`known\`, or proved-root steps in Tier 1; plus \`mo-*\` in Tier 2; plus open-root steps in Tier 3). Only draft targets cleared for this run. Honor cooldowns and use partial results.
    - Run \`~/oma-kaizen/tools/check_batch.sh <id1> <id2> ...\` on ready drafts. Draft or scout the next target while Lean checks the last one. Fix clear errors, save stalled work under \`.oma/nightly-near-misses/\` and pivot when the next step is speculative.
    - Check \`date +%s\` against the active deadline $WRAP_EPOCH before wrap-up. Keep solving until then.
-   - Standing batch-size rule (adaptive k): submit single/manual or contested proofs immediately as single-proof PRs (\`--ids ID1 --batch-size 1\`). On fast generator/template bursts producing multiple verified proofs within <=2 min, submit in small batches of 3-5 (\`--batch-size 4\`, cap 5) to stay under GitHub's ~25-30 PR/hr secondary rate limit; flush within <=2 min rather than holding finished proofs to fill a batch (\`batch_submit.py\` and \`oma-pr-drain.py\` auto-prune any sniped file).
+   - Standing single-PR drip rule: submit every verified proof as a single-proof PR (\`--ids ID1 --batch-size 1\`, never \`[batch]\`) so it enters the fast single-PR merge lane; overflow queues to \`oma-pr-drain.py\` off-VM (~24 PRs/hr) to stay under GitHub's ~25-30 PR/hr secondary rate limit.
    - Build or adapt helpers in \`~/oma-kaizen/tools/\` on lean-dev whenever they unblock active proof work or speed up this run. Smoke-test before use. Preserve clearance, the upstream checker, receipts and publication checks. Save unrelated maintenance for wrap-up.
    - Count only opened upstream PR URLs as publications. List URLs, queued branches, skipped proofs, Lean receipts and credited points separately.
    - A submitter result of \`queued_after_push_reconciliation\` means the host will handle the confirmed remote commit. A \`push_retry_saved\` result preserves the exact commit locally. Keep solving, and if time permits retry it once at wrap-up with \`OMA_USE_CHECKER_CGROUP=1 python3 ~/.local/share/astra-oma/batch_submit.py --retry-push SHA\` from main.

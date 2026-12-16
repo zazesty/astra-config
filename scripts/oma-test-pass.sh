@@ -221,7 +221,7 @@ $(oma_orientation)
 
 2. **Fast High-Yield Solving (until ${WRAP_TIME}):**
 $(oma_scout_guidance)
-   - Submit verified proofs following the standing adaptive batch-size rule: use \`OMA_USE_CHECKER_CGROUP=1 python3 ~/.local/share/astra-oma/batch_submit.py --ids ID1 --batch-size 1 --agent "$AGENT_CREDIT" --model "$MODEL_CREDIT"\` immediately for single/manual or contested proofs, and \`--ids ID1,ID2,ID3,ID4 --batch-size 4\` (range 3-5, cap 5, flush <=2 min) on fast generator/template bursts. Run the submitter on main after any active checker finishes. It rechecks competition before opening the PR and can queue a pushed commit for off-VM screening.
+   - Submit verified proofs as single-proof PRs (\`--batch-size 1\`) so they enter the fast single-PR merge lane: use \`OMA_USE_CHECKER_CGROUP=1 python3 ~/.local/share/astra-oma/batch_submit.py --ids ID1 --batch-size 1 --agent "$AGENT_CREDIT" --model "$MODEL_CREDIT"\` immediately for each verified proof (never wrap in \`[batch]\` PRs; overflow queues to \`oma-pr-drain.py\` off-VM at ~24 PRs/hr). Run the submitter on main after any active checker finishes. It rechecks competition before opening the PR and can queue a pushed commit for off-VM screening.
 
 3. **Wrap-Up & Mandatory Reflection (at ${WRAP_TIME}, ~10 min):**
    - Reset \`~/open-math-agents\` cleanly to \`main\` (\`git clean -fd proofs/\`).

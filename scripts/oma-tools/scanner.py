@@ -499,7 +499,7 @@ def scan_candidates(
         known_root_step = kind == "step" and p.get("root_kind") == "known"
         nested_step = kind == "step" and tier == "neon" and pid.count(".H") >= 2
         closer = kind == "step" and tier == "neon" and int(p.get("solved_hyps") or 0) >= 1 and int(p.get("remaining_hyps") or 99) <= 2
-        if kind in ("open", "step") and not known_root_step and not nested_step and not closer and (
+        if tier != "prepass" and kind in ("open", "step") and not known_root_step and not nested_step and not closer and (
             p.get("prize")
             or pid.startswith(("wp-", "wpc-", "opg-", "Erdos", "erdos-"))
             or str(p.get("source", "")).lower() in ("wikipedia", "open problem garden", "millennium prize")
@@ -521,7 +521,7 @@ def scan_candidates(
         # Exclude formal-conjectures open research conjectures (Ryser, Reed, Pudlak,
         # BurningNumber, Erdős, etc.) from unattended sweeps unless explicitly requested.
         # Keep community statements/*, known theorems, and reduction steps.
-        if kind == "open" and not is_statement and not include_fc_open:
+        if kind == "open" and not is_statement and not include_fc_open and tier != "prepass":
             continue
         lean_target = str(p.get("lean_target") or f"type_of% @{decl}")
         rscore = tractability_rank(pts, diff, lean_len, kind, tier=tier, is_statement=is_statement)

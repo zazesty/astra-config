@@ -232,12 +232,14 @@ def is_expired(item: dict) -> bool:
 
 def drain(items: list[dict], token: str, dry_run: bool, max_per_run: int) -> list[dict]:
     remaining: list[dict] = []
-    processed = 0
+    opened = 0
+    scanned = 0
+    max_scan = max(max_per_run * 8, 50)
     rate_limited = False
 
     for item in items:
         pid = item["id"]
-        if rate_limited or processed >= max_per_run:
+        if rate_limited or opened >= max_per_run or scanned >= max_scan:
             remaining.append(item)
             continue
 
@@ -245,7 +247,7 @@ def drain(items: list[dict], token: str, dry_run: bool, max_per_run: int) -> lis
             log(f"DROP_EXPIRED {pid} (attempts={item.get('attempts')}, queued_at={item.get('queued_at')})")
             continue
 
-        processed += 1
+        scanned += 1
 
         # 1. Check if we already have a PR for this head branch
         q_head = urllib.parse.quote(item["head"], safe=":")
@@ -302,6 +304,7 @@ def drain(items: list[dict], token: str, dry_run: bool, max_per_run: int) -> lis
             continue
 
         # 4. Open PR serially with gentle spacing
+        opened += 1
         st, pdata = gh_request(
             "POST",
             f"/repos/{UPSTREAM_REPO}/pulls",

@@ -388,6 +388,26 @@ class TestScannerAndCache(unittest.TestCase):
         s3 = build_proof_skeleton("OMAReductions.R_ABC_abc_R1", "OMA.R_ABC_abc_R1.H1", lean_target="OMA.R_ABC_abc_R1.H1")
         self.assertIn("theorem OMA.solution : OMA.R_ABC_abc_R1.H1 := by", s3)
 
+    def test_prepass_includes_all_compact_open_prefixes(self) -> None:
+        import scanner
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "data").mkdir()
+            (root / "proofs").mkdir()
+            (root / "statements").mkdir()
+            (root / ".oma" / "my_drafts").mkdir(parents=True)
+            (root / "data" / "catalog.json").write_text(json.dumps({
+                "problems": [
+                    {"id": "wp-toy", "kind": "open", "difficulty": 40, "decl": "WpToy.thm", "module": "WpToy", "file": "statements/wp-toy.lean", "lean": "theorem thm : True := sorry"},
+                    {"id": "Erdos999", "kind": "open", "difficulty": 50, "decl": "Erdos999.thm", "module": "Erdos999", "file": "statements/Erdos999.lean", "lean": "theorem thm : True := sorry"},
+                ]
+            }), encoding="utf-8")
+            (root / "data" / "statements.json").write_text("{}", encoding="utf-8")
+            h_cands = scanner.scan_candidates(root, tier="hydrogen", limit=10)
+            p_cands = scanner.scan_candidates(root, tier="prepass", limit=10)
+            self.assertEqual([c["id"] for c in h_cands], [])
+            self.assertEqual({c["id"] for c in p_cands}, {"wp-toy", "Erdos999"})
+
     def test_reduction_step_scanning(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
