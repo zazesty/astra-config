@@ -1,0 +1,18 @@
+[Unit]
+Description=Stage 1 deterministic OMA review-backlog sweeper ($0 tokens)
+Wants=network-online.target oma-proof-history.service
+After=network-online.target oma-proof-history.service
+
+[Service]
+Type=oneshot
+User=root
+Environment=HOME=/root
+StateDirectory=oma-eval
+StateDirectoryMode=0700
+UMask=0077
+WorkingDirectory=/var/lib/oma-eval
+ExecStart=/usr/bin/python3 -u /root/astra-config/scripts/oma-sweeper.py --limit 60 --seconds 600
+TimeoutStartSec=12min
+Nice=10
+CPUAccounting=yes
+MemoryAccounting=yes

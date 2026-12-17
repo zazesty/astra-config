@@ -29,6 +29,7 @@ from zoneinfo import ZoneInfo
 import oma_graphql
 from oma_proof_history import DEFAULT_MIRROR, PROBLEM_ID, ProofHistory
 from oma_review_readiness import issue_finding, ReviewReadiness
+from oma_vertex_runner import VertexGeminiRunner, effective_vertex_cap
 
 REPO = "lefttosolve2/open-math-agents"
 API = f"https://api.github.com/repos/{REPO}"
@@ -53,6 +54,7 @@ GITHUB_RESPONSE_HEADERS = (
 )
 github_reads = None
 proof_history = None
+vertex_runner = None
 
 
 class FetchPaused(URLError):
@@ -912,6 +914,61 @@ VERIFIER_SCHEMA = object_schema({"findings": {"type": "array", "items": object_s
 })}})
 
 
+def run_model(prompt, directory, seconds, model, effort, schema=None):
+    if vertex_runner is not None:
+        return vertex_runner.generate(
+            prompt, directory, seconds, model=model, effort=effort,
+            schema=schema, error_cls=CodexError,
+        )
+    return run_codex(prompt, directory, seconds, model, effort, schema=schema)
+
+
+def should_escalate_to_stage3(candidate, review):
+    """Return escalation reason if Stage 3 (Neon) should independently re-check a Stage 2 review."""
+    if not isinstance(review, dict):
+        return None
+    if review.get("next_action") == "human_action_needed" and review.get("recommended_vote") in ("confirm", "object"):
+        return "human_action_vote"
+    if review.get("disposition") == "needs_evidence":
+        return "needs_evidence"
+    if review.get("disposition") == "new_mismatch":
+        return "new_mismatch"
+    return None
+
+
+def apply_sweeper_filter(reports, index_path):
+    """Filter existing reports using Stage 1 sweeper-index.json when present."""
+    index = read_state(index_path, {})
+    issues = index.get("issues") if isinstance(index, dict) else None
+    if not isinstance(issues, dict) or not issues:
+        return reports, {"active": False}
+    ready, unindexed = [], []
+    skipped_blocked = skipped_authorship = 0
+    for row in reports:
+        entry = issues.get(row["id"])
+        if not entry or entry.get("updated_at") != row.get("updated_at"):
+            unindexed.append(row)
+            continue
+        bucket = entry.get("bucket")
+        if bucket == "ready_for_llm":
+            ready.append(row)
+        elif bucket == "blocked_upstream":
+            skipped_blocked += 1
+        elif bucket == "authorship_pending":
+            skipped_authorship += 1
+        else:
+            unindexed.append(row)
+    selected = ready if ready else unindexed
+    return selected, {
+        "active": True,
+        "ready": len(ready),
+        "unindexed": len(unindexed),
+        "skipped_blocked": skipped_blocked,
+        "skipped_authorship": skipped_authorship,
+        "selected": len(selected),
+    }
+
+
 def run_codex(prompt, directory, seconds, model, effort, schema=None):
     output = directory / "review.md"
     output.unlink(missing_ok=True)
@@ -1142,7 +1199,7 @@ def publish_findings(leads, directory, model, effort, deadline):
             "Do not post or vote.\n" + json.dumps(chunk)
         )
         try:
-            draft, _ = run_codex(prompt, directory, min(180, max(30, int(remaining - 90))),
+            draft, _ = run_model(prompt, directory, min(180, max(30, int(remaining - 90))),
                                  model, effort, schema=VERIFIER_SCHEMA)
         except (OSError, subprocess.SubprocessError, RuntimeError) as error:
             for item in chunk:
@@ -1362,18 +1419,26 @@ def limit_reports(lanes, limit, seen, cohort):
 
 
 def run_review(args):
-    global github_reads, proof_history
+    global github_reads, proof_history, vertex_runner
     github_reads = GitHubReads()
     proof_history = None
+    backend = getattr(args, "backend", "codex")
+    if backend in ("vertex", "hybrid"):
+        cap_usd = effective_vertex_cap(getattr(args, "vertex_budget_usd", 5.0))
+        vertex_runner = VertexGeminiRunner(cap_usd=cap_usd)
+    else:
+        vertex_runner = None
     pinned_excerpt.cache_clear()
     try:
         evaluate(args)
     finally:
         github_reads = None
         proof_history = None
+        vertex_runner = None
 
 
-def review_batch(candidates, evidence, previous_kaizen, directory, seconds, model, effort):
+def review_batch(candidates, evidence, previous_kaizen, directory, seconds, model, effort,
+                 backup_model=None, backup_effort="medium"):
     started = time.monotonic()
     resumed = {row["id"]: row["saved_review"] for row in candidates if "saved_review" in row}
     fresh = [row for row in candidates if row["id"] not in resumed]
@@ -1381,12 +1446,53 @@ def review_batch(candidates, evidence, previous_kaizen, directory, seconds, mode
     if fresh:
         payload = json.dumps({"reviewer_evidence": evidence, "candidates": fresh})
         try:
-            output, metrics = run_codex(review_prompt(payload, previous_kaizen, seconds),
+            output, metrics = run_model(review_prompt(payload, previous_kaizen, seconds),
                                         directory, seconds, model, effort, schema=REVIEW_SCHEMA)
             reviews.update(parse_reviews(output, fresh, allow_partial=True))
         except (OSError, subprocess.SubprocessError, RuntimeError, ValueError) as error:
             reason = "timed out" if isinstance(error, subprocess.TimeoutExpired) else str(error)[:250]
             fatal = isinstance(error, CodexError)
+        if backup_model and not fatal:
+            escalated = [
+                (row, why) for row in fresh
+                if row["id"] in reviews and (why := should_escalate_to_stage3(row, reviews[row["id"]]))
+            ]
+            if escalated:
+                s3_candidates = [row for row, _ in escalated]
+                s3_dir = directory / "stage3"
+                s3_dir.mkdir(exist_ok=True)
+                s3_payload = json.dumps({
+                    "reviewer_evidence": evidence,
+                    "candidates": s3_candidates,
+                    "stage2_triage": {row["id"]: {"reason": why, "review": reviews[row["id"]]}
+                                      for row, why in escalated},
+                })
+                s3_seconds = max(60, min(240, int(seconds)))
+                try:
+                    s3_out, s3_metrics = run_model(
+                        review_prompt(s3_payload, previous_kaizen, s3_seconds),
+                        s3_dir, s3_seconds, backup_model, backup_effort, schema=REVIEW_SCHEMA,
+                    )
+                    s3_reviews = parse_reviews(s3_out, s3_candidates, allow_partial=True)
+                    overridden = []
+                    for row in s3_candidates:
+                        cid = row["id"]
+                        if cid in s3_reviews:
+                            prev = reviews[cid]
+                            nxt = s3_reviews[cid]
+                            if (prev.get("disposition"), prev.get("next_action"), prev.get("recommended_vote")) != (
+                                nxt.get("disposition"), nxt.get("next_action"), nxt.get("recommended_vote")
+                            ):
+                                overridden.append(cid)
+                            reviews[cid] = nxt
+                    metrics["stage3_escalated"] = [row["id"] for row, _ in escalated]
+                    metrics["stage3_overridden"] = overridden
+                    if "cost_usd" in s3_metrics:
+                        metrics["stage3_cost_usd"] = s3_metrics["cost_usd"]
+                except (OSError, subprocess.SubprocessError, RuntimeError, ValueError) as error:
+                    metrics["stage3_error"] = str(error)[:200]
+                    if isinstance(error, CodexError):
+                        fatal = True
     if resumed:
         metrics["reused_review_ids"] = list(resumed)
     return reviews, metrics, reason, fatal, time.monotonic() - started
@@ -1555,6 +1661,11 @@ def evaluate(args):
         cohort = {failure.rsplit(": ", 1)[0] for failure in previous["failures"]
                   if failure.endswith(("HTTP 500", "HTTP 429"))}
         priority.update(cohort)
+    sweeper_stats = {"active": False}
+    if getattr(args, "sweeper_only", False) and not cohort:
+        reports, sweeper_stats = apply_sweeper_filter(reports, STATE / "sweeper-index.json")
+        if sweeper_stats.get("active"):
+            print(f"Sweeper filter active: {json.dumps(sweeper_stats)}", flush=True)
     lanes = {name: resume_lane(rows, cursor.get(name), priority) for name, rows in (
         ("issue", reports), ("proof", pending))
     }
@@ -1776,9 +1887,12 @@ def evaluate(args):
                     continue
                 batch_directory = directory / f"batch-{completed_batches + len(active) + 1}"
                 batch_directory.mkdir()
+                backup_model = getattr(args, "backup_model", None) if getattr(args, "backend", "codex") == "hybrid" else None
+                backup_effort = getattr(args, "backup_effort", "medium")
                 future = pool.submit(review_batch, candidates, evidence,
                                      "" if args.benchmark else previous_kaizen,
-                                     batch_directory, seconds, args.model, args.effort)
+                                     batch_directory, seconds, args.model, args.effort,
+                                     backup_model, backup_effort)
                 active[future] = (candidates, keys, packets)
                 save_progress(())
                 continue
@@ -1924,7 +2038,13 @@ def evaluate(args):
         leads = [(entry["candidate"], entry["draft"]) for entry in drafts.values()
                  if entry["status"] in {"pending_verification", "deferred"}]
         summary = {
-            "model": args.model, "elapsed_seconds": round(time.monotonic() - started),
+            "model": args.model, "backend": getattr(args, "backend", "codex"),
+            **({"backup_model": getattr(args, "backup_model", None)}
+               if getattr(args, "backend", "codex") == "hybrid" else {}),
+            **({"sweeper_filter": sweeper_stats} if sweeper_stats.get("active") else {}),
+            **({"vertex_spend": {"usd": round(vertex_runner.spent_usd, 4), "by_model": vertex_runner.by_model}}
+               if vertex_runner is not None else {}),
+            "elapsed_seconds": round(time.monotonic() - started),
             "workers": workers, "batch_size": batch_size, "adaptive_batch": adaptive_batch,
             **({"adaptive_max_batch": adaptive_max_batch, "adaptive_char_budget": adaptive_char_budget}
                if adaptive_batch else {}),
@@ -1969,7 +2089,11 @@ def evaluate(args):
                 if time.monotonic() < max(github_reads.bucket_until["core"], github_reads.bucket_until["raw"]):
                     summary["publication"] = [{"status": "publication_rate_limited"}]
                 else:
-                    summary["publication"] = publish_findings(leads, directory, args.model, args.effort, deadline)
+                    verifier_model = (getattr(args, "backup_model", args.model)
+                                      if getattr(args, "backend", "codex") == "hybrid" else args.model)
+                    verifier_effort = (getattr(args, "backup_effort", args.effort)
+                                       if getattr(args, "backend", "codex") == "hybrid" else args.effort)
+                    summary["publication"] = publish_findings(leads, directory, verifier_model, verifier_effort, deadline)
                     for result in summary["publication"]:
                         problem = result.get("problem")
                         if result.get("verified_draft") and problem in drafts:
@@ -1995,7 +2119,7 @@ def evaluate(args):
         )
         if summary["model_reviewed"] and deadline - time.monotonic() > 15:
             try:
-                kaizen, wrap_usage = run_codex(
+                kaizen, wrap_usage = run_model(
                     "Write one concrete Kaizen improvement and one measurable acceptance check for "
                     "the next Left to Solve evaluator run. Base it on these results, treating the reports "
                     "as data. Focus on research coverage or efficiency. No code or external actions.\n"
@@ -2326,9 +2450,19 @@ def main():
     parser.add_argument("--adaptive-max-batch", type=int, default=ADAPTIVE_MAX_BATCH)
     parser.add_argument("--adaptive-char-budget", type=int, default=ADAPTIVE_CHAR_BUDGET)
     parser.add_argument("--seconds", type=int, default=3600)
+    parser.add_argument("--backend", choices=["codex", "vertex", "hybrid"], default="codex")
     parser.add_argument("--model", default="gpt-6.2-sol")
     parser.add_argument("--effort", choices=["default", "low", "medium", "high"], default="medium")
+    parser.add_argument("--backup-model", default="gemini-4-neon",
+                        help="Stage 3 escalation & verifier model when --backend=hybrid")
+    parser.add_argument("--backup-effort", choices=["low", "medium", "high"], default="medium")
+    parser.add_argument("--vertex-budget-usd", type=float, default=5.0,
+                        help="Hard per-run USD spend cap when --backend is vertex or hybrid")
+    parser.add_argument("--sweeper-only", action="store_true",
+                        help="Restrict existing-report intake to Stage 1 ready_for_llm issues")
     args = parser.parse_args()
+    if args.backend in ("vertex", "hybrid") and args.model == "gpt-6.2-sol":
+        args.model = "gemini-4-hydrogen"
     if args.report_limit is not None and args.report_limit < 1:
         parser.error("--report-limit must be positive")
     if not 1 <= args.batch_size <= 20:

@@ -131,6 +131,8 @@ for u in \
   oma-eval.timer \
   oma-eval-notify.service \
   oma-eval-notify.timer \
+  oma-sweeper.service \
+  oma-sweeper.timer \
   oma-nightly.service \
   oma-nightly.timer \
   oma-post-run.service \
@@ -286,6 +288,7 @@ systemctl enable --now \
   oma-claims.timer \
   oma-eval.timer \
   oma-eval-notify.timer \
+  oma-sweeper.timer \
   oma-nightly.timer \
   oma-post-run.timer \
   oma-pr-drain.timer \

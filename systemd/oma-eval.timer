@@ -2,8 +2,8 @@
 Description=Evaluate Left to Solve review queues daily
 
 [Timer]
-# Resume Dec 19, 2026 and end after the Jan 11, 2027 run (ChatGPT Plus sub ends).
-OnCalendar=2026-12-19..31 03:00:00 America/Los_Angeles
+# Resume Dec 17, 2026 and end after the Jan 11, 2027 run (ChatGPT Plus sub ends).
+OnCalendar=2026-12-17..31 03:00:00 America/Los_Angeles
 OnCalendar=2027-01-01..11 03:00:00 America/Los_Angeles
 Persistent=true
 
