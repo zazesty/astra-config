@@ -72,8 +72,7 @@ class ProofHistory:
         }
         policy = ["-c", "protocol.allow=never"]
         if network:
-            policy.extend(["-c", "protocol.https.allow=always", "-c", "credential.helper=",
-                           "-c", "fetch.negotiationAlgorithm=skipping"])
+            policy.extend(["-c", "protocol.https.allow=always", "-c", "credential.helper="])
         return subprocess.run(["git", *policy, *args],
                               env=env, check=True, capture_output=True, text=True,
                               timeout=timeout).stdout
