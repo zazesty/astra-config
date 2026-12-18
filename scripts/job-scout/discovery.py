@@ -14,11 +14,23 @@ import requests
 
 CITIES = ("Fremont", "Hayward", "San Leandro", "Newark", "Union City", "Oakland",
           "Berkeley", "Alameda", "Emeryville", "Richmond", "San Lorenzo", "Castro Valley")
-TRADE = re.compile(r"machin|metal|steel|alumin|tool[ &]|fabricat|precision|sheet.?metal|mfg|manufactur|"
+TRADE = re.compile(r"machin|metal|steel|alumin|ironworks|tool[ &]|fabricat|precision|sheet.?metal|mfg|manufactur|"
                    r"laser|plastics?|mold|packaging|extrus|castings?|stamping|automation|robotics?|systems|"
                    r"bio(?:tech|science)|medical|surgical|devices|ceramic|industrial|optics|semiconductor|"
                    r"glass|instrument|electronics|assembly|engineer|components?|industries|equipment|"
                    r"technolog|pharma|laboratories|polymers|processing|foods?|printing|cable|circuits?", re.I)
+
+# Curated East Bay metal service centers & raw-stock distributors kept in the directory pool.
+METAL_SERVICE_CENTERS = [
+    {"name": "Alco Iron & Metal", "city": "San Leandro", "site": "https://alcometals.com", "directory": "curated:metal-service"},
+    {"name": "Naylor Steel", "city": "Hayward", "site": "https://naylorsteel.com", "directory": "curated:metal-service"},
+    {"name": "Coast Aluminum", "city": "Hayward", "site": "https://coastaluminum.com", "directory": "curated:metal-service"},
+    {"name": "Industrial Metal Service", "city": "Hayward", "site": "https://industrialmetalservice.com", "directory": "curated:metal-service"},
+    {"name": "TCI Aluminum", "city": "Hayward", "site": "https://tcialuminum.com", "directory": "curated:metal-service"},
+    {"name": "EMJ Metals", "city": "Hayward", "site": "https://emjmetals.com", "directory": "curated:metal-service"},
+    {"name": "McNichols", "city": "Hayward", "site": "https://mcnichols.com", "directory": "curated:metal-service"},
+    {"name": "PDM Steel Service Centers", "city": "Hayward", "site": "https://pdmsteel.com", "directory": "curated:metal-service"},
+]
 SKIP = re.compile(r"scrap|recycl|auto body|dent(al|ist)|liquor|jewelry|jeweler|roofing|windows & doors|"
                   r"plumbing|disposal|flooring|pawn|cabinet|restaurant|landscap|\brental|kitchen|dental|"
                   r"A (?:and|&) D Precision|aerospace|electrician|welding service|repair|HVAC|upholstery",re.I)
@@ -41,6 +53,8 @@ def directory_page(page, city, source):
 
 def directory(fetch):
     entries = {}
+    for center in METAL_SERVICE_CENTERS:
+        entries.setdefault(center["site"].replace("://www.", "://"), dict(center))
     for city in CITIES:
         root = "https://usabusinesssearch.com/california/" + city.lower().replace(" ", "-") + "/manufacturing/"
         for n in range(1, 7):
@@ -397,7 +411,8 @@ def discover(scout, now, stats, low=True, persist=True, get=public_page):
         rows.sort(key=lambda r: (not r.get("active"), not r.get("info",{}).get("careers"), r.get("checked","")))
         rows = rows[:300]
     names = set()
-    term = ("material handler", "machine shop helper", "manufacturing forklift", "CNC operator")[now.toordinal()%4]
+    terms = ("material handler", "metal service center", "machine shop helper", "manufacturing forklift", "steel distributor", "CNC operator")
+    term = terms[now.toordinal() % len(terms)]
     for source, base in [
             ("linkedin","https://www.linkedin.com/jobs/search/?" + url.urlencode({"keywords":term,"location":"Fremont, CA"}))]:
         try:

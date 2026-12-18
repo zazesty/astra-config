@@ -838,5 +838,23 @@ check("simple zero-login web application form produces invited action",
 check("password/login web form is rejected", len(wf_login) == 0)
 check("non-application newsletter form is rejected", len(wf_news) == 0)
 
+# 12. Systems roles paused, Maintenance Mechanic excluded, metal service centers boosted & seeded.
+check("Systems software roles blocked by permitted() while SYSTEMS_ROLES is False",
+      not scout.permitted({
+          "kind": "online", "source": "greenhouse", "resume": "Systems",
+          "location": "US Remote", "company": "Natera (US Remote)",
+          "title": "Forward Deployed AI Solutions Engineer", "url": "https://job-boards.greenhouse.io/natera/jobs/1",
+      }, dated_today))
+check("Maintenance Mechanic excluded from job classification",
+      scout.classify_job("Maintenance Mechanic", "Oakland, CA", "EBMUD", "Repair pumps and valves.") is None)
+msc_fit = scout.classify_job("Forklift Operator", "Hayward, CA", "Bay Metal Service Center", "Stage production parts.")
+gen_fit = scout.classify_job("Forklift Operator", "Hayward, CA", "Acme Manufacturing", "Stage production parts.")
+check("metal service center forklift outranks generic manufacturing forklift",
+      msc_fit is not None and gen_fit is not None and msc_fit["score"] > gen_fit["score"])
+seeded = discovery.directory(lambda *a, **kw: "")
+check("curated East Bay metal service centers are seeded in directory()",
+      any(r["name"] == "Alco Iron & Metal" for r in seeded)
+      and any(r["name"] == "EMJ Metals" for r in seeded))
+
 print(f"\njob-scout tests: {passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)

@@ -43,6 +43,8 @@ MAX_ITEMS = 7
 RESERVE_TARGET = 20
 # School hold. Do not restart unsolicited outreach on a calendar date.
 COLD_OUTREACH = False
+# Pause long-cycle Systems/software roles while prioritizing hands-on forklift & shop tracks.
+SYSTEMS_ROLES = False
 MIN_ITEMS = 2
 MAX_MINUTES = 60
 STALE_DAYS = 29
@@ -653,7 +655,7 @@ EXCLUDED_NICHE_RE = re.compile(
     r"electro[\s-]*mechanical|3pl\b|third[\s-]*party\s*logistics|"
     r"senior\s*engineer|staff\s*engineer|principal\s*engineer|director|manager|vp\b|"
     r"software\s*engineer|accountant|recruiter|sales\s*rep|"
-    r"cdl\b|delivery\s*driver|truck\s*driver|plumber|electrician|hvac\b|carpenter|automotive|auto\s*mechanic|welder\w*|powder[\s-]*coat\s*painter|painter\b"
+    r"cdl\b|delivery\s*driver|truck\s*driver|plumber|electrician|hvac\b|carpenter|automotive|auto\s*mechanic|maintenance\s*mechanic|facilities\s*(?:tech\w*|mechanic|maintenance)|welder\w*|powder[\s-]*coat\s*painter|painter\b"
     r")\b",
     re.I,
 )
@@ -949,6 +951,8 @@ def permitted(item, now):
     if is_weekend(now) and (item.get("phone") or item.get("weekday_only") or item.get("kind") == "warm"):
         return False
     if item.get("kind") == "online":
+        if not SYSTEMS_ROLES and item.get("resume") == "Systems":
+            return False
         if item.get("source") == "workday" or LOGIN_WALL_URL_RE.search(item.get("url", "")):
             return False
         location = item.get("location") or item.get("company", "").rsplit("(", 1)[-1].rstrip(")")
@@ -1224,6 +1228,8 @@ def classify_job(title: str, location: str, company: str, body: str = ""):
         tier = "B"
     else:
         score += 8
+        if re.search(r"\b(?:metal\s*service|steel\s*(?:supply|service|distributor)|aluminum\s*(?:supply|service|distributor)|bar\s*stock)\b", f"{company} {title} {body}", re.I):
+            score += 6
         resume = "Manufacturing"
         category = "mfg-handling"
         tier = "C"
