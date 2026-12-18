@@ -845,6 +845,17 @@ check("Systems software roles blocked by permitted() while SYSTEMS_ROLES is Fals
           "location": "US Remote", "company": "Natera (US Remote)",
           "title": "Forward Deployed AI Solutions Engineer", "url": "https://job-boards.greenhouse.io/natera/jobs/1",
       }, dated_today))
+hybrid_sys = scout.classify_job(
+    "CNC Operator & Manufacturing Systems Technician", "Fremont, CA", "Bay Precision",
+    "Run CNC mill setups, workholding fixtures, and automate shop-floor cell workflows."
+)
+check("hybrid CNC + Systems role stays Machining Tier A and passes permitted()",
+      hybrid_sys is not None and hybrid_sys["resume"] == "Machining" and hybrid_sys["tier"] == "A"
+      and scout.permitted({
+          "kind": "online", "source": "greenhouse", "resume": hybrid_sys["resume"],
+          "location": "Fremont, CA", "company": "Bay Precision (Fremont, CA)",
+          "title": "CNC Operator & Manufacturing Systems Technician", "url": "https://job-boards.greenhouse.io/bay/jobs/1",
+      }, dated_today))
 check("Maintenance Mechanic excluded from job classification",
       scout.classify_job("Maintenance Mechanic", "Oakland, CA", "EBMUD", "Repair pumps and valves.") is None)
 msc_fit = scout.classify_job("Forklift Operator", "Hayward, CA", "Bay Metal Service Center", "Stage production parts.")

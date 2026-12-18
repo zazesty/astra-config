@@ -1216,7 +1216,12 @@ def classify_job(title: str, location: str, company: str, body: str = ""):
     # Pri A = Systems / Automation / Robotics / Mfg-Tech Implementation FIRST;
     # Pri B = Setup-adjacent Machining / Prototype / Fab / Mold SECOND;
     # Pri C = Hybrid mfg forklift / material handling (survival safety net / overflow).
-    if is_systems_auto:
+    if is_systems_auto and (is_machining or (is_local and bool(shop_evidence))):
+        score += 18
+        resume = "Machining"
+        category = "machining/systems-hybrid"
+        tier = "A"
+    elif is_systems_auto:
         score += 18
         resume = "Systems"
         category = "systems/automation"
