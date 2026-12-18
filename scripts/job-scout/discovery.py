@@ -118,6 +118,14 @@ CAREER = re.compile(r"\b(?:careers?|jobs?|employment|opportunities|open position
 ATS = re.compile(r"^https://(?:(?:job-)?boards\.greenhouse\.io|jobs\.lever\.co|jobs\.ashbyhq\.com|[\w-]+\.bamboohr\.com|recruiting\.paylocity\.com/recruiting/jobs/All)/", re.I)
 HR_MAILTO = re.compile(r"mailto:((?:hr|jobs|careers?|employment|recruiting|apply|talent)@[a-z0-9.-]+\.[a-z]{2,})", re.I)
 HIRING_TEXT = re.compile(r"\b(?:resume|résumé|apply|openings?|positions?|hiring|opportunities)\b", re.I)
+FORM_LOGIN_RE = re.compile(
+    r"\b(?:sign\s*in|log\s*in|create\s+(?:an?\s+)?account|register\s+account|forgot\s+password|member\s+login)\b",
+    re.I,
+)
+FORM_APPLY_RE = re.compile(
+    r"\b(?:resume|résumé|cv|apply|application|position|job\s*title|cover\s*letter|work\s*experience|employment|desired\s*role)\b",
+    re.I,
+)
 
 
 def careers(home, markup):
@@ -283,6 +291,56 @@ def email_intake(scout, name, city, address, markup):
     }]
 
 
+def web_form_intake(scout, name, city, address, markup):
+    """Turn a zero-login East Bay shop careers page with a simple application form into an invited action."""
+    if scout.LOGIN_WALL_URL_RE.search(address) or scout.LOGIN_WALL_HTML_RE.search(markup):
+        return []
+    text = " ".join(visible(scout, markup).split())
+    if scout.DEFENSE_MARKETING.search(text) or not HIRING_TEXT.search(text):
+        return []
+    if not scout.local_job_location(f"{city}, CA") or address in (MOSS, EFCO, QUARTZ):
+        return []
+    for form in re.findall(r"<form\b[^>]*>.*?</form>", markup, re.I | re.S):
+        if re.search(r"""<input\b[^>]*type=["']?password\b""", form, re.I) or FORM_LOGIN_RE.search(form):
+            continue
+        fields = re.findall(r"<(?:input|textarea|select)\b[^>]*>", form, re.I)
+        visible_fields = []
+        has_email = False
+        has_file = False
+        for f in fields:
+            m = re.search(r"""type=["']?([a-z0-9_-]+)""", f, re.I)
+            ftype = m.group(1).lower() if m else ("textarea" if f.lower().startswith("<textarea") else "text")
+            if ftype in ("hidden", "submit", "button", "reset", "image"):
+                continue
+            visible_fields.append(ftype)
+            if ftype == "email" or re.search(r"\bemail\b", f, re.I):
+                has_email = True
+            if ftype == "file":
+                has_file = True
+        if not (2 <= len(visible_fields) <= 25) or not has_email:
+            continue
+        if not (has_file or FORM_APPLY_RE.search(form)):
+            continue
+        action = (
+            "Zero-login web application form. Submit your manufacturing/machining résumé "
+            "and ask about 1st-shift production, material handling, or shop openings."
+        )
+        return [{
+            "kind": "online", "source": "intake", "invited": True,
+            "id": "intake-" + hashlib.sha1(address.encode()).hexdigest()[:12],
+            "title": "Simple online application form",
+            "location": f"{city}, CA",
+            "company": f"{name} ({city}, CA)",
+            "employer": name,
+            "url": address,
+            "action": action,
+            "est_min": 8,
+            "resume": "Manufacturing",
+            "score": 26,
+        }]
+    return []
+
+
 def employer_scan(scout, record, now, get):
     home, raw = get(record["site"])
     if scout.DEFENSE_MARKETING.search(visible(scout, raw)):
@@ -308,7 +366,10 @@ def employer_scan(scout, record, now, get):
             continue
     boards = list(dict.fromkeys(k for k in [page, *links, *home_links] if ATS.match(k)))[:3]
     if not jobs and not boards:
-        jobs.extend(email_intake(scout, record["name"], record.get("city", ""), page, markup))
+        jobs.extend(
+            email_intake(scout, record["name"], record.get("city", ""), page, markup)
+            or web_form_intake(scout, record["name"], record.get("city", ""), page, markup)
+        )
     return {"careers": page, "boards": boards}, jobs
 
 

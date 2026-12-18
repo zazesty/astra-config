@@ -1701,7 +1701,8 @@ def _days_since(iso_ts: str | None, now_dt: dt.datetime):
         ts = dt.datetime.fromisoformat(iso_ts.replace("Z", "+00:00"))
         if ts.tzinfo is None:
             ts = ts.replace(tzinfo=dt.timezone.utc)
-        return (now_dt.astimezone(dt.timezone.utc) - ts.astimezone(dt.timezone.utc)).total_seconds() / 86400.0
+        now_local = now_dt.astimezone(PT) if now_dt.tzinfo else now_dt.replace(tzinfo=PT)
+        return (now_local.date() - ts.astimezone(PT).date()).days
     except ValueError:
         return 999
 
@@ -2290,18 +2291,60 @@ def reserve_for(jobs, state, now_dt):
     return result
 
 
+def render_empty_or_error_email(now_dt: dt.datetime, source_stats: dict, error_msg: str | None = None):
+    date_label = now_dt.strftime("%a %b %-d")
+    errored = [
+        f"{name} ({st.get('err', 0)} err, {st.get('ok', 0)} ok)"
+        for name, st in source_stats.items()
+        if isinstance(st, dict) and st.get("err")
+    ]
+    if error_msg:
+        subject = f"Job Scout — {date_label} (error)"
+        text_body = f"Job Scout hit an error on {date_label}:\n\n{error_msg}\n"
+        html_body = (
+            f"<p><strong>Job Scout hit an error on {html.escape(date_label)}:</strong></p>"
+            f"<pre>{html.escape(error_msg)}</pre>"
+        )
+        return subject, html_body, text_body
+    if errored:
+        subject = f"Job Scout — {date_label} (0 items; source errors)"
+        err_lines = "\n".join(f"- {e}" for e in errored)
+        err_items = "".join(f"<li>{html.escape(e)}</li>" for e in errored)
+        text_body = (
+            "No eligible job actions came up in this scan.\n\n"
+            f"Sources with errors:\n{err_lines}\n"
+        )
+        html_body = (
+            "<p>No eligible job actions came up in this scan.</p>"
+            f"<p><strong>Sources with errors:</strong></p><ul>{err_items}</ul>"
+        )
+        return subject, html_body, text_body
+    subject = f"Job Scout — {date_label} (0 new items)"
+    text_body = "No eligible job actions came up in this scan.\n"
+    html_body = "<p>No eligible job actions came up in this scan.</p>"
+    return subject, html_body, text_body
+
+
 def run_daily(
     dry_run: bool = False,
     override_date: str | None = None,
     *,
     send_at: dt.datetime | None = None,
     delivery_key: str | None = None,
-    send_empty: bool = False,
+    send_empty: bool = True,
 ):
     now_dt = send_at or now_pt(override_date)
     cfg = load_or_init_config()
     source_stats: dict = {}
-    online_jobs = candidate_pool(now_dt, source_stats, not dry_run)
+    try:
+        online_jobs = candidate_pool(now_dt, source_stats, not dry_run)
+    except Exception as exc:
+        err_detail = f"{type(exc).__name__}: {exc}"
+        print(f"job-scout: fatal error ({err_detail})", file=sys.stderr)
+        if not dry_run:
+            subject, html_body, text_body = render_empty_or_error_email(now_dt, source_stats, error_msg=err_detail)
+            send_resend_email(subject, html_body, text_body, delivery_key=delivery_key)
+        return 1
 
     if send_at and not dry_run:
         while (remaining := send_at.timestamp() - time.time()) > 0:
@@ -2323,9 +2366,7 @@ def run_daily(
         if items:
             subject, html_body, text_body = render_email(items, cfg, now_dt)
         else:
-            subject = f"Job Scout — {now_dt.strftime('%a %b %-d')}"
-            text_body = "No eligible job actions came up in this scan.\n"
-            html_body = "<p>No eligible job actions came up in this scan.</p>"
+            subject, html_body, text_body = render_empty_or_error_email(now_dt, source_stats)
         if dry_run:
             print(f"SUBJECT: {subject}\n")
             print(f"SOURCE STATS: {json.dumps(source_stats)}\n")

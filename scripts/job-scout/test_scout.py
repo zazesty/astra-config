@@ -781,5 +781,62 @@ check("scheduled send waits for the target and sends an explicit empty digest",
 check("one-time email receipt prevents resending on an invocation retry",
       second == 0 and scheduled_send.call_count == 1 and "test-delivery" in delivery_state["deliveries"])
 
+# 9. Calendar-day 3-day cooldown ignores timer jitter (57s shy of 72h still resurfaces).
+jitter_now = dt.datetime(2026, 12, 17, 7, 30, 21, tzinfo=scout.PT)
+check("3-day cooldown uses calendar days despite 57s timer jitter",
+      scout._days_since("2026-12-14T15:31:18Z", jitter_now) == 3
+      and scout._days_since("2026-12-15T15:31:14Z", jitter_now) == 2)
+
+# 10. Empty/error runs email by default with source error details and fatal errors.
+def _pool_with_err(now_dt, stats, persist):
+    stats["linkedin"] = {"ok": 0, "err": 1, "hits": 0}
+    stats["greenhouse"] = {"ok": 22, "err": 0, "hits": 0}
+    return []
+
+with (
+    patch.object(scout, "state_lock", return_value=nullcontext()),
+    patch.object(scout, "load_state", return_value={"items": {}}),
+    patch.object(scout, "load_or_init_config", return_value=cfg),
+    patch.object(scout, "save_state"),
+    patch.object(scout, "candidate_pool", side_effect=_pool_with_err),
+    patch.object(scout, "select_daily_items", return_value=[]),
+    patch.object(scout, "record_run_metrics"),
+    patch.object(scout, "send_resend_email", return_value=True) as err_send,
+):
+    rc_err = scout.run_daily(override_date="2026-12-17")
+check("empty run with scraper errors emails by default and lists failing sources",
+      rc_err == 0 and err_send.call_count == 1
+      and "source errors" in err_send.call_args.args[0]
+      and "linkedin (1 err, 0 ok)" in err_send.call_args.args[2])
+
+with (
+    patch.object(scout, "load_or_init_config", return_value=cfg),
+    patch.object(scout, "candidate_pool", side_effect=RuntimeError("boom")),
+    patch.object(scout, "send_resend_email", return_value=True) as fatal_send,
+):
+    rc_fatal = scout.run_daily(override_date="2026-12-17")
+check("fatal error in run_daily emails error notice and returns 1",
+      rc_fatal == 1 and fatal_send.call_count == 1
+      and "(error)" in fatal_send.call_args.args[0]
+      and "RuntimeError: boom" in fatal_send.call_args.args[2])
+
+# 11. Simple zero-login web application forms are accepted; login & newsletter forms rejected.
+simple_form_html = """<html><body><h1>Careers</h1><p>Apply now for open positions.</p>
+<form action="/apply"><input type="text" name="name"><input type="email" name="email">
+<input type="file" name="resume"><button type="submit">Apply</button></form></body></html>"""
+login_form_html = """<html><body><h1>Careers</h1><p>Apply now for open positions.</p>
+<form action="/login"><input type="email" name="email"><input type="password" name="pw">
+<button type="submit">Sign In</button></form></body></html>"""
+newsletter_html = """<html><body><h1>Careers</h1><p>Hiring soon.</p>
+<form action="/subscribe"><input type="text" name="name"><input type="email" name="email">
+<button type="submit">Subscribe</button></form></body></html>"""
+wf_ok = discovery.web_form_intake(scout, "Acosta Mfg", "San Leandro", "https://acostamfg.com/careers", simple_form_html)
+wf_login = discovery.web_form_intake(scout, "Portal Corp", "Fremont", "https://portal.example/careers", login_form_html)
+wf_news = discovery.web_form_intake(scout, "News Corp", "Fremont", "https://news.example/careers", newsletter_html)
+check("simple zero-login web application form produces invited action",
+      len(wf_ok) == 1 and wf_ok[0]["title"] == "Simple online application form")
+check("password/login web form is rejected", len(wf_login) == 0)
+check("non-application newsletter form is rejected", len(wf_news) == 0)
+
 print(f"\njob-scout tests: {passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)
