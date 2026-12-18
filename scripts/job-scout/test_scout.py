@@ -586,7 +586,7 @@ with patch.object(discovery, "directory", return_value=fixture_rows) as fetch_di
     daily_stats = {}
     actions = discovery.discover(scout, sat, daily_stats, get=fixture_page)
     check("invited applications survive unavailable aggregators", len(actions)==1 and actions[0]["invited"]
-          and daily_stats["linkedin"]["err"] and daily_stats["indeed"]["err"])
+          and daily_stats["linkedin"]["err"] and "indeed" not in daily_stats)
     check("thin reserve expands discovery", daily_stats["directory"]["ok"]==60)
     discovery.discover(scout, sun, daily_stats, low=False, get=fixture_page)
     check("rotate without reloading directory daily", daily_stats["directory"]["ok"]==36

@@ -399,8 +399,7 @@ def discover(scout, now, stats, low=True, persist=True, get=public_page):
     names = set()
     term = ("material handler", "machine shop helper", "manufacturing forklift", "CNC operator")[now.toordinal()%4]
     for source, base in [
-            ("linkedin","https://www.linkedin.com/jobs/search/?" + url.urlencode({"keywords":term,"location":"Fremont, CA"})),
-            ("indeed","https://www.indeed.com/jobs?" + url.urlencode({"q":term,"l":"Hayward, CA"}))]:
+            ("linkedin","https://www.linkedin.com/jobs/search/?" + url.urlencode({"keywords":term,"location":"Fremont, CA"}))]:
         try:
             _, body = get(base)
             hits = set(aggregator_names(scout, body))
