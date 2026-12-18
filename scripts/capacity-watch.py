@@ -6,9 +6,11 @@ every 7 days while it holds. A clear day sends nothing. Email only.
 
 One noon sample is enough for every line.
 
-  disk    use >= 80% or free < 5 GiB. Drops off under 75% and at least 6 GiB free.
+  disk    combined use across / and attached /mnt/HC_Volume_* mounts
+          >= 80% or combined free < 5 GiB or any mount free < 4 GiB.
+          Drops off under 75%, combined free >= 6 GiB, and every mount >= 5 GiB.
           A full disk means a Hetzner Volume. Leave the grandfathered server alone.
-  inodes  use >= 80%. Drops off under 70%.
+  inodes  worst mount use >= 80%. Drops off under 70%.
   memory  available < 256 MiB and swap used > 512 MiB.
   load    1-minute load above twice the CPU count.
 """
@@ -30,15 +32,48 @@ GIB = 1024**3
 MIB = 1024**2
 
 
+def _disk_mounts() -> list[str]:
+    mounts = ["/"]
+    mnt = Path("/mnt")
+    if mnt.is_dir():
+        for entry in sorted(mnt.iterdir()):
+            if entry.name.startswith("HC_Volume_") and os.path.ismount(entry):
+                mounts.append(str(entry))
+    seen_devs: set[int] = set()
+    unique: list[str] = []
+    for path in mounts:
+        dev = os.stat(path).st_dev
+        if dev not in seen_devs:
+            seen_devs.add(dev)
+            unique.append(path)
+    return unique
+
+
 def sample() -> dict:
-    disk = _df("/")
-    inodes = _df_inodes("/")
+    mount_rows = []
+    total_size = 0
+    total_used = 0
+    total_avail = 0
+    worst_inode_pct = 0.0
+    for path in _disk_mounts():
+        d = _df(path)
+        ino = _df_inodes(path)
+        total_size += d["size"]
+        total_used += d["used"]
+        total_avail += d["avail"]
+        worst_inode_pct = max(worst_inode_pct, ino["pct"])
+        mount_rows.append({"mount": path, "pct": d["pct"], "avail": d["avail"], "size": d["size"]})
+    # Note: df % uses used / (used + avail) to account for ext4 reserved blocks.
+    denom = total_used + total_avail
+    combined_pct = (100.0 * total_used / denom) if denom else 0.0
     mem = _meminfo()
     load1 = float(Path("/proc/loadavg").read_text().split()[0])
     return {
-        "disk_pct": disk["pct"],
-        "disk_free": disk["avail"],
-        "inode_pct": inodes["pct"],
+        "disk_pct": combined_pct,
+        "disk_free": total_avail,
+        "disk_size": total_size,
+        "disk_mounts": mount_rows,
+        "inode_pct": worst_inode_pct,
         "mem_avail": mem["avail"],
         "swap_used": mem["swap_used"],
         "load1": load1,
@@ -51,9 +86,9 @@ def _pct(text: str) -> float:
 
 
 def _df(path: str) -> dict:
-    out = subprocess.check_output(["df", "-B1", "--output=avail,pcent", path], text=True)
-    avail, pct = out.splitlines()[1].split()
-    return {"avail": int(avail), "pct": _pct(pct)}
+    out = subprocess.check_output(["df", "-B1", "--output=size,used,avail,pcent", path], text=True)
+    size, used, avail, pct = out.splitlines()[1].split()
+    return {"size": int(size), "used": int(used), "avail": int(avail), "pct": _pct(pct)}
 
 
 def _df_inodes(path: str) -> dict:
@@ -86,8 +121,11 @@ def evaluate(prev: dict, now: dict, ts: float) -> tuple[dict, str | None, str | 
         elif streaks[name] >= enter_after:
             latched.add(name)
 
-    disk_hot = now["disk_pct"] >= 80 or now["disk_free"] < 5 * GIB
-    disk_clear = now["disk_pct"] < 75 and now["disk_free"] >= 6 * GIB
+    mounts = now.get("disk_mounts") or []
+    mount_hot = any(m["avail"] < 4 * GIB for m in mounts)
+    mount_clear = all(m["avail"] >= 5 * GIB for m in mounts)
+    disk_hot = now["disk_pct"] >= 80 or now["disk_free"] < 5 * GIB or mount_hot
+    disk_clear = now["disk_pct"] < 75 and now["disk_free"] >= 6 * GIB and mount_clear
     inode_hot = now["inode_pct"] >= 80
     inode_clear = now["inode_pct"] < 70
     mem_hot = now["mem_avail"] < 256 * MIB and now["swap_used"] > 512 * MIB
@@ -145,10 +183,15 @@ def _message(kind: str, latched: set[str], now: dict) -> tuple[str, str]:
         if disk_only
         else "This needs cleanup or a bigger VPS."
     )
+    mounts = now.get("disk_mounts") or []
+    disk_line = f"Disk (combined): {now['disk_pct']:.0f}% used, {_fmt_bytes(now['disk_free'])} free."
+    if len(mounts) > 1:
+        parts = [f"{m['mount']} {m['pct']:.0f}% ({_fmt_bytes(m['avail'])} free)" for m in mounts]
+        disk_line += " [" + "; ".join(parts) + "]"
     lines = [
         opener,
         "",
-        f"Disk: {now['disk_pct']:.0f}% used, {_fmt_bytes(now['disk_free'])} free.",
+        disk_line,
         f"Inodes: {now['inode_pct']:.0f}% used.",
         f"Memory available: {_fmt_bytes(now['mem_avail'])}. Swap used: {_fmt_bytes(now['swap_used'])}.",
         f"Load: {now['load1']:.2f} on {now['nproc']} CPUs.",
@@ -265,6 +308,32 @@ def _self_test() -> int:
         "mixed disk mail still names the Volume",
         mixed_body is not None and "Hetzner Volume" in mixed_body and "grandfathered" in mixed_body,
     )
+    low_root = {
+        **base,
+        "disk_pct": 45,
+        "disk_free": 25 * GIB,
+        "disk_mounts": [
+            {"mount": "/", "pct": 90, "avail": 3 * GIB, "size": 38 * GIB},
+            {"mount": "/mnt/HC_Volume_107938454", "pct": 20, "avail": 30 * GIB, "size": 40 * GIB},
+        ],
+    }
+    _, low_subj, low_body = evaluate({}, low_root, 1_000_000.0)
+    check(
+        "per-mount floor alerts even when combined is low",
+        low_subj is not None and "disk" in low_subj and low_body is not None and "/ 90%" in low_body,
+    )
+    recovered_root = {
+        **base,
+        "disk_pct": 45,
+        "disk_free": 25 * GIB,
+        "disk_mounts": [
+            {"mount": "/", "pct": 85, "avail": 5 * GIB, "size": 38 * GIB},
+            {"mount": "/mnt/HC_Volume_107938454", "pct": 20, "avail": 30 * GIB, "size": 40 * GIB},
+        ],
+    }
+    low_state, _, _ = evaluate({}, low_root, 1_000_000.0)
+    rec_state, _, _ = evaluate(low_state, recovered_root, 1_003_600.0)
+    check("per-mount floor clears at 5 GiB free", "disk" not in rec_state["latched"])
     print("capacity-watch self-test:", "pass" if not fails else "fail")
     return 1 if fails else 0
 

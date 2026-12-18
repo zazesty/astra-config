@@ -55,7 +55,7 @@ class ProofHistory:
 
     def refresh_main(self):
         before = self.git("rev-parse", "--verify", f"{MAIN}^{{commit}}").strip()
-        self.git("fetch", "--ipv4", "--quiet", "--no-tags", "--no-auto-maintenance", "--filter=blob:none",
+        self.git("fetch", "--ipv4", "--quiet", "--no-tags", "--filter=blob:none",
                  f"--negotiation-tip={MAIN}", UPSTREAM, f"+{MAIN}:{REFRESH}", network=True, timeout=150)
         incoming = self.git("rev-parse", "--verify", f"{REFRESH}^{{commit}}").strip()
         if incoming != before or not (self.path / "objects/info/commit-graphs/commit-graph-chain").is_file():

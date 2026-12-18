@@ -1,0 +1,6 @@
+[Unit]
+Description=Deterministic weekly disk cache cleanup
+
+[Service]
+Type=oneshot
+ExecStart=/root/astra-config/scripts/disk-cleanup.sh
