@@ -40,6 +40,7 @@ ALERT_FILES = (
 PINNED_MODELS = (
     "x-ai/grok-4.7",
     "google/gemini-4-neon",
+    "google/gemini-helium",
     "google/gemini-4-hydrogen",
     "google/gemini-3.5-flash-lite",
     "~openai/gpt-sol-latest",

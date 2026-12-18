@@ -708,6 +708,7 @@ def self_test() -> int:
     assert classify_card("GOOGLE *YouTube Videos", 999) is None
     assert classify_card("7-ELEVEN 1234", 500) is None
     assert is_google_byok({"provider_name": "google-ai-studio", "model": "google/gemini-4-neon"})
+    assert is_google_byok({"provider_name": "", "model_permaslug": "google/gemini-helium"})
     assert is_google_byok({"provider_name": "", "model_permaslug": "google/gemini-4-hydrogen"})
     assert not is_google_byok({"provider_name": "openai/fast", "model": "openai/gpt-6.1-sol"})
     src_ok = format_source_lines(

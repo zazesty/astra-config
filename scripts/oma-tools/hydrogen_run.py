@@ -8,8 +8,11 @@ import time
 import urllib.error
 import urllib.request
 
+import os
+MODEL_SLUG = os.environ.get("OMA_VERTEX_MODEL", "gemini-helium")
+MODEL_CREDIT = os.environ.get("OMA_VERTEX_CREDIT", "Gemini Helium High")
 ENDPOINT = ("https://aiplatform.googleapis.com/v1/projects/gen-lang-client-0789043233/"
-            "locations/global/publishers/google/models/gemini-4-hydrogen:generateContent")
+            f"locations/global/publishers/google/models/{MODEL_SLUG}:generateContent")
 OUTPUT_LIMIT = 6144
 # Global on-demand USD per million tokens. Reserve above input list price,
 # count reasoning as output, and leave room for the preliminary model probe.
@@ -75,7 +78,7 @@ def remote(command, data="", timeout=90):
 
 def submit(pid):
     command = ("OMA_USE_CHECKER_CGROUP=1 python3 ~/.local/share/astra-oma/batch_submit.py "
-               f'--ids {pid} --batch-size 1 --agent Astra --model "Gemini 4 Hydrogen High"')
+               f'--ids {pid} --batch-size 1 --agent Astra --model "{MODEL_CREDIT}"')
     result = remote(command, timeout=900)
     result.check_returncode()
     for row in json.loads(result.stdout)["results"]:

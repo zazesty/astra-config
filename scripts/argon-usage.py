@@ -55,6 +55,8 @@ def bucket(model: str) -> str:
     m = (model or "").lower()
     if m.startswith("grok"):
         return "grok"
+    if "helium" in m:
+        return "helium"
     if "hydrogen" in m:
         return "hydrogen"
     if "flash" in m:
@@ -148,9 +150,9 @@ def move_grok_children(login: dict, child_grok: dict) -> None:
 
 def scan(epoch: datetime) -> dict:
     children, parents = child_ids()
-    model = {name: blank() for name in ("grok", "argon", "hydrogen", "flash", "other")}
+    model = {name: blank() for name in ("grok", "argon", "helium", "hydrogen", "flash", "other")}
     login = blank()
-    sub = {name: blank() for name in ("all", "grok", "argon", "hydrogen", "flash", "other")}
+    sub = {name: blank() for name in ("all", "grok", "argon", "helium", "hydrogen", "flash", "other")}
     for path in SESSIONS.glob("**/usage.json"):
         try:
             data = json.loads(path.read_text())
@@ -215,6 +217,7 @@ def snapshot(now: datetime, epoch: datetime, scanned: dict) -> dict:
     model = scanned["model"]
     sub = scanned["subagent"]
     sub_pack = pack(sub["all"])
+    sub_pack["helium"] = pack(sub["helium"])
     sub_pack["hydrogen"] = pack(sub["hydrogen"])
     sub_pack["flash"] = pack(sub["flash"])
     sub_pack["argon"] = pack(sub["argon"])
@@ -225,6 +228,7 @@ def snapshot(now: datetime, epoch: datetime, scanned: dict) -> dict:
         "since": epoch.isoformat(),
         "grok": pack(model["grok"]),
         "argon": pack(model["argon"]),
+        "helium": pack(model["helium"]),
         "hydrogen": pack(model["hydrogen"]),
         "flash": pack(model["flash"]),
         "other": pack(model["other"]),

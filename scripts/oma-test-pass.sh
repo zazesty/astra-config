@@ -6,7 +6,7 @@
 # drop its completion callback).
 #
 # Usage:
-#   oma-test-pass.sh [--minutes 25] [--solver agy|agy-gcp|codex|hydrogen] [--require-preflight]
+#   oma-test-pass.sh [--minutes 25] [--solver agy|agy-gcp|codex|helium|hydrogen] [--require-preflight]
 set -euo pipefail
 
 ACTIVE_MIN=25
@@ -23,6 +23,7 @@ while [ $# -gt 0 ]; do
     esac
 done
 case "$SOLVER" in
+    helium) MODEL=gemini-helium; MODEL_CREDIT="Gemini Helium High"; AGENT_CREDIT=astra; REQUIRE_PREFLIGHT=1 ;;
     hydrogen) MODEL=gemini-4-hydrogen; MODEL_CREDIT="Gemini 4 Hydrogen High"; AGENT_CREDIT=astra; REQUIRE_PREFLIGHT=1 ;;
     agy|agy-gcp) MODEL=gemini-4-neon-medium; MODEL_CREDIT="Gemini 4 Neon"; AGENT_CREDIT=antigravity ;;
     codex) MODEL=gpt-6.2-sol; MODEL_CREDIT="GPT-6.2 Sol"; AGENT_CREDIT=codex ;;
@@ -123,7 +124,7 @@ trap cleanup EXIT
 trap 'exit 143' TERM INT
 
 VERTEX_GUARD=(python3 -u "$(dirname "$0")/oma-tools/vertex_spend_guard.py")
-if [ "$SOLVER" = agy-gcp ] || [ "$SOLVER" = hydrogen ]; then
+if [ "$SOLVER" = agy-gcp ] || [ "$SOLVER" = helium ] || [ "$SOLVER" = hydrogen ]; then
     # Do not boot the VM unless the GCP hard cap leaves room for a useful run.
     if ! "${VERTEX_GUARD[@]}" check 3; then
         echo "[$(date -Is)] Vertex hard cap leaves too little for a $SOLVER run; not booting."
@@ -234,8 +235,8 @@ EOF
 
 echo "[$(date -Is)] Launching $SOLVER ($MODEL, wrap-up+kaizen cue at $WRAP_TIME, run budget ${PRINT_MIN}m)..."
 set +e
-if [ "$SOLVER" = hydrogen ]; then
-    run_oma_solver timeout --kill-after=20s "${OUTER_MIN}m" python3 -u "$(dirname "$0")/oma-tools/hydrogen_run.py" \
+if [ "$SOLVER" = helium ] || [ "$SOLVER" = hydrogen ]; then
+    run_oma_solver timeout --kill-after=20s "${OUTER_MIN}m" env OMA_VERTEX_MODEL="$MODEL" OMA_VERTEX_CREDIT="$MODEL_CREDIT" python3 -u "$(dirname "$0")/oma-tools/hydrogen_run.py" \
         "$SCOUT_RUN_ID" "$WRAP_EPOCH" <<<"$SCOUT_SHORTLIST"
     SOLVER_RC=$?
 elif [ "$SOLVER" = codex ]; then

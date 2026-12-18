@@ -25,7 +25,7 @@ from pathlib import Path
 PROJECT = "gen-lang-client-0789043233"
 LEDGER = Path.home() / ".local/state/oma-nightly/vertex-cap.json"
 # USD per million tokens, uncached list (OpenRouter mirror of Vertex global).
-PRICES = {"gemini-4-neon": (3.0, 15.0), "gemini-4-hydrogen": (1.5, 7.5)}
+PRICES = {"gemini-4-neon": (3.0, 15.0), "gemini-helium": (1.5, 7.5), "gemini-4-hydrogen": (1.5, 7.5)}
 UNKNOWN = (3.0, 15.0)
 LAG_SECONDS = 300
 MARGIN_USD = 0.50

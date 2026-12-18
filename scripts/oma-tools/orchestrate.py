@@ -452,7 +452,7 @@ def main() -> int:
     ap.add_argument("--hydrogen-minutes", type=int, default=55)
     ap.add_argument("--prepass-targets", type=int, default=15)
     ap.add_argument("--prepass-seconds", type=int, default=120)
-    ap.add_argument("--hydrogen-model", default="gemini-4-hydrogen-medium")
+    ap.add_argument("--hydrogen-model", "--helium-model", dest="hydrogen_model", default="gemini-helium-medium")
     ap.add_argument("--neon-model", default="gemini-4-neon-medium")
     ap.add_argument("--hydrogen-cap-min", type=int, default=10)
     ap.add_argument("--neon-cap-min", type=int, default=12)
@@ -488,7 +488,7 @@ def main() -> int:
             tier="hydrogen",
             agy_bin=AGY_GCP,
             model_slug=args.hydrogen_model,
-            model_label="Gemini 4 Hydrogen",
+            model_label="Gemini Helium" if "helium" in args.hydrogen_model else "Gemini 4 Hydrogen",
             deadline_epoch=hydrogen_deadline,
             per_batch_min=args.hydrogen_cap_min,
             min_points=15,

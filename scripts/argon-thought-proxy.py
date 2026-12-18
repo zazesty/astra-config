@@ -584,7 +584,7 @@ class Handler(BaseHTTPRequestHandler):
                 parsed, real, sentinel = patch_body(parsed)
                 effort_injected = False
                 if (
-                    "hydrogen" in model.lower()
+                    ("helium" in model.lower() or "hydrogen" in model.lower())
                     and "reasoning_effort" not in parsed
                     and "reasoning" not in parsed
                 ):
@@ -828,13 +828,19 @@ def point_config(path: str) -> None:
         raw=True,
     )
     lines = _set_key(lines, "auth_provider.vertex", "token_ttl_secs", "3000", raw=True)
+    lines = _set_key(lines, "model.helium", "base_url", PROXY_BASE)
+    lines = _set_key(lines, "model.helium", "model", "google/gemini-helium")
+    lines = _set_key(lines, "model.helium", "auth_provider", "vertex")
+    lines = _set_key(lines, "model.helium", "api_backend", "chat_completions")
+    lines = _set_key(lines, "model.helium", "stream_tool_calls", "false", raw=True)
     lines = _set_key(lines, "model.hydrogen", "base_url", PROXY_BASE)
     lines = _set_key(lines, "model.hydrogen", "model", "google/gemini-4-hydrogen")
     lines = _set_key(lines, "model.hydrogen", "auth_provider", "vertex")
     lines = _set_key(lines, "model.hydrogen", "api_backend", "chat_completions")
     lines = _set_key(lines, "model.hydrogen", "stream_tool_calls", "false", raw=True)
+    lines = _set_key(lines, "subagents.models", "helium", "helium")
     lines = _set_key(lines, "subagents.models", "hydrogen", "hydrogen")
-    lines = _set_key(lines, "subagents.models", "general-purpose", "hydrogen")
+    lines = _set_key(lines, "subagents.models", "general-purpose", "helium")
     updated = "".join(lines)
     if updated != original:
         with open(path, "w", encoding="utf-8") as handle:
@@ -977,7 +983,8 @@ def _self_test() -> int:
     check("base_url pointed", f'base_url = "{PROXY_BASE}"' in text)
     check("flash and argon dropped", "[model.flash]" not in text and "[model.argon]" not in text and 'argon = "argon"' not in text and 'flash = "flash"' not in text)
     check("vertex auth provider added", "[auth_provider.vertex]" in text and 'auth_provider = "vertex"' in text and "env_key" not in text)
-    check("pins updated", 'hydrogen = "hydrogen"' in text and 'general-purpose = "hydrogen"' in text)
+    check("pins updated", 'helium = "helium"' in text and 'hydrogen = "hydrogen"' in text and 'general-purpose = "helium"' in text)
+    check("helium model", 'model = "google/gemini-helium"' in text)
     check("hydrogen model", 'model = "google/gemini-4-hydrogen"' in text)
     check("other pin kept", 'explore = "grok-4.7"' in text)
     check("stream flag bare", "stream_tool_calls = false" in text)

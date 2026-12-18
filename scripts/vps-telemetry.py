@@ -56,6 +56,7 @@ DEFAULT_CONFIG = {
 
 CHEAP_MODEL_MARKERS = (
     "flash",
+    "helium",
     "hydrogen",
     "argon",
     "terra",

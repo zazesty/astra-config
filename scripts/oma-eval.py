@@ -2462,7 +2462,7 @@ def main():
                         help="Restrict existing-report intake to Stage 1 ready_for_llm issues")
     args = parser.parse_args()
     if args.backend in ("vertex", "hybrid") and args.model == "gpt-6.2-sol":
-        args.model = "gemini-4-hydrogen"
+        args.model = "gemini-helium"
     if args.report_limit is not None and args.report_limit < 1:
         parser.error("--report-limit must be positive")
     if not 1 <= args.batch_size <= 20:

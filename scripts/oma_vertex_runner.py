@@ -18,6 +18,7 @@ ENDPOINT_TEMPLATE = (
 )
 # Conservative uncached on-demand USD per 1M tokens (Vertex global).
 MODEL_PRICES = {
+    "gemini-helium": (1.50, 7.50),
     "gemini-4-hydrogen": (1.50, 7.50),
     "gemini-4-neon": (3.00, 15.00),
 }
@@ -109,7 +110,7 @@ class VertexGeminiRunner:
             entry["usd"] = round(entry["usd"] + actual_usd, 5)
             return self.spent_usd
 
-    def generate(self, prompt, directory, seconds, model="gemini-4-hydrogen",
+    def generate(self, prompt, directory, seconds, model="gemini-helium",
                  effort="medium", schema=None, error_cls=None):
         budget_err = error_cls or VertexBudgetExceeded
         reserve = self._reserve(model, prompt)
