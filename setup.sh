@@ -128,13 +128,11 @@ for u in \
   oma-claims.service \
   oma-claims.timer \
   oma-eval.service \
-  oma-eval.timer \
   oma-eval-notify.service \
   oma-eval-notify.timer \
   oma-sweeper.service \
   oma-sweeper.timer \
   oma-nightly.service \
-  oma-nightly.timer \
   oma-post-run.service \
   oma-post-run.timer \
   oma-pr-drain.service \
@@ -278,6 +276,7 @@ install -d -m 755 /root/.local/state
 # -----------------------------------------------------------------------------
 say "8/10  Enable units (system + user nightly commit timer)"
 systemctl daemon-reload
+bash "$REPO/scripts/system-timer-policy.sh" apply "$REPO"
 # Left to Solve proof-history bare blob-filtered mirror (idempotent cold-rebuild bootstrap).
 install -d -m 700 /var/lib/oma-proof-history
 if [ ! -d /var/lib/oma-proof-history/main.git ]; then
@@ -286,10 +285,8 @@ if [ ! -d /var/lib/oma-proof-history/main.git ]; then
 fi
 systemctl enable --now \
   oma-claims.timer \
-  oma-eval.timer \
   oma-eval-notify.timer \
   oma-sweeper.timer \
-  oma-nightly.timer \
   oma-post-run.timer \
   oma-pr-drain.timer \
   oma-weekly-report.timer \

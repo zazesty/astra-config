@@ -14,6 +14,7 @@
 #   2. Every enabled systemd user timer / custom system unit has a tracked file.
 #   3. The live root crontab matches the repo-tracked crontab.txt.
 #   4. Every live /etc/grok-mcp.env KEY exists in .env.example (never values).
+#   5. Managed system timers match the tracked timer policy.
 #
 # Usage:
 #   drift-check.sh [REPO]   # run the check (default REPO=/root/astra-config)
@@ -89,11 +90,9 @@ for u in \
   oma-claims.service \
   oma-claims.timer \
   oma-eval.service \
-  oma-eval.timer \
   oma-eval-notify.service \
   oma-eval-notify.timer \
   oma-nightly.service \
-  oma-nightly.timer \
   oma-post-run.service \
   oma-post-run.timer \
   oma-pr-drain.service \
@@ -152,6 +151,15 @@ if [ -r "$ENV_FILE" ]; then
   while read -r k; do
     [ -n "$k" ] && findings+=("env: live key '$k' is not in .env.example (rebuild scaffold would miss it)")
   done < <(comm -23 <(keys "$ENV_FILE") <(keys "$REPO/.env.example"))
+fi
+
+# --- check 5: managed system timer state ------------------------------------
+if timer_findings="$(bash "$REPO/scripts/system-timer-policy.sh" check "$REPO" 2>&1)"; then
+  if [[ -n "$timer_findings" ]]; then
+    mapfile -t -O "${#findings[@]}" findings <<< "$timer_findings"
+  fi
+else
+  findings+=("timer policy: check failed: $timer_findings")
 fi
 
 # --- ack / alert bookkeeping -------------------------------------------------
