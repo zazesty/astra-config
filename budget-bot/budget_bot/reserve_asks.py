@@ -325,6 +325,8 @@ def detect_reserve_updates_and_asks(
     asks: list[dict[str, Any]] = []
 
     for r in cfg.get("reserves") or []:
+        if int(r.get("rolling_avg_months") or 0) > 0 or r.get("carryover") is False:
+            continue
         raw_mode = r.get("auto_ask")
         if raw_mode is False:
             continue

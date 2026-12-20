@@ -2197,6 +2197,37 @@ def reserves_month_remaining_cents(
     )
 
 
+def reserves_safe_to_spend_deduction_cents(
+    reserves: list[dict[str, Any]] | None,
+    txns: list[Transaction] | None,
+    as_of: date,
+    *,
+    period_kind: str = "calendar",
+    window_end: date | None = None,
+    exclude_pending: bool = True,
+) -> int:
+    """Reserve deduction for safe-to-spend.
+
+    Formal carryover reserves deduct remaining monthly set-aside.
+    Non-carrying ephemeral rolling reserves in rolling_30d mode deduct only the
+    upcoming window share (future_days / cal_days * rolling_avg), avoiding
+    double-counting past actuals already inside spend_to_date.
+    """
+    total = 0
+    cal_days = month_end(as_of).day
+    future_days = max(0, (window_end - as_of).days) if window_end is not None else 0
+    for item in evaluate_reserves(reserves, txns, as_of, exclude_pending=exclude_pending):
+        if (
+            item.get("carryover", True) is False
+            and period_kind == "rolling_30d"
+            and window_end is not None
+        ):
+            total += int(round(int(item["monthly_cents"]) * future_days / cal_days))
+        else:
+            total += int(item["month_remaining_cents"])
+    return total
+
+
 def safe_to_spend_cents(
     hardcap_cents: int,
     spend_to_date: int,
@@ -2239,8 +2270,13 @@ def safe_to_spend_cents(
     if reserves:
         ref = as_of or period_end or period_start
         if ref is not None:
-            reserved += reserves_month_remaining_cents(
-                reserves, txns, ref, exclude_pending=exclude_pending
+            reserved += reserves_safe_to_spend_deduction_cents(
+                reserves,
+                txns,
+                ref,
+                period_kind=period_kind,
+                window_end=window_end,
+                exclude_pending=exclude_pending,
             )
         else:
             for r in reserves:

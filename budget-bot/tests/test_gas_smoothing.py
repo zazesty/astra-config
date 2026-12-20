@@ -123,6 +123,53 @@ class TestGasSmoothing(unittest.TestCase):
         self.assertLess(snap.discretionary_days_off_pace, snap.days_off_pace)
         self.assertEqual(snap.reserves_reserved_cents, 4000)  # $120 - $80
 
+    def test_rolling_30d_deducts_only_upcoming_week_share(self):
+        history = [
+            _tx("g1", "2026-09-10", 12000),
+            _tx("g2", "2026-10-15", 12000),
+            _tx("g3", "2026-11-20", 12000),
+        ]
+        as_of = date(2026, 12, 15)
+        window_end = date(2026, 12, 22)  # 7 future days
+        hardcap = 100000
+        expected_deduction = int(round(12000 * 7 / 31))  # 2710 ($27.10)
+
+        sts_before = safe_to_spend_cents(
+            hardcap,
+            0,
+            txns=history,
+            as_of=as_of,
+            period_kind="rolling_30d",
+            window_end=window_end,
+            reserves=[GAS_RESERVE],
+        )
+        self.assertEqual(sts_before, hardcap - expected_deduction)
+
+        # Even after a gas fill earlier in the month, upcoming-week share stays $27.10.
+        txns_mid = history + [_tx("g4", "2026-12-05", 5000)]
+        sts_mid = safe_to_spend_cents(
+            hardcap,
+            5000,
+            txns=txns_mid,
+            as_of=as_of,
+            period_kind="rolling_30d",
+            window_end=window_end,
+            reserves=[GAS_RESERVE],
+        )
+        self.assertEqual(sts_mid, hardcap - 5000 - expected_deduction)
+
+    def test_reserve_asks_skips_ephemeral_rolling_gas(self):
+        from budget_bot.reserve_asks import detect_reserve_updates_and_asks
+
+        txns = [
+            _tx("g1", "2026-09-10", 12000),
+            _tx("g2", "2026-10-15", 12000),
+            _tx("g3", "2026-11-20", 12000),
+        ]
+        res = detect_reserve_updates_and_asks({"reserves": [GAS_RESERVE]}, txns, as_of=date(2026, 12, 20))
+        self.assertEqual(res["asks"], [])
+        self.assertEqual(res["updates"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -210,7 +210,7 @@ fi
 
 export PATH="$HOME/.cargo/bin:$PATH"
 if ! command -v jq >/dev/null 2>&1 || ! command -v /usr/bin/time >/dev/null 2>&1; then
-    sudo apt-get update -qq && sudo apt-get install -y -qq jq time build-essential pkg-config libssl-dev
+    sudo apt-get update -qq && sudo apt-get install -y -qq jq time unzip build-essential pkg-config libssl-dev
 fi
 
 if ! command -v rustup >/dev/null 2>&1; then
