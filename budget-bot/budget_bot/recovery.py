@@ -78,7 +78,9 @@ def is_discretionary_txn(
     if cat in ESSENTIAL_CATEGORIES:
         return False
     if reserves and any(
-        isinstance(r, dict) and int(r.get("monthly_cents") or 0) > 0 and reserve_matches_txn(r, tx)
+        isinstance(r, dict)
+        and (int(r.get("monthly_cents") or 0) > 0 or int(r.get("rolling_avg_months") or 0) > 0)
+        and reserve_matches_txn(r, tx)
         for r in reserves
     ):
         return False

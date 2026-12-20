@@ -1,6 +1,6 @@
 # Plan: Automated Production Formal Verification Pivot (Phase 1 Safe with Sol)
 
-- **Status:** `implementing` (Phase 2 built; timed `lean-dev` pilot launched)
+- **Status:** `shipped` (Phase 3 complete: pilot verified `f941ebc`, `fv-nightly` + `fv-weekly-report` enabled, legacy `oma-*` timers disabled)
 - **Priority:** P1
 - **Created:** 2026-12-19
 - **Author:** Antigravity (for Zavdi; safe to hand off to Sol/Codex for Phase 1 research & later build)
