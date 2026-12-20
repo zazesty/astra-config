@@ -7,7 +7,7 @@ Runs the **astra MCP server** (`ad-astra` repo): 13 tools (`get_odds`, `ask_pane
 connector for Claude / Grok / GPT / Gemini. (`ask_grok` + `ask_gemini` were merged into
 `ask_panel` on 2026-06-14.)
 
-Panel synthesis uses the first second-opinion model for the caller family (Grok callers → Sonnet; Claude, OpenAI, and Google callers → Grok; unknown → Neon). Google callers skip automatic Neon grounding; explicitly forced grounding uses a non-Gemini web-grounded seat.
+Panel synthesis uses the first second-opinion model for the caller family (Grok, OpenAI, and Google callers → Opus; Claude and unknown callers → Neon). Auto-fill seats Meta Muse Wonder second after the lead voice. Google callers skip automatic Neon grounding; explicitly forced grounding uses a non-Gemini web-grounded seat.
 
 
 **Target: clone + `setup.sh` + paste 2 keys = working box in ~30 min.**
@@ -42,7 +42,7 @@ sudo nano /etc/grok-mcp.env      # fill OPENROUTER_API_KEY and GEMINI_API_KEY, s
 
 | Key | Get it from | Notes |
 |-----|-------------|-------|
-| `OPENROUTER_API_KEY` | https://openrouter.ai/keys | Format `sk-or-...`. **Set a spend cap.** Powers Grok (`x-ai/grok-4.7`), Sol, Sonnet, and the default `GEMINI_TRANSPORT=openrouter` (register `GEMINI_API_KEY` as a BYOK provider key in the OpenRouter dashboard). |
+| `OPENROUTER_API_KEY` | https://openrouter.ai/keys | Format `sk-or-...`. **Set a spend cap.** Powers Grok (`x-ai/grok-4.7`), Sol, Opus, Muse Wonder, and the default `GEMINI_TRANSPORT=openrouter` (register `GEMINI_API_KEY` as a BYOK provider key in the OpenRouter dashboard). |
 | `GEMINI_API_KEY` | https://aistudio.google.com → "Get API key" | **RESTRICT the key to the Generative Language API** in Google Cloud, or calls are blocked. Set a spend cap. Used by direct transport & OR→direct failover. |
 
 These live in `/etc/grok-mcp.env` (chmod 600, **never** in git).

@@ -71,6 +71,7 @@ _TODO_LIST = re.compile(
     r"|open todos"
     r"|what(?:'s| is|s) on the (?:todo |to-do |to do |standing )?list"
     r"|show(?: me)?(?: the)?(?: open)? todos"
+    r"|post todos"
     r")$",
     re.I,
 )
@@ -109,6 +110,7 @@ _BUY_LIST = re.compile(
     rf"|show(?:\s+me)?\s+(?:(?:the|my|our)\s+)?{_BUY_NOUN}"
     rf"|list\s+(?:(?:the|my|our)\s+)?{_BUY_NOUN}"
     rf"|(?:list\s+)?(?:astra\s+)?to[- ]buy\s+items"
+    rf"|list\s+to[- ]buy(?:\s+items)?(?:\s+pls)?"
     rf")$",
     re.I,
 )
@@ -121,12 +123,13 @@ def _natural_todo_list(text: str) -> bool:
 
 _BUDGET = re.compile(
     r"^(?:"
-    r"budget(?:\s+.*)?"
+    r"budget(?:\s+(?:status|check|left|leftover|remaining|pace|update|summary|now|today))?"
     r"|sts"
+    r"|(?:check|show(?:\s+me)?|get)\s+(?:my\s+|the\s+)?(?:budget|safe ?-?to ?-?spend|sts|pace|hardcap)(?:\s+(?:status|now|today|left|remaining))?"
+    r"|(?:my\s+)?safe ?-?to ?-?spend(?:\s+(?:status|now|today|left|remaining|check|look(?:ing)?\b.*))?"
     r"|what(?:'s| is|s) (?:my )?(?:budget|safe ?-?to ?-?spend|sts)\b.*"
     r"|how(?:'s| is|s) (?:my )?(?:budget|spend|spending|pace)\b.*"
     r"|how am i doing(?: with | on )?(?:the )?(?:budget|spend|spending|pace|hardcap|sts)\b.*"
-    r"|.*\bsafe ?-?to ?-?spend\b.*"
     r"|.*\bhardcap\b.*\b(left|remaining|status)\b.*"
     r"|.*\b(left|remaining)\b.*\b(hardcap|budget)\b.*"
     r"|am i (?:over|under|on) pace\b.*"

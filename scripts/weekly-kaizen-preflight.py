@@ -44,8 +44,8 @@ PINNED_MODELS = (
     "google/gemini-4-hydrogen",
     "google/gemini-3.5-flash-lite",
     "~openai/gpt-sol-latest",
-    "~anthropic/claude-sonnet-latest",
-    "openrouter/auto-beta",
+    "~anthropic/claude-opus-latest",
+    "meta/muse-wonder",
 )
 
 JOURNAL_UNITS = (

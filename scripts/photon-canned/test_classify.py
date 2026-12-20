@@ -93,6 +93,11 @@ class TestTodoList(unittest.TestCase):
             classify("can you list the standing todos").kind, "todo_list"
         )
 
+    def test_post_todos(self):
+        for phrase in ("post todos", "Post todos!", "hi, pls post todos"):
+            with self.subTest(phrase=phrase):
+                self.assertEqual(classify(phrase).kind, "todo_list")
+
 
 class TestBudget(unittest.TestCase):
     def test_budget_status(self):
@@ -204,6 +209,19 @@ class TestBuyList(unittest.TestCase):
             with self.subTest(phrase=phrase):
                 self.assertEqual(classify(phrase).kind, "buy_list")
 
+    def test_list_to_buy_variants(self):
+        for phrase in (
+            "list to buy",
+            "list to buy pls",
+            "list to buy items pls",
+            "List to buy pls!",
+            "list to-buy pls",
+            "list to-buy items pls",
+            "hi, please list to buy",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertEqual(classify(phrase).kind, "buy_list")
+
 
 class TestFallthrough(unittest.TestCase):
     def test_this_morning_copy_ask(self):
@@ -249,6 +267,25 @@ class TestFallthrough(unittest.TestCase):
         self.assertIsNone(classify("change the buy list wording"))
         self.assertIsNone(classify("implement a buy list in hermes"))
 
+    def test_longer_shortcut_negatives_fall_through(self):
+        for phrase in (
+            "list to buy milk",
+            "list to buy groceries pls",
+            "list to buy pls today",
+            "list to buy items pls for the trip",
+            "list to buy items pls and check budget",
+            "to buy",
+            "to buy pls",
+            "post todos to github",
+            "post todos about kaizen",
+            "post todos pls",
+            "post todo item",
+            "post todos and fix drift",
+            "list to buy items, then add milk",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIsNone(classify(phrase))
+
     def test_bare_list_is_todo_list(self):
         self.assertEqual(classify("list").kind, "todo_list")
 
@@ -256,6 +293,33 @@ class TestFallthrough(unittest.TestCase):
         self.assertIsNone(
             classify("I want all the pushover notifications in that approximate style pls")
         )
+
+    def test_gas_smoothing_question_falls_through(self):
+        msg = (
+            "Would it be reasonably feasible to amortize/smooth gas costs, "
+            "so I have a rolling average of last three months spend pre deducted "
+            "for next week of budget bot safe to spend?"
+        )
+        self.assertIsNone(classify(msg))
+
+    def test_budget_bot_design_questions_fall_through(self):
+        for phrase in (
+            "budget bot should track gas separately",
+            "can we smooth safe to spend over three months",
+            "how does budget bot calculate safe to spend",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIsNone(classify(phrase))
+
+    def test_direct_safe_to_spend_still_matches(self):
+        for phrase in (
+            "safe to spend",
+            "my safe-to-spend",
+            "check safe to spend",
+            "show my budget",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertEqual(classify(phrase).kind, "budget")
 
 
 if __name__ == "__main__":

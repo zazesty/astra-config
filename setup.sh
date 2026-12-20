@@ -283,16 +283,8 @@ if [ ! -d /var/lib/oma-proof-history/main.git ]; then
   python3 "$REPO/scripts/oma_proof_history.py" --maintain --mirror /var/lib/oma-proof-history/main.git \
     || echo "  ⚠️  OMA proof-history mirror bootstrap failed (oma-claims.timer will retry via oma-proof-history.service)."
 fi
-systemctl enable --now \
-  oma-claims.timer \
-  oma-eval-notify.timer \
-  oma-sweeper.timer \
-  oma-post-run.timer \
-  oma-pr-drain.timer \
-  oma-weekly-report.timer \
-  codex-weekly-usage.timer \
-  job-scout-web.service \
-  job-scout-daily.timer
+# System timers are enabled/disabled by systemd/timer-policy.conf above.
+systemctl enable --now job-scout-web.service
 systemctl enable grok-mcp.service
 loginctl enable-linger root            # so the user timer runs without a login session
 # Ensure the root user-systemd manager is up before --user calls (fresh box has none yet)
