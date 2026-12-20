@@ -1,0 +1,11 @@
+[Unit]
+Description=Weekly email summary for Rust std Kani formal verification companion repo
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/root
+ExecStart=/usr/bin/python3 /root/astra-config/scripts/fv-tools/fv_notify.py weekly-report
+StandardOutput=journal
+StandardError=journal

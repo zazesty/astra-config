@@ -1,0 +1,13 @@
+[Unit]
+Description=Nightly Rust std Kani formal verification run on Azure VM lean-dev
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/root
+ExecStart=/root/astra-config/scripts/fv-nightly.sh
+TimeoutStartSec=3h30m
+StandardOutput=journal
+StandardError=journal

@@ -1,0 +1,10 @@
+[Unit]
+Description=Send fv-weekly-report every Sunday at 09:00 PT
+
+[Timer]
+OnCalendar=Sun *-*-* 09:00:00
+Persistent=true
+Unit=fv-weekly-report.service
+
+[Install]
+WantedBy=timers.target

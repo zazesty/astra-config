@@ -1,6 +1,6 @@
 # Plan: Automated Production Formal Verification Pivot (Phase 1 Safe with Sol)
 
-- **Status:** Phase 1 complete. Flagship and Phase 2 approval pending.
+- **Status:** `implementing` (Phase 2 built; timed `lean-dev` pilot launched)
 - **Priority:** P1
 - **Created:** 2026-12-19
 - **Author:** Antigravity (for Zavdi; safe to hand off to Sol/Codex for Phase 1 research & later build)
@@ -52,25 +52,26 @@ For the first approved pilot, time a clean build and targeted verification on `l
 These are intentionally left open to decide after Phase 1 research:
 
 ### A. Target & Scope
-- [ ] **Flagship upstream repo vs. self-owned companion repo:** Submit PRs directly upstream (higher prestige/impact, subject to maintainer pace) OR publish verified harnesses in a self-owned public repo (100% zero-touch control, optional periodic upstreaming)?
-- [ ] **Breadth vs. depth:** Many smaller `unsafe` functions/harnesses proved safe, or fewer deeper functional-correctness proofs?
+- [x] **Hybrid companion repo (`zazesty/rust-std-kani-proofs`):** Pinned to `model-checking/verify-rust-std` (`d515b96d0bfd704d74569791b340ea0e5ba96176`), Rust `nightly-2026-11-23`, Kani `a45968896249b9b7b2547fa73a1550a4822883a5`. Zero-touch nightly auto-merges into companion repo; optional periodic curated upstream PRs later.
+- [x] **Breadth-first scope:** Many smaller unclaimed `unsafe` functions in `core`/`alloc` from open `verify-rust-std` `Challenge` issues (e.g., `#277` `str::pattern` char fns, `#61` `String`, `#279` `str` iter, `#286` `VecDeque`, `#281`/`#282` `slice`).
 
 ### B. Verification Toolchain
-- [ ] **Single-tool specialization** (simpler prompt + self-kaizen, like OMA's Lean setup) vs. multi-tool?
-- [ ] **VM reuse:** Add Rust/Kani/Verus to existing `lean-dev` VM (or re-image `lean-dev` once OMA is retired)?
+- [x] **Single-tool specialization:** Kani only (`KANI_JOBS=1` / `--jobs=1` to fit `lean-dev` RAM safely).
+- [x] **VM reuse:** Reuse existing Azure `lean-dev` (`Standard_E2s_v6`, 2 vCPU / 16 GiB RAM).
 
 ### C. Zero-Touch Submission & Maintainer Etiquette
-- [ ] **Open-PR cap:** Cap at 1–2 open upstream PRs at a time (auto-pause new submissions until merged) so we never pile up unreviewed PRs?
-- [ ] **Review-comment handling:** If a human requests changes on a PR, auto-close/park it (zero-touch) vs. run a bounded automated follow-up pass?
-- [ ] **Local quality gate:** Exact hard checks required before any PR opens (full verifier pass, diff-size cap, zero banned axioms/`assume`, upstream CI parity).
+- [x] **Companion auto-merge (no unsolicited upstream PRs):** Nightly runner commits verified proof bundles, receipts, and scoreboard updates directly to `zazesty/rust-std-kani-proofs`.
+- [x] **Review-comment handling:** Not applicable during zero-touch companion mode; any future upstream PRs are opt-in and curated.
+- [x] **Local quality gate:** Static diff-integrity check (`library/` only, no production code deletion, no banned anti-cheat patterns) + real Kani execution (`VERIFICATION:- SUCCESSFUL`) + negative-control check (inject `kani::assert(false, "fv-negative-control");` and require Kani failure).
 
 ### D. Timing, Quota & OMA Retirement
-- [ ] **Cutover timing:** Wholesale switch (disable `oma-nightly` + `oma-eval` + helper timers as soon as the new runner passes its first verified live test) vs. wait for ChatGPT Plus expiry (**2027-01-11**)?
-- [ ] **Model & nightly budget:** Keep 60m active solving on AI Pro (Neon Medium), or split/use Sol while available?
+- [x] **Cutover timing:** Wholesale switch right after the timed `lean-dev` pilot passes and Zavdi approves (do not enable `fv-nightly.timer` or retire legacy `oma-*` timers until then).
+- [x] **Model & nightly budget:** 60m active solving (45m pilot) on Gemini 4 Neon Medium via `agy-wrapper.sh`.
 
 ### E. Observability & "Score Ticking Up"
-- [ ] **Primary metric:** What number belongs at the top of the weekly email so progress feels tangible? (e.g., *functions proved safe*, *`unsafe` LOC covered*, *merged PRs*, *challenge progress*.)
-- [ ] **Auto-pause guard:** Pause timer + email alert if N consecutive runs yield 0 verified proofs or upstream PRs stall?
+- [x] **Primary metric:** Headline **`Harnesses proved safe`**, secondary **`Unsafe functions covered`**.
+- [x] **Notifications:** Photon per test run during pilot/ramp-up (`notify_mode: "photon"`) → switch to quiet weekly email (`notify_mode: "weekly_email"`) once nightly schedule is enabled.
+- [x] **Auto-pause guard:** Disable `fv-nightly.timer` + email alert if 5 consecutive scheduled runs yield 0 verified proofs.
 
 ---
 

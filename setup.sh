@@ -140,6 +140,10 @@ for u in \
   oma-proof-history.service \
   oma-weekly-report.service \
   oma-weekly-report.timer \
+  fv-nightly.service \
+  fv-nightly.timer \
+  fv-weekly-report.service \
+  fv-weekly-report.timer \
   grok-argon-proxy.service
 do
   ln -sfnT "$REPO/systemd/$u" "/etc/systemd/system/$u"
