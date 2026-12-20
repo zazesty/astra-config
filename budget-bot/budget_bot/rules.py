@@ -1994,6 +1994,44 @@ def reserve_matches_txn(reserve: dict[str, Any], tx: Transaction) -> bool:
     return False
 
 
+def reserve_carryover(reserve: dict[str, Any]) -> bool:
+    """Whether unspent reserve allowance carries over across months (default True)."""
+    val = reserve.get("carryover", True)
+    return True if val is None else bool(val)
+
+
+def _subtract_months(year: int, month: int, n: int) -> tuple[int, int]:
+    total = (year * 12 + (month - 1)) - n
+    return divmod(total, 12)[0], (total % 12) + 1
+
+
+def effective_reserve_monthly_cents(
+    reserve: dict[str, Any],
+    txns: list[Transaction] | None,
+    as_of: date,
+    *,
+    exclude_pending: bool = True,
+) -> int:
+    """Resolve monthly reserve cents: static monthly_cents or N-month completed rolling average."""
+    rolling_months = int(reserve.get("rolling_avg_months") or 0)
+    if rolling_months > 0:
+        month_start = date(as_of.year, as_of.month, 1)
+        sy, sm = _subtract_months(as_of.year, as_of.month, rolling_months)
+        win_start = date(sy, sm, 1)
+        total = 0
+        for t in txns or []:
+            if not counts_as_spend(t, exclude_pending=exclude_pending):
+                continue
+            if not reserve_matches_txn(reserve, t):
+                continue
+            d = parse_ymd(t.date)
+            if win_start <= d < month_start:
+                total += int(t.amount_cents)
+        if total > 0:
+            return int(round(total / rolling_months))
+    return max(0, int(reserve.get("monthly_cents") or 0))
+
+
 def evaluate_reserves(
     reserves: list[dict[str, Any]] | None,
     txns: list[Transaction] | None,
@@ -2001,23 +2039,29 @@ def evaluate_reserves(
     *,
     exclude_pending: bool = True,
 ) -> list[dict[str, Any]]:
-    """Compute separate monthly sinking-fund reserve balances without double-counting transfers."""
+    """Compute separate monthly sinking-fund / pre-deduction reserve balances without double-counting transfers."""
     out: list[dict[str, Any]] = []
     month_start = date(as_of.year, as_of.month, 1)
     tx_list = txns or []
     for r in reserves or []:
         if not isinstance(r, dict):
             continue
-        monthly = int(r.get("monthly_cents") or 0)
+        monthly = effective_reserve_monthly_cents(r, tx_list, as_of, exclude_pending=exclude_pending)
         if monthly <= 0:
             continue
-        initial = int(r.get("initial_cents") or 0)
+        carryover = reserve_carryover(r)
+        initial = int(r.get("initial_cents") or 0) if carryover else 0
         ym = parse_ym(r.get("start_month"))
         start_month = f"{ym[0]:04d}-{ym[1]:02d}" if ym else None
         start_date = date(ym[0], ym[1], 1) if ym else month_start
-        months = reserve_months_elapsed(r, as_of)
+        raw_months = reserve_months_elapsed(r, as_of)
+        months = (1 if raw_months > 0 else 0) if not carryover else raw_months
         accrued = initial + (months * monthly)
-        accrued_before_month = initial + max(0, months - 1) * monthly if months > 0 else 0
+        accrued_before_month = (
+            (initial + max(0, months - 1) * monthly if months > 0 else 0)
+            if carryover
+            else 0
+        )
         spent_before_month = 0
         spent_month = 0
         if months > 0:
@@ -2030,29 +2074,34 @@ def evaluate_reserves(
                 if d < start_date or d > as_of:
                     continue
                 if d < month_start:
-                    spent_before_month += int(t.amount_cents)
+                    if carryover:
+                        spent_before_month += int(t.amount_cents)
                 else:
                     spent_month += int(t.amount_cents)
         spent_total = spent_before_month + spent_month
-        available_prior = max(0, accrued_before_month - spent_before_month)
+        available_prior = max(0, accrued_before_month - spent_before_month) if carryover else 0
         drawn_prior = min(max(0, spent_month), available_prior)
         unoffset_month_spend = max(0, spent_month) - drawn_prior
         month_remaining = max(0, monthly - unoffset_month_spend) if months > 0 else 0
-        out.append(
-            {
-                "id": str(r.get("id") or r.get("name") or "reserve"),
-                "name": str(r.get("name") or r.get("id") or "Reserve"),
-                "monthly_cents": monthly,
-                "start_month": start_month,
-                "months_elapsed": months,
-                "accrued_cents": accrued,
-                "spent_cents": spent_total,
-                "spent_this_month_cents": spent_month,
-                "drawn_prior_cents": drawn_prior,
-                "month_remaining_cents": month_remaining,
-                "balance_cents": accrued - spent_total,
-            }
-        )
+        balance_cents = (accrued - spent_total) if carryover else month_remaining
+        entry: dict[str, Any] = {
+            "id": str(r.get("id") or r.get("name") or "reserve"),
+            "name": str(r.get("name") or r.get("id") or "Reserve"),
+            "monthly_cents": monthly,
+            "start_month": start_month,
+            "months_elapsed": months,
+            "accrued_cents": accrued,
+            "spent_cents": spent_total,
+            "spent_this_month_cents": spent_month,
+            "drawn_prior_cents": drawn_prior,
+            "month_remaining_cents": month_remaining,
+            "balance_cents": balance_cents,
+        }
+        if not carryover:
+            entry["carryover"] = False
+        if int(r.get("rolling_avg_months") or 0) > 0:
+            entry["rolling_avg_months"] = int(r["rolling_avg_months"])
+        out.append(entry)
     return out
 
 
@@ -2073,7 +2122,9 @@ def reserve_spend_offset_cents(
     for r in reserves or []:
         if not isinstance(r, dict):
             continue
-        monthly = int(r.get("monthly_cents") or 0)
+        if not reserve_carryover(r):
+            continue
+        monthly = effective_reserve_monthly_cents(r, tx_list, as_of, exclude_pending=exclude_pending)
         if monthly <= 0:
             continue
         months = reserve_months_elapsed(r, as_of)
@@ -2109,11 +2160,14 @@ def reserve_matched_spend_cents(
     period_end: date,
     *,
     exclude_pending: bool = True,
+    as_of: date | None = None,
 ) -> int:
     """Raw countable spend in [period_start, period_end] matching any active reserve."""
+    ref = as_of or period_end
     active = [
         r for r in (reserves or [])
-        if isinstance(r, dict) and int(r.get("monthly_cents") or 0) > 0
+        if isinstance(r, dict)
+        and effective_reserve_monthly_cents(r, txns, ref, exclude_pending=exclude_pending) > 0
     ]
     if not active:
         return 0
@@ -2436,10 +2490,20 @@ def evaluate_budget(
         spend = int(round(full_net + half_weight * half_net))
         reserves_offset = int(round(full_res_off + half_weight * half_res_off))
         full_res_matched = reserve_matched_spend_cents(
-            cfg.get("reserves"), txns, full_start, spend_through, exclude_pending=exclude_pending
+            cfg.get("reserves"),
+            txns,
+            full_start,
+            spend_through,
+            exclude_pending=exclude_pending,
+            as_of=as_of,
         )
         half_res_matched = reserve_matched_spend_cents(
-            cfg.get("reserves"), txns, half_start, half_end, exclude_pending=exclude_pending
+            cfg.get("reserves"),
+            txns,
+            half_start,
+            half_end,
+            exclude_pending=exclude_pending,
+            as_of=as_of,
         )
         weighted_res_net = (full_res_matched - full_res_off) + half_weight * (
             half_res_matched - half_res_off
@@ -2464,7 +2528,12 @@ def evaluate_budget(
         )
         spend -= reserves_offset
         res_matched = reserve_matched_spend_cents(
-            cfg.get("reserves"), txns, start, spend_through, exclude_pending=exclude_pending
+            cfg.get("reserves"),
+            txns,
+            start,
+            spend_through,
+            exclude_pending=exclude_pending,
+            as_of=as_of,
         )
         weighted_res_net = float(res_matched - reserves_offset)
     remaining = hardcap - spend
@@ -2518,7 +2587,7 @@ def evaluate_budget(
     )
     dop = days_off_pace(committed, hardcap, eff_elapsed, eff_days_in)
     reserves_monthly_total = sum(
-        max(0, int((r or {}).get("monthly_cents") or 0))
+        effective_reserve_monthly_cents(r, txns, as_of, exclude_pending=exclude_pending)
         for r in (cfg.get("reserves") or [])
         if isinstance(r, dict)
     )
