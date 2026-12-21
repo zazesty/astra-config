@@ -1,0 +1,19 @@
+[Unit]
+Description=Family History Upload-to-AI-Publish webhook and worker
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/astra-config/family-publisher
+EnvironmentFile=/etc/family-publisher.env
+ExecStart=/usr/bin/python3 /root/astra-config/family-publisher/webhook.py
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+UMask=0077
+ReadWritePaths=/mnt/HC_Volume_107938454/family-archive /tmp
+
+[Install]
+WantedBy=multi-user.target
