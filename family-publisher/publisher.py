@@ -199,6 +199,27 @@ def _deploy_julian(checkout: Path, published_asset_paths: list[str]) -> dict:
     return {"deployed": True, "deploy_url": deploy_url}
 
 
+def _discover_existing_sections(repo_dir: Path) -> list[str]:
+    """Return sorted unique section slugs already used in src/content/archive/*.md."""
+    archive_dir = repo_dir / "src" / "content" / "archive"
+    if not archive_dir.is_dir():
+        return []
+    found: set[str] = set()
+    section_re = re.compile(r'^section:\s*"?([a-z0-9]+(?:-[a-z0-9]+)*)"?\s*$', re.MULTILINE)
+    for md_file in archive_dir.glob("*.md"):
+        try:
+            text = md_file.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if text.startswith("---"):
+            parts = text.split("---", 2)
+            if len(parts) >= 3:
+                match = section_re.search(parts[1])
+                if match:
+                    found.add(match.group(1))
+    return sorted(found)
+
+
 def process_job(
     job_path: Path,
     *,
@@ -217,36 +238,37 @@ def process_job(
         if not skip_cap:
             check_and_increment_daily_cap()
 
-        analyzer = vertex_fn or analyze_submission
-        ai = analyzer(clan, manifest)
-
-        section = slugify(manifest.get("section_hint") or ai.get("section") or "family-memories", "family-memories")
-        title = (manifest.get("title_hint") or ai.get("title") or "Family Contribution").strip()[:160]
-        base_slug = slugify(ai.get("slug") or title, f"entry-{job_id[:8]}")
-        summary = (ai.get("summary") or "").strip()[:400]
-        body_md = sanitize_markdown(ai.get("body_markdown") or "")
-        if not body_md:
-            body_md = manifest.get("notes") or f"Contributed by {manifest['contributor']}."
-
-        by_stored = {f["stored_name"]: f for f in manifest["files"]}
-        keep_specs = ai.get("keep_files")
-        kept_entries: list[tuple[dict, str]] = []
-        if isinstance(keep_specs, list) and keep_specs:
-            seen_kept: set[str] = set()
-            for spec in keep_specs:
-                fname = (spec.get("filename") or "").strip() if isinstance(spec, dict) else ""
-                if fname in by_stored and fname not in seen_kept:
-                    seen_kept.add(fname)
-                    kept_entries.append((by_stored[fname], (spec.get("caption") or "").strip()))
-        if not kept_entries:
-            kept_entries = [(f, "") for f in manifest["files"] if not f.get("exact_duplicate_of")]
-
         project = CLANS[clan]
         remote = repo_override or f"https://github.com/zazesty/{project}.git"
 
         with tempfile.TemporaryDirectory(prefix="family-pub-") as tmp:
             checkout = Path(tmp) / project
             _run(["git", "clone", "--no-tags", "--single-branch", "--branch", "main", remote, str(checkout)], Path(tmp))
+
+            manifest["existing_sections"] = _discover_existing_sections(checkout)
+            analyzer = vertex_fn or analyze_submission
+            ai = analyzer(clan, manifest)
+
+            section = slugify(manifest.get("section_hint") or ai.get("section") or "family-memories", "family-memories")
+            title = (manifest.get("title_hint") or ai.get("title") or "Family Contribution").strip()[:160]
+            base_slug = slugify(ai.get("slug") or title, f"entry-{job_id[:8]}")
+            summary = (ai.get("summary") or "").strip()[:400]
+            body_md = sanitize_markdown(ai.get("body_markdown") or "")
+            if not body_md:
+                body_md = manifest.get("notes") or f"Contributed by {manifest['contributor']}."
+
+            by_stored = {f["stored_name"]: f for f in manifest["files"]}
+            keep_specs = ai.get("keep_files")
+            kept_entries: list[tuple[dict, str]] = []
+            if isinstance(keep_specs, list) and keep_specs:
+                seen_kept: set[str] = set()
+                for spec in keep_specs:
+                    fname = (spec.get("filename") or "").strip() if isinstance(spec, dict) else ""
+                    if fname in by_stored and fname not in seen_kept:
+                        seen_kept.add(fname)
+                        kept_entries.append((by_stored[fname], (spec.get("caption") or "").strip()))
+            if not kept_entries and manifest["files"]:
+                kept_entries = [(f, "") for f in manifest["files"] if not f.get("exact_duplicate_of")]
 
             slug = _resolve_unique_slug(checkout, base_slug, job_id)
             upload_dir = checkout / "public" / "uploads" / slug

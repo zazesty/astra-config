@@ -146,6 +146,55 @@ class SecurityAndUnitTests(unittest.TestCase):
         ).strip()
         self.assertEqual(py_sig, node_sig)
 
+    def test_text_only_and_existing_sections(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Empty submission with no files and no text must fail.
+            with self.assertRaises(UploadValidationError):
+                persist_submission(root / "empty", {}, [], "user@example.com")
+
+            # Link-only / note-only submission must succeed with files == [].
+            raw_dir = root / "note-only"
+            manifest = persist_submission(
+                raw_dir,
+                {"title": "Grandpa's Prime Photos Album", "notes": "See https://photos.amazon.com/example"},
+                [],
+                "grandpa@example.com",
+            )
+            self.assertEqual(manifest["files"], [])
+
+            seen_sections = {}
+
+            def fake_analyzer(clan, m):
+                seen_sections["list"] = m.get("existing_sections")
+                return {
+                    "section": "family-photos",
+                    "title": "Grandpa's Prime Photos Album",
+                    "slug": "grandpas-prime-photos-album",
+                    "summary": "Shared album link from Grandpa.",
+                    "body_markdown": "Album link: [Prime Photos](https://photos.amazon.com/example)",
+                    "keep_files": [],
+                }
+
+            job = root / "job-note.json"
+            job.write_text(json.dumps({
+                "job_id": "33333333-3333-3333-3333-333333333333",
+                "clan": "rohsenow",
+                "contributor": "grandpa@example.com",
+                "raw_dir": str(raw_dir),
+                "status": "queued",
+            }))
+            res = process_job(
+                job,
+                dry_run=True,
+                repo_override="/root/rohsenow-clan",
+                vertex_fn=fake_analyzer,
+                skip_cap=True,
+            )
+            self.assertEqual(res["status"], "dry-run-ok")
+            self.assertEqual(res["files_published"], 0)
+            self.assertIsInstance(seen_sections["list"], list)
+
 
 class LiveVertexEndToEndTests(unittest.TestCase):
     def test_vision_photo_and_zip_dedup_dry_run(self):

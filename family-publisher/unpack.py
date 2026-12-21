@@ -175,8 +175,9 @@ def persist_submission(
     contributor_email: str,
 ) -> dict:
     """Validate, unpack ZIPs, save untouched originals, convert HEIC, write manifest.json."""
-    if not uploaded_files:
-        raise UploadValidationError("Please upload at least one file.")
+    has_text = bool(fields.get("notes", "").strip() or fields.get("title", "").strip())
+    if not uploaded_files and not has_text:
+        raise UploadValidationError("Please upload at least one file or include a note/link.")
     if len(uploaded_files) > MAX_BATCH_FILES:
         raise UploadValidationError(f"At most {MAX_BATCH_FILES} files per upload (or use a ZIP).")
 
@@ -203,7 +204,7 @@ def persist_submission(
                 raise UploadValidationError(f"File exceeds 25 MB limit: {orig_name}")
             expanded.append((orig_name, data, None))
 
-    if not expanded:
+    if uploaded_files and not expanded and not has_text:
         raise UploadValidationError("No non-empty supported files found.")
 
     used_names: set[str] = set()
