@@ -125,7 +125,11 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 def check_julian_access(url: str, access_host: str | None = None, opener=None) -> None:
     """Verify signed-out GET redirects to Cloudflare Access."""
     http = opener or urllib.request.build_opener(_NoRedirect())
-    req = urllib.request.Request(url, method="GET")
+    req = urllib.request.Request(
+        url,
+        method="GET",
+        headers={"User-Agent": "Mozilla/5.0 (compatible; FamilyArchiveCheck/1.0)"},
+    )
     try:
         with http.open(req, timeout=20) as resp:
             raise RuntimeError(f"Julian URL returned {resp.status} instead of Access redirect: {url}")
@@ -309,14 +313,18 @@ def process_job(
             _run(["git", "add", "--", f"src/content/archive/{slug}.md"] + ([f"public/uploads/{slug}"] if kept_entries else []), checkout)
             check_append_only_gate(checkout)
 
-            # Reuse local repo node_modules if available to keep builds fast and offline-safe.
+            # Reuse local repo node_modules if available, but clear Astro's content cache first
+            # so temporary builds never leak stale collections across runs.
             local_nm = Path(f"/root/{project}/node_modules")
             if local_nm.is_dir() and not (checkout / "node_modules").exists():
                 (checkout / "node_modules").symlink_to(local_nm)
             else:
                 _run(["npm", "ci", "--no-audit", "--no-fund"], checkout)
 
+            shutil.rmtree(checkout / ".astro", ignore_errors=True)
+            shutil.rmtree(checkout / "node_modules" / ".astro", ignore_errors=True)
             _run(["npm", "run", "build"], checkout)
+            shutil.rmtree(checkout / "node_modules" / ".astro", ignore_errors=True)
 
             rendered_html = checkout / "dist" / "archive" / section / slug / "index.html"
             if not rendered_html.is_file() or rendered_html.stat().st_size == 0:
