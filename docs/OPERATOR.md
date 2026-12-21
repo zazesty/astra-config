@@ -47,6 +47,8 @@ Sources: `operator-kaizen-employee-style`, `user-advising-directives`, 2026-08-0
 
 Small low-risk kaizen at-will; anything destructive, public, or touching production/irreversible credentials (`MCP_PATH`, finance/Plaid, Azure SP, API keys) still needs a clear go. Human-confirmed interactive auth prompts on dev VMs (e.g. `gh auth refresh` device codes) may be initiated immediately without an extra permission round-trip, and permanent scope fixes should be recommended directly rather than hedged with band-aids (2026-12-01).
 
+**Prefer scoped API/CLI auth over human web forms (2026-12-21):** whenever a task can be completed either by asking Zavdi for a scoped API token / CLI auth or by having him fill out a cloud/dashboard web form, always ask for the scoped auth and run it from the box instead of walking him through web UIs.
+
 Source: `user-permission-language`.
 
 ---
