@@ -112,7 +112,11 @@ for arg in "$@"; do
 done
 
 if [ "$BYPASS" -eq 0 ]; then
-    echo 'Please use Antigravity, or Codex has $100 student credits.'
+    if [ "$CMD_NAME" = "codex" ]; then
+        echo 'Antigravity works better than Codex. Are you absolutely sure you want to proceed?'
+    else
+        echo 'Please use Antigravity'
+    fi
     read -r -p "start $CMD_NAME session? [y/N] (use --yes to bypass): " CONFIRM || true
     case "$CONFIRM" in
         y|Y|yes|YES)

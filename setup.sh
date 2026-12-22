@@ -46,7 +46,7 @@ ln -sfn "$NODE_BIN/npm"  /usr/local/bin/npm
 ln -sfn "$NODE_BIN/npx"  /usr/local/bin/npx
 # Global agent CLI entry points and interactive guards
 GUARD="$REPO/scripts/agent-guard.sh"
-[ -e "$NODE_BIN/codex" ] && ln -sfn "$REPO/scripts/codex-wrapper.sh" /usr/local/bin/codex
+[ -e "$NODE_BIN/codex" ] && ln -sfn "$GUARD" /usr/local/bin/codex
 [ -e /root/.local/share/claude/versions ] || [ -e /home/dev/.local/share/claude/versions ] && ln -sfn "$GUARD" /usr/local/bin/claude
 AGY_WRAP="$REPO/scripts/agy-wrapper.sh"
 [ -e /root/.local/bin/agy ] && ln -sfn "$AGY_WRAP" /usr/local/bin/agy

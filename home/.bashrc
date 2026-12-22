@@ -65,6 +65,7 @@ export PATH="$HOME/.grok/bin:$PATH"
 case $- in
   *i*)
     grok() { /usr/local/bin/grok "$@"; }
+    codex() { /usr/local/bin/codex "$@"; }
     claude() { /usr/local/bin/claude "$@"; }
     agy() { /usr/local/bin/agy "$@"; }
     agy-gcp() { /usr/local/bin/agy-gcp "$@"; }
