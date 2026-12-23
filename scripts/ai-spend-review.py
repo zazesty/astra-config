@@ -100,6 +100,13 @@ def window(now: datetime) -> tuple:
     return start, end
 
 
+def window_30d(now: datetime) -> tuple:
+    """Trailing 30 days ending the day before `now`, for smoothed monthly pace."""
+    end = now.date() - timedelta(days=1)
+    start = end - timedelta(days=29)
+    return start, end
+
+
 def due(today, anchor=ANCHOR) -> bool:
     if today < anchor:
         return False
@@ -113,6 +120,7 @@ def short_model(name: str) -> str:
             text = text[len(prefix):]
     if "/" in text:
         text = text.split("/", 1)[1]
+    text = re.sub(r"-(?:\d{8}|\d{4}-\d{2}-\d{2})$", "", text)
     return text or "(unnamed)"
 
 
@@ -357,7 +365,7 @@ def classify_card(text: str, cents: int) -> tuple[str, str] | None:
                     return ("Claude plan", "plan")
                 return ("Anthropic credits / extra usage", "overage")
             if kind == "openai":
-                if abs(cents) in OPENAI_PLAN_CENTS and "chatgpt" in t:
+                if abs(cents) in OPENAI_PLAN_CENTS and not re.search(r"\bapi\b|credit", t):
                     return ("ChatGPT plan", "plan")
                 return ("OpenAI credits / extra usage", "overage")
             return (label, kind)
@@ -511,20 +519,39 @@ def format_pace_line(monthly_all: Decimal, end_iso: str, history: list[dict], li
     entries = {row["window_end"]: dec(row["monthly_all"]) for row in history}
     entries[end_iso] = monthly_all
     ordered = sorted(entries.items())[-limit:]
-    base = f"All-in monthly pace: ~{money(monthly_all)}/mo"
+    base = f"All-in monthly pace (30d trailing): ~{money(monthly_all)}/mo"
     if len(ordered) >= 2:
         trail = " -> ".join(money(val) for _, val in ordered)
         return f"{base} (last {len(ordered)}: {trail})"
     return base
 
 
+def variable_spend(xai: dict, oru: dict, goog: dict, card: dict) -> Decimal:
+    merged: dict[str, Decimal] = {}
+    for result in (xai, oru, goog):
+        if not result.get("ok"):
+            continue
+        for model, usd in (result.get("by_model") or {}).items():
+            add_usd(merged, model, usd)
+    total = sum(merged.values(), Decimal("0"))
+    if goog.get("ok") and oru.get("ok"):
+        total -= oru.get("google_byok", Decimal("0"))
+    total += sum((card.get("overage") or {}).values(), Decimal("0"))
+    return total
+
+
 def build_report(now: datetime | None = None) -> tuple[str, Decimal, str]:
     now = now or datetime.now(TZ)
     start, end = window(now)
+    start_30, end_30 = window_30d(now)
     xai = xai_usage(start, end)
     oru = or_usage(start, end)
     goog = google_billing(start, end)
     card = card_charges(start, end, now.date())
+    xai_30 = xai_usage(start_30, end_30)
+    oru_30 = or_usage(start_30, end_30)
+    goog_30 = google_billing(start_30, end_30)
+    card_30 = card_charges(start_30, end_30, now.date())
     lines = [
         "AI spend review",
         f"Window: {start.isoformat()} -> {end.isoformat()} (PT, {CADENCE_DAYS} days)",
@@ -567,15 +594,11 @@ def build_report(now: datetime | None = None) -> tuple[str, Decimal, str]:
     if card.get("bills_error"):
         lines.append(f"  note: {card['bills_error']}; ledger guess only")
     lines.append("")
-    variable_usd = sum(merged.values(), Decimal("0"))
-    if goog.get("ok") and oru.get("ok"):
-        variable_usd -= oru.get("google_byok", Decimal("0"))
-    variable_usd += sum((card.get("overage") or {}).values(), Decimal("0"))
-    variable_monthly = (variable_usd * Decimal("30") / Decimal(CADENCE_DAYS)).quantize(CENTS, rounding=ROUND_HALF_UP)
-    monthly_all = (variable_monthly + plans_usd).quantize(CENTS, rounding=ROUND_HALF_UP)
+    variable_30d_usd = variable_spend(xai_30, oru_30, goog_30, card_30)
+    monthly_all = (variable_30d_usd + plans_usd).quantize(CENTS, rounding=ROUND_HALF_UP)
     lines.append(format_pace_line(monthly_all, end.isoformat(), load_history()))
     hard_blocks_14d = int(os.environ.get("AI_HARD_BLOCKS", "0") or 0)
-    dec_res = evaluate_decision(variable_usd, PLAN_MONTHLY_USD, hard_blocks_14d)
+    dec_res = evaluate_decision(variable_30d_usd, PLAN_MONTHLY_USD, hard_blocks_14d)
     lines.append(dec_res["message"])
     if goog.get("ok"):
         auto_close_gcp_todo()
@@ -603,14 +626,12 @@ def auto_close_gcp_todo() -> None:
 
 
 def evaluate_decision(
-    variable_usd: Decimal,
+    variable_30d_usd: Decimal,
     base_monthly_usd: Decimal = PLAN_MONTHLY_USD,
     hard_blocks_14d: int = 0,
 ) -> dict:
-    """Return plain-English upgrade guidance from 30d-paced spend (>$60 consider, >$80 advise)."""
-    monthly_pace = (variable_usd * Decimal("30") / Decimal(CADENCE_DAYS)).quantize(
-        CENTS, rounding=ROUND_HALF_UP
-    )
+    """Return plain-English upgrade guidance from trailing 30d spend (>$60 consider, >$80 advise)."""
+    monthly_pace = variable_30d_usd.quantize(CENTS, rounding=ROUND_HALF_UP)
     if monthly_pace > ADVISE_UPGRADE_MONTHLY_USD:
         action = "advise-upgrade"
     elif monthly_pace > CONSIDER_UPGRADE_MONTHLY_USD:
@@ -640,7 +661,7 @@ def evaluate_decision(
         "action": action,
         "message": message,
         "monthly_pace": monthly_pace,
-        "variable_usd": variable_usd,
+        "variable_usd": variable_30d_usd,
         "base_monthly": base_monthly_usd,
         "hard_blocks_14d": hard_blocks_14d,
     }
@@ -690,13 +711,15 @@ def self_test() -> int:
     assert end.isoformat() == "2026-12-21"
     assert short_model("API grok-4.7") == "grok-4.7"
     assert short_model("google/gemini-3.8-flash") == "gemini-3.8-flash"
+    assert short_model("openai/gpt-6.2-sol-20261117") == "gpt-6.2-sol"
+    assert short_model("anthropic/claude-opus-5.5-2026-09-21") == "claude-opus-5.5"
     rows = top({"a": Decimal("1"), "b": Decimal("3"), "c": Decimal("2")}, 2)
     assert [name for name, _ in rows] == ["b", "c"]
-    assert evaluate_decision(Decimal("20"), Decimal("20"), 0)["action"] == "stay"
-    assert evaluate_decision(Decimal("21"), Decimal("20"), 0)["action"] == "consider-upgrade"
-    assert evaluate_decision(Decimal("27"), Decimal("20"), 0)["action"] == "advise-upgrade"
-    assert evaluate_decision(Decimal("20"), Decimal("20"), 4)["action"] == "consider-upgrade"
-    assert evaluate_decision(Decimal("21"), Decimal("20"), 4)["action"] == "advise-upgrade"
+    assert evaluate_decision(Decimal("59"), Decimal("20"), 0)["action"] == "stay"
+    assert evaluate_decision(Decimal("61"), Decimal("20"), 0)["action"] == "consider-upgrade"
+    assert evaluate_decision(Decimal("81"), Decimal("20"), 0)["action"] == "advise-upgrade"
+    assert evaluate_decision(Decimal("59"), Decimal("20"), 4)["action"] == "consider-upgrade"
+    assert evaluate_decision(Decimal("61"), Decimal("20"), 4)["action"] == "advise-upgrade"
     assert classify_card("Withdrawal 11/13 Grok Xai Www.Grok.Com Xai", 800) == ("X / Grok plan", "plan")
     assert classify_card("GROK XAI 1450 PAGE MILL ROAD", 3000) == ("X / Grok plan", "plan")
     assert classify_card("Withdrawal 10/03 Grok Xai Www.Grok.Com Xai", 1000)[1] == "reload"
@@ -704,6 +727,8 @@ def self_test() -> int:
     assert classify_card("CLAUDE.AI SUBSCRIPTION", 2000) == ("Claude plan", "plan")
     assert classify_card("ANTHROPIC SAN FRANCISCO", 5000)[1] == "overage"
     assert classify_card("OPENAI *CHATGPT SUBSCR", 2000) == ("ChatGPT plan", "plan")
+    assert classify_card("Withdrawal Ach Openai Co: Openai Name: Link", 2000) == ("ChatGPT plan", "plan")
+    assert classify_card("OPENAI *API USAGE", 2000)[1] == "overage"
     assert classify_card("OPENAI *CHATGPT SUBSCR", 1500)[1] == "overage"
     assert classify_card("Google One Support.Googl", 899) == ("Google One", "plan")
     assert classify_card("GOOGLE *CLOUD 7XK", 1000)[1] == "reload"
@@ -736,7 +761,7 @@ def self_test() -> int:
     )
     assert src_nobq[1] == "OpenRouter $19.07 (credits $18.07 + BYOK $1.00)", src_nobq
     assert src_nobq[2].startswith("Google $4.84 (OR BYOK only; BigQuery n/a"), src_nobq
-    assert format_pace_line(Decimal("57.21"), "2026-11-26", []) == "All-in monthly pace: ~$57.21/mo"
+    assert format_pace_line(Decimal("57.21"), "2026-11-26", []) == "All-in monthly pace (30d trailing): ~$57.21/mo"
     assert format_pace_line(
         Decimal("57.21"),
         "2026-11-26",
@@ -744,7 +769,7 @@ def self_test() -> int:
             {"window_end": "2026-10-29", "monthly_all": "48.10"},
             {"window_end": "2026-11-12", "monthly_all": "52.40"},
         ],
-    ) == "All-in monthly pace: ~$57.21/mo (last 3: $48.10 -> $52.40 -> $57.21)"
+    ) == "All-in monthly pace (30d trailing): ~$57.21/mo (last 3: $48.10 -> $52.40 -> $57.21)"
     print("ai-spend-review self-test ok")
     return 0
 
