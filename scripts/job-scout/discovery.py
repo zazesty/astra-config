@@ -3,7 +3,12 @@ import datetime as dt
 import hashlib
 import html
 import json
+import os
 import re
+import shutil
+import subprocess
+import threading
+import time
 import urllib.parse as url
 from concurrent.futures import ThreadPoolExecutor
 from html.parser import HTMLParser
@@ -60,7 +65,7 @@ def directory(fetch):
         for n in range(1, 7):
             page_url = root if n == 1 else f"{root}page/{n}/"
             try:
-                page = fetch(page_url, timeout=7)
+                page = fetch(page_url, timeout=10)
             except (OSError, ValueError):
                 break
             for rec in directory_page(page, city, page_url):
@@ -71,16 +76,72 @@ def directory(fetch):
 
 
 
-def public_page(address, timeout=6):
-    """Read only public web pages, with bounded redirects, time and response size."""
+JS_SHELL_RE = re.compile(
+    r"<app-root\b|id=[\"'](?:root|app|__next|__nuxt)[\"']|<noscript\b[^>]*>[^<]*javascript",
+    re.I,
+)
+_JS_RENDER_SEM = threading.Semaphore(2)
+
+
+def _validate_public_url(address):
+    parts = url.urlsplit(address)
+    if (parts.scheme not in ("http", "https") or not parts.hostname
+            or parts.username or parts.port not in (None, 80, 443)):
+        raise ValueError("invalid employer URL")
+    if any(not ipaddress.ip_address(a[4][0]).is_global
+           for a in socket.getaddrinfo(parts.hostname, parts.port or 443)):
+        raise ValueError("nonpublic employer URL")
+    return parts
+
+
+def needs_js_render(markup):
+    """Return True when HTML looks like a client-rendered JS shell with minimal visible text."""
+    if not markup or not JS_SHELL_RE.search(markup):
+        return False
+    stripped = re.sub(r"<(script|style|noscript)\b.*?</\1>", " ", markup, flags=re.I | re.S)
+    stripped = re.sub(r"<[^>]+>", " ", stripped)
+    return len(" ".join(stripped.split())) < 250
+
+
+def render_page_js(address, timeout=15):
+    """Render a JS-heavy public page via headless Chromium with bounded concurrency."""
+    chromium = shutil.which("chromium") or shutil.which("chromium-browser")
+    if not chromium:
+        return ""
+    _validate_public_url(address)
+    cmd = [
+        chromium,
+        "--headless=new",
+        "--disable-gpu",
+        "--no-sandbox",
+        "--disable-dev-shm-usage",
+        "--virtual-time-budget=6000",
+        "--dump-dom",
+        address,
+    ]
+    with _JS_RENDER_SEM:
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                timeout=timeout,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return ""
+    if proc.returncode != 0 or not proc.stdout:
+        return ""
+    if len(proc.stdout) > 3500000:
+        return ""
+    return proc.stdout.decode("utf-8", "replace")
+
+
+def public_page(address, timeout=10, render_js=None):
+    """Read only public web pages, with bounded redirects, time, response size, and JS fallback."""
+    if render_js is None:
+        render_js = os.environ.get("JOB_SCOUT_JS_RENDER", "1") == "1"
     for _ in range(4):
-        parts = url.urlsplit(address)
-        if (parts.scheme not in ("http", "https") or not parts.hostname
-                or parts.username or parts.port not in (None, 80, 443)):
-            raise ValueError("invalid employer URL")
-        if any(not ipaddress.ip_address(a[4][0]).is_global
-               for a in socket.getaddrinfo(parts.hostname, parts.port or 443)):
-            raise ValueError("nonpublic employer URL")
+        _validate_public_url(address)
         with requests.get(address, stream=True, timeout=timeout, allow_redirects=False,
                           headers={"User-Agent": "JobScout/1.0 (public career listings)"}) as response:
             if response.is_redirect:
@@ -94,7 +155,12 @@ def public_page(address, timeout=6):
                 buf.extend(chunk)
                 if len(buf) > 3500000:
                     raise ValueError("page too large")
-            return address, buf.decode("utf-8", "replace")
+            body = buf.decode("utf-8", "replace")
+            if render_js and needs_js_render(body):
+                rendered = render_page_js(address, timeout=max(timeout + 5, 15))
+                if rendered and len(rendered) > len(body):
+                    body = rendered
+            return address, body
     raise ValueError("too many redirects")
 
 
@@ -162,32 +228,21 @@ def visible(scout, markup):
 
 
 def intake(scout, page, markup, now):
-    # Explicit employer invitations only, never a generic contact or an inferred opening.
+    # Specific named positions only — no generic "submit your resume" interest forms.
     text = " ".join(visible(scout, markup).split())
     if scout.DEFENSE_MARKETING.search(text):
         return
-    if page == EFCO and all(s in text for s in ("will train", "metal fabrication", "fill out", "Oakland, CA")):
-        name, city, title = "Equipment Fabricating Corp.", "Oakland", "Metal fabrication training interest form"
-        action = ("The shop invites beginners to use its careers form. Describe your Laney machining work "
-                  "and interest in first-shift fabrication or materials support. No specific vacancy advertised.")
-    elif page == QUARTZ and all(s in text for s in ("CNC Saw Operator", "Fremont, CA", "hr@haywardquartz.com", "currently looking")):
+    if page == QUARTZ and all(s in text for s in ("CNC Saw Operator", "Fremont, CA", "hr@haywardquartz.com", "currently looking")):
         name, city, title = "Hayward Quartz Technology", "Fremont", "CNC Saw Operator"
         action = ("The employer lists CNC saw setup and cutting to work instructions. Use its posted résumé "
                   "and cover letter instructions. The listing is undated. Confirm first shift and current availability.")
-    elif page == MOSS and ("Applications will be accepted" in text or
-                           ("<app-root" in markup and "MOSS" in markup.upper()
-                            and dt.date(2026, 12, 12) <= now.date() <= dt.date(2026, 12, 19))):
-        # Rendered form checked 2026-12-12. Do not trust an empty JS shell indefinitely.
-        name, city, title = "Moss Precision", "Hayward", "Machine shop operator application"
-        action = ("The shop accepts applications for operators and deburring. Use its online form for first shift. "
-                  "No dated vacancy advertised. The form asks for a résumé link.")
     else:
         return
     yield {"kind": "online", "source": "intake", "invited": True,
            "id": "intake-" + hashlib.sha1(page.encode()).hexdigest()[:12], "title": title,
            "location": city + ", CA", "company": f"{name} ({city}, CA)", "employer": name,
            "url": page, "action": action, "est_min": 12, "resume": "Machining",
-           "score": 35 if page == QUARTZ else 30}
+           "score": 35}
 
 
 def structured(markup):
@@ -259,7 +314,7 @@ def key(name):
 
 
 def aggregator_names(scout, markup):
-    # Aggregator leads only reprioritize official sources. Never email a search result.
+    # Aggregator leads reprioritize official sources.
     for card in re.findall(r"<li\b[^>]*>(.*?)</li>", markup, re.S):
         employer = re.search(r'<h4[^>]*class="base-search-card__subtitle[^"]*"[^>]*>(.*?)</h4>', card, re.S)
         place = re.search(r'class="job-search-card__location[^"]*"[^>]*>(.*?)</span>', card, re.S)
@@ -271,6 +326,90 @@ def aggregator_names(scout, markup):
         org = data.get("hiringOrganization") or {}
         if isinstance(org, dict) and org.get("name"):
             yield key(org["name"])
+
+
+def parse_linkedin_cards(scout, markup):
+    """Extract (title, employer, location, posted_iso, job_url) from public LinkedIn search HTML."""
+    for card in re.findall(r"<li\b[^>]*>(.*?)</li>", markup, re.S):
+        link = re.search(r'<a[^>]+class="base-card__full-link[^"]*"[^>]+href="([^"]+)"', card, re.S)
+        title_m = re.search(r'<h3[^>]*class="base-search-card__title[^"]*"[^>]*>(.*?)</h3>', card, re.S)
+        emp_m = re.search(r'<h4[^>]*class="base-search-card__subtitle[^"]*"[^>]*>(.*?)</h4>', card, re.S)
+        loc_m = re.search(r'class="job-search-card__location[^"]*"[^>]*>(.*?)</span>', card, re.S)
+        dt_m = re.search(r'<time[^>]+datetime="([^"]+)"', card, re.S)
+        if not (link and title_m and emp_m and loc_m):
+            continue
+        job_url = html.unescape(link[1]).split("?")[0].strip()
+        if not job_url.startswith("https://www.linkedin.com/jobs/view/"):
+            continue
+        yield (
+            visible(scout, title_m[1]).strip(),
+            visible(scout, emp_m[1]).strip(),
+            visible(scout, loc_m[1]).strip(),
+            (dt_m[1].strip() if dt_m else ""),
+            job_url,
+        )
+
+
+def _linkedin_detail_body(scout, detail_html):
+    m = re.search(r'<div[^>]+class="[^"]*show-more-less-html__markup[^"]*"[^>]*>(.*?)</div>', detail_html, re.S)
+    if m:
+        return scout.posting_html_to_text(m[1])
+    for item in structured(detail_html):
+        if item.get("description"):
+            return scout.posting_html_to_text(item["description"])
+    return ""
+
+
+def _linkedin_has_login_wall(scout, detail_html):
+    for raw in re.findall(r'id="applyUrl"[^>]*>(.*?)</code>', detail_html, re.S):
+        decoded = url.unquote(html.unescape(raw))
+        if scout.LOGIN_WALL_URL_RE.search(decoded) or scout.LOGIN_WALL_HTML_RE.search(decoded):
+            return True
+    return False
+
+
+def fetch_linkedin_jobs(scout, search_markup, now, get=public_page, max_details=8, delay=1.2):
+    """Fetch and classify direct LinkedIn job postings from a search results page."""
+    results = []
+    seen_urls = set()
+    seen_sigs = set()
+    fetched = 0
+    for title, employer, loc, posted, job_url in parse_linkedin_cards(scout, search_markup):
+        if fetched >= max_details:
+            break
+        if job_url in seen_urls:
+            continue
+        if not scout.local_job_location(loc) or not scout.potential_role(title):
+            continue
+        if (scout.DEFENSE_RE.search(f"{title} {employer}")
+                or scout.EXCLUDED_NICHE_RE.search(title)
+                or scout.EXCLUDED_NICHE_RE.search(employer)
+                or scout.BAD_SHIFT_RE.search(title)):
+            continue
+        if posted and not scout.recent_posting(posted, now, max_days=scout.STALE_DAYS):
+            continue
+        seen_urls.add(job_url)
+        if fetched > 0 and get is public_page and delay > 0:
+            time.sleep(delay)
+        try:
+            _, detail_html = get(job_url)
+        except Exception:
+            # Stop cleanly on rate limit (HTTP 429) or network error; keep jobs already fetched.
+            break
+        fetched += 1
+        if _linkedin_has_login_wall(scout, detail_html):
+            continue
+        body = _linkedin_detail_body(scout, detail_html)
+        if not body or scout.DEFENSE_MARKETING.search(body):
+            continue
+        sig = (re.sub(r"\W+", " ", title.lower()).strip(), re.sub(r"\W+", " ", body[:300].lower()).strip())
+        if sig in seen_sigs:
+            continue
+        seen_sigs.add(sig)
+        fit = scout.classify_job(title, loc, employer, body)
+        if fit:
+            results.append(scout.online_job("linkedin", "li-", title, loc, employer, job_url, fit))
+    return results
 
 
 def email_intake(scout, name, city, address, markup):
@@ -379,11 +518,6 @@ def employer_scan(scout, record, now, get):
         except (OSError, ValueError, AttributeError, TypeError):
             continue
     boards = list(dict.fromkeys(k for k in [page, *links, *home_links] if ATS.match(k)))[:3]
-    if not jobs and not boards:
-        jobs.extend(
-            email_intake(scout, record["name"], record.get("city", ""), page, markup)
-            or web_form_intake(scout, record["name"], record.get("city", ""), page, markup)
-        )
     return {"careers": page, "boards": boards}, jobs
 
 
@@ -411,17 +545,23 @@ def discover(scout, now, stats, low=True, persist=True, get=public_page):
         rows.sort(key=lambda r: (not r.get("active"), not r.get("info",{}).get("careers"), r.get("checked","")))
         rows = rows[:300]
     names = set()
-    terms = ("material handler", "metal service center", "machine shop helper", "manufacturing forklift", "steel distributor", "CNC operator")
+    linkedin_jobs = []
+    terms = ("forklift", "material handler", "metal service center", "cnc setup", "warehouse forklift", "machine shop helper")
     term = terms[now.toordinal() % len(terms)]
     for source, base in [
-            ("linkedin","https://www.linkedin.com/jobs/search/?" + url.urlencode({"keywords":term,"location":"Fremont, CA"}))]:
+            ("linkedin", "https://www.linkedin.com/jobs/search/?" + url.urlencode({
+                "keywords": term, "location": "Hayward, CA", "distance": "15", "f_TPR": "r2592000",
+            }))]:
         try:
             _, body = get(base)
             hits = set(aggregator_names(scout, body))
-            stats[source] = {"ok":int(bool(hits)), "err":int(not hits), "hits":len(hits)}
+            li_found = fetch_linkedin_jobs(scout, body, now, get=get)
+            linkedin_jobs.extend(li_found)
+            stats[source] = {"ok": int(bool(hits or li_found)), "err": int(not (hits or li_found)),
+                             "hits": len(hits), "jobs": len(li_found)}
             names.update(hits)
         except (OSError, ValueError):
-            stats[source] = {"ok":0, "err":1, "hits":0}
+            stats[source] = {"ok": 0, "err": 1, "hits": 0, "jobs": 0}
     # Reserve half of the daily batch for the least recently reviewed sites.
     focus = sorted(rows, key=lambda r: (r.get("checked",""),))
     limit = 60 if low else 36
@@ -429,7 +569,7 @@ def discover(scout, now, stats, low=True, persist=True, get=public_page):
     # Rotate employers even when none of the aggregators return data.
     batch = (priority + [r for r in focus if r not in priority])[:limit]
     batch += [r for r in rows if r.get("active") and r not in batch]
-    jobs = []
+    jobs = list(linkedin_jobs)
     counts = stats["directory"] = {"ok":0, "err":0, "hits":0, "size":len(rows)}
     def scan(r):
         try:
@@ -455,7 +595,7 @@ def discover(scout, now, stats, low=True, persist=True, get=public_page):
     if persist and rows:
         db["employers"] = rows
         save(path, db)
-    for page in (MOSS, EFCO, QUARTZ):
+    for page in (QUARTZ,):
         counter = stats.setdefault("local_careers", {"ok":0,"err":0,"hits":0})
         try:
             address, markup = get(page)

@@ -607,10 +607,55 @@ SENIOR_SYS_EXP_RE = re.compile(r"\b(?:[5-9]|1\d)\+?\s*(?:-\s*\d+\s*)?(?:years?|y
 
 MFG_HANDLING_ROLE_RE = re.compile(
     r"\b("
-    r"forklift|material\s*handl\w*|shipping\s*(?:and|&|/)\s*receiving|production\s*support|"
-    r"manufacturing\s*(?:associate|operator|technician|tech|support)|warehouse\s*(?:associate|operator)|"
+    r"fork\s*lift|lift\s+operator|material\s*handl\w*|shipping\s*(?:and|&|/)\s*receiving|production\s*support|"
+    r"manufacturing\s*(?:operations?\s*)?(?:associates?|operators?|technicians?|techs?|support)|"
+    r"warehouse\s*(?:associates?|operators?)|"
     r"metal\s*service|yard\s*(?:worker|operator|hand)|receiving\s*clerk|order\s*puller"
     r")\b",
+    re.I,
+)
+LIFT_TITLE_RE = re.compile(r"\b(?:fork\s*lift|lift\s+operator|counterbalance)\b", re.I)
+REACH_TRUCK_RE = re.compile(
+    r"\b(?:reach\s*truck\w*|stand[\s-]*up\s*(?:reach|fork\s*lift|lift)|cherry\s*picker|turret\s*truck)\b",
+    re.I,
+)
+COUNTERBALANCE_RE = re.compile(r"\b(?:sit[\s-]*down|counterbalance)\b", re.I)
+CALM_DIRECT_RE = re.compile(
+    r"\b(?:costco|peet'?s|blue\s+bottle|trader\s+joe'?s|whole\s+foods|ikea|rei\b)\b",
+    re.I,
+)
+HIGH_TEMPO_DIST_RE = re.compile(
+    r"\b(?:cold\s*(?:storage|chain)|produce|perishable|freshpoint|sysco|us\s*foods|international\s+paper|"
+    r"corrugated|high[\s-]*volume\s+(?:distribution|warehouse)|fast[\s-]*paced\s+distribution)\b",
+    re.I,
+)
+CALM_METHODICAL_RE = re.compile(
+    r"\b(?:high[\s-]*mix|low[\s-]*volume|prototype|r&d|research\s+and\s+development|"
+    r"iso\s*13485|gmp\b|medtech|medical\s+device|precision\s+machin\w*|first[\s-]*article|"
+    r"custom\s+(?:parts?|fabrication|machining))\b",
+    re.I,
+)
+CHAOS_TEMPO_RE = re.compile(
+    r"\b(?:fast[\s-]*paced|high[\s-]*volume|quotas?|mandatory\s+overtime|forced\s+overtime|"
+    r"high[\s-]*speed\s+(?:production|line)|metrics[\s-]*driven|piece[\s-]*rate)\b",
+    re.I,
+)
+CALM_REPUTATION_EMPLOYERS_RE = re.compile(
+    r"\b(?:costco|peet'?s|blue\s+bottle|trader\s+joe'?s|rei\b|"
+    r"penumbra|outset\s+medical|veracyte|twist\s+bioscience|natera|butterfly\s+network|"
+    r"formlabs|sila\s+nanotechnologies|davis\s+instruments|hayward\s+quartz|"
+    r"moss\s+precision|mizuho\s+osi|span\b|twelve\b)\b",
+    re.I,
+)
+CHAOS_REPUTATION_EMPLOYERS_RE = re.compile(
+    r"\b(?:tesla|neuralink|sysco|us\s*foods|freshpoint|international\s+paper|"
+    r"fedex|ups\b|xpo\s*logistics|dhl\s*supply|ryder|maersk|tellworks|geodis|gxo|"
+    r"chewy|instacart|doordash)\b",
+    re.I,
+)
+THIRD_PARTY_LOGISTICS_RE = re.compile(
+    r"\b(?:3pl\b|third[\s-]*party\s*logistics|logistics\s*(?:provider|solutions|services)|"
+    r"freight\s*forwarding|drayage|transload\w*|maersk|tellworks|xpo\s*logistics|dhl\s*supply|ryder|geodis|gxo)\b",
     re.I,
 )
 PRODUCTION_SUPPORT_ROLE_RE = re.compile(
@@ -652,7 +697,8 @@ DEFENSE_RE = re.compile(
 EXCLUDED_NICHE_RE = re.compile(
     r"\b("
     r"cmm\b|metrology|quality\s*control|qc\s*inspector|qa\s*inspector|quality\s*assurance|"
-    r"electro[\s-]*mechanical|3pl\b|third[\s-]*party\s*logistics|"
+    r"electro[\s-]*mechanical|"
+    r"amazon\b|fulfillment\s*center|package\s*handler|parcel\s*sorter|fedex\s*ground|ups\s*package|"
     r"senior\s*engineer|staff\s*engineer|principal\s*engineer|director|manager|vp\b|"
     r"software\s*engineer|accountant|recruiter|sales\s*rep|"
     r"cdl\b|delivery\s*driver|truck\s*driver|plumber|electrician|hvac\b|carpenter|automotive|auto\s*mechanic|maintenance\s*mechanic|facilities\s*(?:tech\w*|mechanic|maintenance)|welder\w*|powder[\s-]*coat\s*painter|painter\b"
@@ -716,7 +762,7 @@ PRODUCTION_SITE_RE = re.compile(
 )
 FORKLIFT_DUTY_RE = re.compile(
     r"\b(?:operat\w*|driv\w*|us(?:e|ing)|load\w*|unload\w*|mov\w*)\b"
-    r"[^.!?\n]{0,85}\b(?:fork\s*lift\w*|reach truck\w*|powered industrial trucks?)\b"
+    r"[^.!?\n]{0,85}\b(?:fork\s*lift\w*|counterbalance|powered industrial trucks?)\b"
     r"|\bfork\s*lifts?\b[^.!?\n]{0,30}\b(?:operat\w*|driv\w*)\b"
     r"|\bfork\s*lift (?:operation|operating|driving)\b",
     re.I,
@@ -1135,6 +1181,8 @@ def classify_job(title: str, location: str, company: str, body: str = ""):
         return None
     if EXCLUDED_NICHE_RE.search(title) or EXCLUDED_NICHE_RE.search(company):
         return None
+    if REACH_TRUCK_RE.search(title) or (REACH_TRUCK_RE.search(body) and not COUNTERBALANCE_RE.search(f"{title} {body}")):
+        return None
     schedule = day_schedule(title, body)
     if schedule is None:
         return None
@@ -1184,18 +1232,34 @@ def classify_job(title: str, location: str, company: str, body: str = ""):
     if re.search(r"\bcnc programmer\b", title, re.I) and not re.search(r"\b(?:trainee|apprentice)\b", title, re.I):
         return None
 
-    # A lift, pallet jack or warehouse title alone says nothing about production.
+    # When manufacturing/shop context is absent, require forklift/lift operation
+    # (keeps raw forklift & 3PL lift work while excluding pure on-foot pick/pack).
+    has_mfg_ctx = False
     if is_mfg_handling and not is_machining and not is_systems_auto:
-        context = f"{title} {company} {duty_text(body)}"
-        if not (MFG_CONTEXT_RE.search(context) or PRODUCTION_SITE_RE.search(context)
-                or SHOP_DUTY_RE.search(duty_text(body))):
+        actions_only = duty_text(body)
+        context = f"{title} {company} {actions_only}"
+        has_mfg_ctx = bool(
+            MFG_CONTEXT_RE.search(context)
+            or PRODUCTION_SITE_RE.search(context)
+            or SHOP_DUTY_RE.search(actions_only)
+        )
+        has_forklift = bool(LIFT_TITLE_RE.search(title) or FORKLIFT_DUTY_RE.search(actions_only))
+        if not has_mfg_ctx and not has_forklift:
             return None
 
     score = duty_score + (12 if (in_core or is_remote_us) else 6)
-    if METAL_SERVICE_RE.search(blob):
+    if is_machining and METAL_SERVICE_RE.search(blob):
         score += 6
     if is_machining and SETUP_ADJACENT_RE.search(f"{title} {body}"):
         score += 8
+    if CALM_METHODICAL_RE.search(blob):
+        score += 4
+    if CHAOS_TEMPO_RE.search(blob):
+        score -= 6
+    if CALM_REPUTATION_EMPLOYERS_RE.search(company):
+        score += 4
+    if CHAOS_REPUTATION_EMPLOYERS_RE.search(company):
+        score -= 6
 
     # Loading outbound freight is not production staging. Prefer learning to
     # run shop equipment over shipping-only roles even if both use a lift.
@@ -1233,10 +1297,31 @@ def classify_job(title: str, location: str, company: str, body: str = ""):
         tier = "B"
     else:
         score += 8
-        if re.search(r"\b(?:metal\s*service|steel\s*(?:supply|service|distributor)|aluminum\s*(?:supply|service|distributor)|bar\s*stock)\b", f"{company} {title} {body}", re.I):
+        tier1_shop = bool(
+            re.search(
+                r"\b(?:metal\s*service|steel\s*(?:supply|service|distributor)|aluminum\s*(?:supply|service|distributor)|"
+                r"bar\s*stock|machine\s*shop|metal\s*fab\w*|sheet\s*metal|precision\s*machin\w*)\b",
+                f"{company} {title} {body}",
+                re.I,
+            )
+            or MEDTECH_RE.search(f"{company} {title}")
+            or SHOP_DUTY_RE.search(actions)
+        )
+        is_3pl = bool(THIRD_PARTY_LOGISTICS_RE.search(blob)) and not has_mfg_ctx
+        is_calm_direct = bool(CALM_DIRECT_RE.search(f"{company} {title}")) and not is_3pl
+        is_high_tempo = bool(HIGH_TEMPO_DIST_RE.search(blob))
+        if tier1_shop:
             score += 6
+            category = "mfg-handling/tier1-shop"
+        elif is_3pl:
+            score -= 14
+            category = "forklift/tier4-3pl"
+        elif is_calm_direct or (has_mfg_ctx and not is_high_tempo):
+            score += 3
+            category = "forklift/tier2-calm"
+        else:
+            category = "forklift/tier3-tempo" if is_high_tempo else "forklift/direct"
         resume = "Manufacturing"
-        category = "mfg-handling"
         tier = "C"
 
     return {
@@ -1321,6 +1406,7 @@ def online_job(source: str, prefix: str, title: str, loc: str, company: str, url
         "est_min": 6,
         "url": url,
         "tier": fit["tier"],
+        "category": fit["category"],
         "score": fit["score"],
         "duties": fit["duties"],
         "duty_score": fit["duty_score"],
@@ -1384,7 +1470,12 @@ def local_job_location(location: str) -> bool:
         return False
     # Reject city names embedded in an unrelated county or outside California.
     tail = loc[city.end():].strip(" ,–-")
-    if tail and not re.match(r"^(?:CA\b|California\b|USA?\b|\d{5}\b|[/|(]|[-–])", tail, re.I):
+    if tail and not re.match(
+        r"^(?:CA\b|California\b|USA?\b|\d{5}\b|[/|(]|[-–]|"
+        r"(?:north|south|east|west|central|downtown|uptown|hills|lake\s+merritt|temescal|piedmont|rockridge|point|annex)\b)",
+        tail,
+        re.I,
+    ):
         return False
     return not re.search(r"\b(?:county|delaware|new jersey|virginia|ohio|nebraska|new york)\b", loc, re.I)
 
@@ -1897,7 +1988,9 @@ def select_daily_items(
     previous = state.get("reserve", {})
     eligible_online.sort(key=lambda job: (
         job["id"] in tracked and tracked[job["id"]].get("status") != "snoozed",
-        bool(job.get("invited")), -job.get("score", 0),
+        bool(job.get("invited")),
+        job.get("category") == "forklift/tier4-3pl",
+        -job.get("score", 0),
         previous.get(job["id"], {}).get("first_seen", now_dt.date().isoformat())))
     featured_employers = set()
     for job in eligible_online:

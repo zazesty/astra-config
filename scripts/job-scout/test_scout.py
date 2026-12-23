@@ -76,8 +76,16 @@ check("defense excluded",
       scout.classify_job("CNC Machinist", "Oakland, CA", "Lockheed Martin Defense") is None)
 check("ITAR shop excluded",
       scout.classify_job("CNC Machinist", "Fremont, CA", "Acme ITAR Registered Precision") is None)
-check("3PL excluded",
-      scout.classify_job("Forklift Operator", "Oakland, CA", "FastTrack 3PL Logistics") is None)
+tier1_msc = scout.classify_job("Forklift Operator", "Hayward, CA", "Bay Metal Service Center", "Operate forklifts and stage bar stock.")
+tier23_costco = scout.classify_job("Forklift Operator", "Hayward, CA", "Costco Wholesale", "Operate forklifts to load and move pallets. Day shift 6am-2:30pm.")
+tier4_3pl = scout.classify_job("Forklift Operator", "Oakland, CA", "FastTrack 3PL Logistics", "Operate forklifts to load trucks. Day shift 7am-3:30pm.")
+check("raw forklift & 3PL forklift allowed with Tier 1 (shop/MSC) > Tier 2/3 (Costco) > Tier 4 (3PL overflow)",
+      tier1_msc is not None and tier23_costco is not None and tier4_3pl is not None
+      and tier1_msc["score"] > tier23_costco["score"] > tier4_3pl["score"]
+      and tier4_3pl["category"] == "forklift/tier4-3pl")
+check("Amazon fulfillment & non-forklift package slingers excluded",
+      scout.classify_job("Forklift Operator", "Hayward, CA", "Amazon Fulfillment Center", "Operate forklifts.") is None
+      and scout.classify_job("Warehouse Associate", "Hayward, CA", "FastTrack 3PL Logistics", "Pick and pack orders on foot.") is None)
 check("2nd shift excluded",
       scout.classify_job("CNC Operator - 2nd Shift", "Hayward, CA", "MedCo") is None)
 check("non-East-Bay excluded",
@@ -453,9 +461,14 @@ else:
     check("manual email cannot exceed seven", False)
 subj, html_body, text_body = scout.render_email(fri_items, cfg, fri)
 check("email inherits text and background together", all(x not in html_body for x in ("color:", "background:", "bgcolor=", "color-scheme")))
-for title in ("Warehouse Forklift", "Material Handler", "Shipping and Receiving Clerk"):
-    check(title + " needs production evidence", scout.classify_job(title, "Fremont", "Express",
-        "Operate forklifts and pallet jacks. Pick orders and organize inventory for distribution.\nQualifications:\nManufacturing experience preferred.") is None)
+check("non-forklift distribution roles without production evidence excluded",
+      scout.classify_job("Material Handler", "Fremont", "Express",
+          "Pick orders and organize inventory for distribution.\nQualifications:\nManufacturing experience preferred.") is None
+      and scout.classify_job("Shipping and Receiving Clerk", "Fremont", "Express",
+          "Pack boxes and print shipping labels.\nQualifications:\nManufacturing experience preferred.") is None)
+check("raw distribution forklift passes when forklift operation is an actual duty",
+      scout.classify_job("Warehouse Forklift", "Fremont", "Express",
+          "Operate forklifts and pallet jacks. Pick orders and organize inventory for distribution.") is not None)
 check("Hayward production staging retained", scout.classify_job("Material Handler", "Hayward", "Express",
     "Stage raw materials to support production schedules. Operate forklifts.") is not None)
 direct = [{**job, "employer": "Shop A" if i < 4 else "Shop B"} for i, job in enumerate(fake_online[:5])]
@@ -576,6 +589,8 @@ check("employer postings require a valid date, local site and qualified duties",
 def fixture_page(address):
     if "indeed.com/" in address or "linkedin.com/" in address:
         raise OSError("rate limit")
+    if address == discovery.QUARTZ:
+        return address, "Fremont, CA currently looking for a CNC Saw Operator, email hr@haywardquartz.com"
     if address == discovery.EFCO:
         return address, "Oakland, CA will train in metal fabrication, fill out a form"
     return address, "<html></html>"
@@ -585,7 +600,8 @@ fixture_rows = [{"site":f"https://fabrication-{n}.example.org", "name":f"Metal F
 with patch.object(discovery, "directory", return_value=fixture_rows) as fetch_directory:
     daily_stats = {}
     actions = discovery.discover(scout, sat, daily_stats, get=fixture_page)
-    check("invited applications survive unavailable aggregators", len(actions)==1 and actions[0]["invited"]
+    check("named position intake survives unavailable aggregators (generic forms excluded)",
+          len(actions)==1 and actions[0]["title"]=="CNC Saw Operator"
           and daily_stats["linkedin"]["err"] and "indeed" not in daily_stats)
     check("thin reserve expands discovery", daily_stats["directory"]["ok"]==60)
     discovery.discover(scout, sun, daily_stats, low=False, get=fixture_page)
@@ -866,6 +882,103 @@ seeded = discovery.directory(lambda *a, **kw: "")
 check("curated East Bay metal service centers are seeded in directory()",
       any(r["name"] == "Alco Iron & Metal" for r in seeded)
       and any(r["name"] == "EMJ Metals" for r in seeded))
+
+# 13. 10s timeout default and JS-shell rendering detection.
+import inspect
+check("public_page defaults to 10s timeout",
+      inspect.signature(discovery.public_page).parameters["timeout"].default == 10)
+check("needs_js_render detects empty Angular/React shells",
+      discovery.needs_js_render("<html><body><app-root></app-root><script src='main.js'></script></body></html>")
+      and discovery.needs_js_render("<html><body><div id='root'></div></body></html>"))
+check("needs_js_render skips populated static HTML",
+      not discovery.needs_js_render("<html><body><div id='root'>" + ("CNC machinist job " * 30) + "</div></body></html>"))
+
+# 14. Generic intake disabled in employer_scan; Craigslist sub-regions & role regex fixes.
+check("generic EFCO/MOSS interest forms are skipped by intake()",
+      not list(discovery.intake(scout, discovery.EFCO, "Oakland, CA will train metal fabrication fill out", sat))
+      and not list(discovery.intake(scout, discovery.MOSS, "Applications will be accepted", sat)))
+_, scan_jobs = discovery.employer_scan(
+    scout, {"name": "Acosta Mfg", "city": "San Leandro", "site": "https://acostamfg.com"}, sat,
+    lambda u: (u, '<a href="/careers">Careers</a>') if u.endswith("acostamfg.com") else (u, simple_form_html),
+)
+check("employer_scan does not emit generic web_form_intake void listings", len(scan_jobs) == 0)
+check("local_job_location accepts Craigslist sub-region labels like oakland west",
+      scout.local_job_location("oakland west")
+      and scout.local_job_location("oakland east")
+      and scout.local_job_location("oakland downtown")
+      and scout.local_job_location("berkeley north / hills")
+      and not scout.local_job_location("Oakland County, MI"))
+check("MFG_HANDLING_ROLE_RE matches spaced fork lift, plural warehouse associates, and mfg ops associate",
+      scout.potential_role("FORK LIFT DRIVER NEEDED - FULL TIME")
+      and scout.potential_role("WAREHOUSE ASSOCIATES - MORNING")
+      and scout.potential_role("Manufacturing Operations Associate - Inventory, Shipping & RMA")
+      and scout.potential_role("Lift Operator"))
+
+# 15. Direct LinkedIn job postings parser + login-wall filter + duplicate description dedupe.
+li_search_html = """<ul>
+<li>
+  <a class="base-card__full-link" href="https://www.linkedin.com/jobs/view/forklift-1?trk=public"></a>
+  <h3 class="base-search-card__title">Forklift Operator - 1st Shift</h3>
+  <h4 class="base-search-card__subtitle">Costco Wholesale</h4>
+  <span class="job-search-card__location">Hayward, CA</span>
+  <time datetime="2026-12-11"></time>
+</li>
+<li>
+  <a class="base-card__full-link" href="https://www.linkedin.com/jobs/view/forklift-dup?trk=public"></a>
+  <h3 class="base-search-card__title">Forklift Operator - 1st Shift</h3>
+  <h4 class="base-search-card__subtitle">Costco Wholesale EMEA</h4>
+  <span class="job-search-card__location">Hayward, CA</span>
+  <time datetime="2026-12-11"></time>
+</li>
+<li>
+  <a class="base-card__full-link" href="https://www.linkedin.com/jobs/view/forklift-wd?trk=public"></a>
+  <h3 class="base-search-card__title">Forklift Operator</h3>
+  <h4 class="base-search-card__subtitle">Workday Corp</h4>
+  <span class="job-search-card__location">Fremont, CA</span>
+  <time datetime="2026-12-11"></time>
+</li>
+</ul>"""
+li_detail_ok = '<div class="show-more-less-html__markup">Operate a forklift on 1st shift 6:00 am to 2:30 pm.</div>'
+li_detail_wd = '<code id="applyUrl"><!--"https://acme.wd5.myworkdayjobs.com/job/1"--></code>' + li_detail_ok
+li_pages = {
+    "https://www.linkedin.com/jobs/view/forklift-1": li_detail_ok,
+    "https://www.linkedin.com/jobs/view/forklift-dup": li_detail_ok,
+    "https://www.linkedin.com/jobs/view/forklift-wd": li_detail_wd,
+}
+li_jobs = discovery.fetch_linkedin_jobs(
+    scout, li_search_html, dated_today, get=lambda u: (u, li_pages[u]), max_details=5, delay=0
+)
+check("LinkedIn direct postings keep valid East Bay forklift, dedupe identical copy, and skip Workday applyUrl",
+      len(li_jobs) == 1 and li_jobs[0]["source"] == "linkedin"
+      and li_jobs[0]["employer"] == "Costco Wholesale"
+      and li_jobs[0]["url"] == "https://www.linkedin.com/jobs/view/forklift-1")
+
+# 16. Counterbalance-only (reach truck excluded) and Tier 2 calm direct (Costco) > Tier 3 tempo (FreshPoint).
+check("reach-truck postings excluded (counterbalance only)",
+      scout.classify_job("Stand-Up Reach Truck Operator", "Hayward, CA", "Bay Warehouse", "Operate stand-up reach truck.") is None
+      and scout.classify_job("Forklift Operator", "Hayward, CA", "Bay Warehouse", "Operate stand-up reach truck in narrow aisles.") is None
+      and scout.classify_job("Forklift Operator", "Hayward, CA", "Bay Warehouse", "Operate sit-down counterbalance forklift (reach truck a plus).") is not None)
+t2_costco = scout.classify_job("Forklift Operator", "Hayward, CA", "Costco Wholesale", "Operate forklifts. Day shift 6am-2:30pm.")
+t3_tempo = scout.classify_job("Forklift Operator", "Hayward, CA", "FreshPoint, Inc.", "Operate forklifts in cold storage produce distribution. Day shift 6am-2:30pm.")
+check("Tier 2 calm direct (Costco) outranks Tier 3 high-tempo distribution (FreshPoint)",
+      t2_costco is not None and t3_tempo is not None
+      and t2_costco["category"] == "forklift/tier2-calm"
+      and t3_tempo["category"] == "forklift/tier3-tempo"
+      and t2_costco["score"] > t3_tempo["score"])
+calm_shop = scout.classify_job(
+    "CNC Operator", "Hayward, CA", "Bay Medtech",
+    "Assist with CNC setups on high-mix low-volume ISO 13485 medical device prototypes. Day shift 7am-3:30pm.",
+)
+chaos_shop = scout.classify_job(
+    "CNC Operator", "Hayward, CA", "Bay Stamping",
+    "Assist with CNC setups in a fast-paced high-volume production line with mandatory overtime. Day shift 7am-3:30pm.",
+)
+check("global low-chaos preference ranks high-mix/methodical roles above fast-paced/high-volume roles",
+      calm_shop is not None and chaos_shop is not None and calm_shop["score"] > chaos_shop["score"])
+calm_emp = scout.classify_job("CNC Operator", "Fremont, CA", "Outset Medical", "Assist with CNC setups. Day shift 7am-3:30pm.")
+chaos_emp = scout.classify_job("CNC Operator", "Fremont, CA", "Neuralink", "Assist with CNC setups. Day shift 7am-3:30pm.")
+check("employer reputation ranks calm/structured employers above high-churn employers on identical listings",
+      calm_emp is not None and chaos_emp is not None and calm_emp["score"] > chaos_emp["score"])
 
 print(f"\njob-scout tests: {passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)

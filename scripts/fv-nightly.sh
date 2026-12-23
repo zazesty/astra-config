@@ -1,18 +1,39 @@
 #!/usr/bin/env bash
 # fv-nightly.sh — Unified zero-touch Rust std / Kani formal verification runner on Azure VM lean-dev.
 #
-# Modes:
-#   --pilot    : Timed 1-proof pilot (45m active / 90m outer timeout, Photon callback guaranteed).
-#   (default)  : Nightly breadth-first run (60m active / 100m outer timeout).
+# Modes / flags:
+#   --pilot               : Timed 1-proof pilot (45m active / 90m outer timeout, Photon callback guaranteed).
+#   --runner codex|agy    : Override runner (also supports FV_RUNNER env or config.json {"runner": "codex"|"agy"}).
+#   (default)             : Nightly breadth-first run (60m active / 100m outer timeout).
 set -euo pipefail
 
 export PATH="/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 export HOME="/root"
 
 MODE="nightly"
-if [[ "${1:-}" == "--pilot" ]]; then
-    MODE="pilot"
-fi
+RUNNER_ARG=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --pilot)
+            MODE="pilot"
+            shift
+            ;;
+        --runner)
+            RUNNER_ARG="${2:-}"
+            shift 2
+            ;;
+        --runner=*)
+            RUNNER_ARG="${1#*=}"
+            shift
+            ;;
+        *)
+            echo "Unknown argument: $1" >&2
+            exit 2
+            ;;
+    esac
+done
+
+SSH_OPTS=(-o ConnectTimeout=10 -o BatchMode=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=6)
 
 VM_NAME="lean-dev"
 VM_RG="RG-LEAN-DEV"
@@ -85,7 +106,7 @@ pull_and_record_bundles() {
     local staging="$LOG_DIR/pulled-out"
     rm -rf "$staging"
     mkdir -p "$staging"
-    if scp -q -r -o ConnectTimeout=10 -o BatchMode=yes \
+    if scp -q -r "${SSH_OPTS[@]}" \
         "$VM_NAME:~/fv-work/out/." "$staging/" 2>/dev/null; then
         local count=0
         local unsafe_count=0
@@ -122,7 +143,7 @@ print(1 if b.get("meta", {}).get("is_unsafe") else 0, b.get("receipt", {}).get("
                 git -C "$COMPANION_DIR" commit -m "fv(${MODE}): record ${count} verified Kani harness(es)"
                 push_companion
             fi
-            ssh -o ConnectTimeout=10 -o BatchMode=yes "$VM_NAME" 'rm -f ~/fv-work/out/*.bundle.json' 2>/dev/null || true
+            ssh "${SSH_OPTS[@]}" "$VM_NAME" 'rm -f ~/fv-work/out/*.bundle.json' 2>/dev/null || true
         fi
     fi
     rm -rf "$staging"
@@ -190,12 +211,12 @@ fi
 echo "[$(date -Is)] SSH ready on $VM_NAME."
 
 # Upload verify_gate.py to ~/fv-work/
-ssh -o ConnectTimeout=10 -o BatchMode=yes "$VM_NAME" 'mkdir -p ~/fv-work/out'
-scp -q -o ConnectTimeout=10 -o BatchMode=yes "$VERIFY_GATE" "$VM_NAME:~/fv-work/verify_gate.py"
+ssh "${SSH_OPTS[@]}" "$VM_NAME" 'mkdir -p ~/fv-work/out'
+scp -q "${SSH_OPTS[@]}" "$VERIFY_GATE" "$VM_NAME:~/fv-work/verify_gate.py"
 
 # Idempotent bootstrap on lean-dev (preserves Kani build cache; never runs git clean -fdx).
 echo "[$(date -Is)] Bootstrapping verify-rust-std ($VERIFY_COMMIT) + $RUST_TOOLCHAIN on $VM_NAME..."
-if ! ssh -o ConnectTimeout=15 -o BatchMode=yes "$VM_NAME" \
+if ! ssh "${SSH_OPTS[@]}" "$VM_NAME" \
     bash -s -- "$VERIFY_REPO" "$VERIFY_COMMIT" "$RUST_TOOLCHAIN" <<'BOOT_EOF'
 set -euo pipefail
 REPO_URL="$1"
@@ -240,12 +261,18 @@ else
     fi
 fi
 
-# Warm-build / verify Kani toolchain once (cached by run-kani.sh).
+# Fast Kani check: avoid compiling all of std via `run-kani.sh --run list` on every warm boot
+# (compiling all crates takes >20m on 2 vCPUs and drops SSH). Only warm-install if kani_build is missing.
 export KANI_JOBS=1
-echo "[boot] Warming/checking Kani toolchain via run-kani.sh --run list..."
-bash ~/verify-rust-std/scripts/run-kani.sh --path ~/verify-rust-std --run list || {
-    echo "[boot] WARN: run-kani.sh --run list exited non-zero; agent will inspect."
-}
+export PATH="$HOME/.cargo/bin:$PATH"
+if [[ -x "$HOME/verify-rust-std/kani_build/scripts/kani" ]] && "$HOME/verify-rust-std/kani_build/scripts/kani" --version; then
+    echo "[boot] Kani toolchain already cached in ~/verify-rust-std/kani_build"
+else
+    echo "[boot] Kani not yet cached; warming via run-kani.sh --run list..."
+    bash ~/verify-rust-std/scripts/run-kani.sh --path ~/verify-rust-std --run list || {
+        echo "[boot] WARN: run-kani.sh --run list exited non-zero; agent will inspect."
+    }
+fi
 echo "[boot] READY HEAD=$(git -C ~/verify-rust-std rev-parse --short HEAD) free=${FREE_GB}G"
 BOOT_EOF
 then
@@ -267,18 +294,25 @@ print(", ".join(n for n in names if n) or "none")
 ')"
 
 if [[ "$MODE" == "pilot" ]]; then
-    ACTIVE_MINS=45
-    OUTER_TIMEOUT="90m"
-    PRINT_TIMEOUT="1h10m"
+    ACTIVE_MINS="${FV_ACTIVE_MINS:-45}"
+    OUTER_TIMEOUT="${FV_OUTER_TIMEOUT:-90m}"
+    PRINT_TIMEOUT="${FV_PRINT_TIMEOUT:-1h10m}"
     GOAL_LINE="This is a timed PILOT run: prove and verify exactly 1 clean unclaimed unsafe function harness, save the verified bundle, then stop cleanly."
 else
-    ACTIVE_MINS=60
-    OUTER_TIMEOUT="100m"
-    PRINT_TIMEOUT="1h25m"
+    ACTIVE_MINS="${FV_ACTIVE_MINS:-60}"
+    if [[ -n "${FV_ACTIVE_MINS:-}" ]]; then
+        OUTER_TIMEOUT="${FV_OUTER_TIMEOUT:-$(( ACTIVE_MINS + 15 ))m}"
+        PRINT_TIMEOUT="${FV_PRINT_TIMEOUT:-$(( ACTIVE_MINS + 10 ))m}"
+    else
+        OUTER_TIMEOUT="${FV_OUTER_TIMEOUT:-100m}"
+        PRINT_TIMEOUT="${FV_PRINT_TIMEOUT:-1h25m}"
+    fi
     GOAL_LINE="Work breadth-first until wrap-up time, proving and verifying as many clean unclaimed unsafe function harnesses as fit cleanly."
 fi
 
 WRAP_TIME="$(date -d "@$(( $(date +%s) + ACTIVE_MINS * 60 ))" "+%H:%M %Z")"
+
+HARNESS_TIMEOUT_SEC="${FV_HARNESS_TIMEOUT_SEC:-900}"
 
 read -r -d '' PROMPT <<EOF || true
 Work on lean-dev (via ssh lean-dev) in ~/verify-rust-std (already pinned to verify-rust-std commit ${VERIFY_COMMIT}, Rust ${RUST_TOOLCHAIN}, with ~/fv-work/verify_gate.py uploaded).
@@ -296,25 +330,57 @@ Rules:
    - Zero banned anti-cheat patterns (\`kani::assume(false)\`, \`assume!(false)\`, \`#[kani::stub\`, \`todo!\`, \`unimplemented!\`, \`std::process::exit\`).
    - Use real assertions over reachable documented inputs.
 3. Validate and bundle every candidate using:
-   \`python3 ~/fv-work/verify_gate.py verify-harness --repo ~/verify-rust-std --file <library/...rs> --harness <name> --challenge <issue_num> --crate <core|alloc> --target-fn <fn_path> --unsafe <true|false> --timeout-sec 900 --out-dir ~/fv-work/out\`
+   \`python3 ~/fv-work/verify_gate.py verify-harness --repo ~/verify-rust-std --file <library/...rs> --harness <name> --challenge <issue_num> --crate <core|alloc> --target-fn <fn_path> --unsafe <true|false> --timeout-sec ${HARNESS_TIMEOUT_SEC} --out-dir ~/fv-work/out\`
    (This enforces patch integrity, runs real Kani with KANI_JOBS=1, and runs the negative-control check.)
 4. Do NOT open any upstream PRs on model-checking/verify-rust-std. Do NOT modify systemd units or anything on zaz-astra. Do NOT run \`git clean -fdx\` on ~/verify-rust-std (it would wipe the Kani build cache).
 5. Before exiting, print this exact final summary line:
    \`FV_SUMMARY: proofs=<N> unsafe_fns=<M> peak_rss_mb=<R> note=<short summary>\`
 EOF
 
-echo "[$(date -Is)] Launching agy (gemini-4-neon-medium, mode=$MODE, outer=$OUTER_TIMEOUT, print=$PRINT_TIMEOUT)..."
-set +e
-OUT="$(timeout "$OUTER_TIMEOUT" /root/astra-config/scripts/agy-wrapper.sh \
-    -p "$PROMPT" \
-    --model gemini-4-neon-medium \
-    --print-timeout "$PRINT_TIMEOUT" \
-    --output-format text 2>&1)"
-AGY_RC=$?
-set -e
+RUNNER="${RUNNER_ARG:-${FV_RUNNER:-}}"
+if [[ -z "$RUNNER" && -f "$LOG_DIR/config.json" ]]; then
+    RUNNER="$(/usr/bin/python3 -c '
+import json, sys
+try:
+    print(json.load(open(sys.argv[1])).get("runner", ""))
+except Exception:
+    pass
+' "$LOG_DIR/config.json")"
+fi
+RUNNER="${RUNNER:-agy}"
+
+if [[ "$RUNNER" != "codex" && "$RUNNER" != "agy" ]]; then
+    RUN_SUMMARY="invalid runner '$RUNNER' (expected codex or agy)"
+    echo "[$(date -Is)] ERROR: $RUN_SUMMARY"
+    exit 2
+fi
+
+if [[ "$RUNNER" == "codex" ]]; then
+    echo "[$(date -Is)] Launching codex (gpt-6.2-sol medium, mode=$MODE, outer=$OUTER_TIMEOUT)..."
+    set +e
+    OUT="$(timeout "$OUTER_TIMEOUT" /root/astra-config/scripts/codex-wrapper.sh exec \
+        --skip-git-repo-check \
+        --dangerously-bypass-approvals-and-sandbox \
+        -m gpt-6.2-sol \
+        -c 'model_reasoning_effort="medium"' \
+        "$PROMPT" 2>&1)"
+    AGENT_RC=$?
+    set -e
+else
+    AGY_MODEL="${FV_AGY_MODEL:-gemini-4-neon-medium}"
+    echo "[$(date -Is)] Launching agy (${AGY_MODEL}, mode=$MODE, active=${ACTIVE_MINS}m, outer=$OUTER_TIMEOUT, print=$PRINT_TIMEOUT)..."
+    set +e
+    OUT="$(timeout "$OUTER_TIMEOUT" /root/astra-config/scripts/agy-wrapper.sh \
+        -p "$PROMPT" \
+        --model "$AGY_MODEL" \
+        --print-timeout "$PRINT_TIMEOUT" \
+        --output-format text 2>&1)"
+    AGENT_RC=$?
+    set -e
+fi
 
 echo "$OUT"
-echo "[$(date -Is)] agy exited with code $AGY_RC."
+echo "[$(date -Is)] ${RUNNER} exited with code $AGENT_RC."
 
 SUM_LINE="$(printf '%s\n' "$OUT" | grep -E '^FV_SUMMARY:' | tail -n 1 || true)"
 if [[ -n "$SUM_LINE" ]]; then
@@ -322,16 +388,16 @@ if [[ -n "$SUM_LINE" ]]; then
     [[ -n "$NOTE" ]] && RUN_SUMMARY="$NOTE"
 fi
 
-if [[ "$AGY_RC" -eq 124 ]]; then
+if [[ "$AGENT_RC" -eq 124 ]]; then
     RUN_STATUS="timeout"
     [[ "$RUN_SUMMARY" == "aborted before completion" ]] && RUN_SUMMARY="outer timeout ${OUTER_TIMEOUT} reached"
     exit 124
-elif [[ "$AGY_RC" -ne 0 ]]; then
+elif [[ "$AGENT_RC" -ne 0 ]]; then
     RUN_STATUS="failed"
-    [[ "$RUN_SUMMARY" == "aborted before completion" ]] && RUN_SUMMARY="agy exited ${AGY_RC}"
-    exit "$AGY_RC"
+    [[ "$RUN_SUMMARY" == "aborted before completion" ]] && RUN_SUMMARY="${RUNNER} exited ${AGENT_RC}"
+    exit "$AGENT_RC"
 else
     RUN_STATUS="ok"
-    [[ "$RUN_SUMMARY" == "aborted before completion" ]] && RUN_SUMMARY="completed cleanly"
+    [[ "$RUN_SUMMARY" == "aborted before completion" ]] && RUN_SUMMARY="completed cleanly (${RUNNER})"
 fi
 exit 0
