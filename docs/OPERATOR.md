@@ -109,7 +109,7 @@ Standing prefs — **do not wait to be re-prompted**. He does **not** need to sa
 
 **Weekly AI usage digest emails: OFF** (paused 2026-09-06; archived 2026-10-26: scripts + paused Hermes cron `d237b9f46e18`). Do not re-arm or run; historical output was kept.
 
-**AI spend review (2026-11-09):** every other Friday 09:00 PT, first send 2026-11-13. Email only, not Pushover. New job; the archived weekly digest stays archived. Dollars from the xAI management usage API and, once pasted, the OpenRouter management activity API (credits and BYOK, per model, top 5). AI Studio is named and omitted: local logs drop thinking tokens, and customers who priced without them undercounted by 2–3×. Card reloads stay out. Covers keys this box can see.
+**AI spend review (2026-11-09; updated 2026-12-22):** every 10 days 09:00 PT (re-anchored 2026-12-22; was every other Friday). Email only, not Pushover. New job; the archived weekly digest stays archived. Dollars from the xAI management usage API and, once pasted, the OpenRouter management activity API (credits and BYOK, per model, top 5). AI Studio is named and omitted: local logs drop thinking tokens, and customers who priced without them undercounted by 2–3×. Card reloads stay out. Covers keys this box can see.
 
 **Hermes Photon restart texts: OFF** (2026-11-06). `platforms.photon.gateway_restart_notification: false` in `~/.hermes/config.yaml`. A gateway stop or restart must not text the Photon home channel. Do not turn it back on. The flag is read at process start, so a Hermes update that rewrites the platform block needs the line put back before the next restart.
 

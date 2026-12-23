@@ -1,5 +1,5 @@
 [Unit]
-Description=Every-other-Friday AI spend review email
+Description=Every-10-days AI spend review email
 
 [Service]
 Type=oneshot

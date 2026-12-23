@@ -1,9 +1,9 @@
 [Unit]
-Description=AI spend review, every other Friday 09:00 PT (first 2026-11-13)
+Description=AI spend review, every 10 days 09:00 PT (anchor 2026-12-22)
 
 [Timer]
-# Fires every Friday. The script sends only on the 14-day cadence.
-OnCalendar=Fri *-*-* 09:00:00
+# Fires daily at 09:00 PT. The script sends only on the 10-day cadence.
+OnCalendar=*-*-* 09:00:00
 Timezone=America/Los_Angeles
 Persistent=true
 AccuracySec=1min

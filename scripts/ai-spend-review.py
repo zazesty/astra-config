@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Every-other-Friday AI spend review. Dollars, not prepaid reloads.
+"""Every-10-days AI spend review. Dollars, not prepaid reloads.
 
 Sources, in order:
   - xAI management usage API (billed USD, grouped by model). Key in
@@ -43,7 +43,8 @@ TZ = ZoneInfo("America/Los_Angeles")
 CENTS = Decimal("0.01")
 TOP_N = 5
 HETZNER_MONTHLY_USD = Decimal(os.environ.get("HETZNER_MONTHLY_USD", "15.32"))
-ANCHOR = datetime(2026, 11, 13, tzinfo=TZ).date()  # first Friday of the cadence
+CADENCE_DAYS = 10
+ANCHOR = datetime(2026, 12, 22, tzinfo=TZ).date()  # anchor date for the 10-day cadence
 PLAN_MONTHLY_USD = Decimal(os.environ.get("AI_PLAN_MONTHLY_USD", "20"))
 CONSIDER_UPGRADE_MONTHLY_USD = Decimal("60")
 ADVISE_UPGRADE_MONTHLY_USD = Decimal("80")
@@ -93,16 +94,16 @@ def dec(v) -> Decimal:
 
 
 def window(now: datetime) -> tuple:
-    """14 days ending the day before `now`, so a Friday 09:00 mail is two full weeks."""
+    """10 days ending the day before `now`, matching the 10-day cadence."""
     end = now.date() - timedelta(days=1)
-    start = end - timedelta(days=13)
+    start = end - timedelta(days=CADENCE_DAYS - 1)
     return start, end
 
 
 def due(today, anchor=ANCHOR) -> bool:
-    if today.weekday() != 4 or today < anchor:
+    if today < anchor:
         return False
-    return (today - anchor).days % 14 == 0
+    return (today - anchor).days % CADENCE_DAYS == 0
 
 
 def short_model(name: str) -> str:
@@ -525,7 +526,7 @@ def build_report(now: datetime | None = None) -> tuple[str, Decimal, str]:
     card = card_charges(start, end, now.date())
     lines = [
         "AI spend review",
-        f"Window: {start.isoformat()} -> {end.isoformat()} (PT, 14 days)",
+        f"Window: {start.isoformat()} -> {end.isoformat()} (PT, {CADENCE_DAYS} days)",
         "All AI spend: billed usage plus plans and extra usage.",
         "",
     ]
@@ -569,7 +570,7 @@ def build_report(now: datetime | None = None) -> tuple[str, Decimal, str]:
     if goog.get("ok") and oru.get("ok"):
         variable_usd -= oru.get("google_byok", Decimal("0"))
     variable_usd += sum((card.get("overage") or {}).values(), Decimal("0"))
-    variable_monthly = (variable_usd * Decimal("30") / Decimal("14")).quantize(CENTS, rounding=ROUND_HALF_UP)
+    variable_monthly = (variable_usd * Decimal("30") / Decimal(CADENCE_DAYS)).quantize(CENTS, rounding=ROUND_HALF_UP)
     monthly_all = (variable_monthly + plans_usd).quantize(CENTS, rounding=ROUND_HALF_UP)
     lines.append(format_pace_line(monthly_all, end.isoformat(), load_history()))
     hard_blocks_14d = int(os.environ.get("AI_HARD_BLOCKS", "0") or 0)
@@ -606,7 +607,7 @@ def evaluate_decision(
     hard_blocks_14d: int = 0,
 ) -> dict:
     """Return plain-English upgrade guidance from 30d-paced spend (>$60 consider, >$80 advise)."""
-    monthly_pace = (variable_usd * Decimal("30") / Decimal("14")).quantize(
+    monthly_pace = (variable_usd * Decimal("30") / Decimal(CADENCE_DAYS)).quantize(
         CENTS, rounding=ROUND_HALF_UP
     )
     if monthly_pace > ADVISE_UPGRADE_MONTHLY_USD:
@@ -679,22 +680,22 @@ def send(subject: str, body: str) -> int:
 
 
 def self_test() -> int:
-    assert due(datetime(2026, 11, 13, tzinfo=TZ).date())
-    assert not due(datetime(2026, 11, 20, tzinfo=TZ).date())
-    assert due(datetime(2026, 11, 27, tzinfo=TZ).date())
-    assert not due(datetime(2026, 11, 14, tzinfo=TZ).date())
-    start, end = window(datetime(2026, 11, 13, 9, 0, tzinfo=TZ))
-    assert start.isoformat() == "2026-10-30"
-    assert end.isoformat() == "2026-11-12"
+    assert due(datetime(2026, 12, 22, tzinfo=TZ).date())
+    assert not due(datetime(2026, 12, 25, tzinfo=TZ).date())
+    assert due(datetime(2027, 1, 1, tzinfo=TZ).date())
+    assert not due(datetime(2026, 12, 12, tzinfo=TZ).date())
+    start, end = window(datetime(2026, 12, 22, 9, 0, tzinfo=TZ))
+    assert start.isoformat() == "2026-12-12"
+    assert end.isoformat() == "2026-12-21"
     assert short_model("API grok-4.7") == "grok-4.7"
     assert short_model("google/gemini-3.8-flash") == "gemini-3.8-flash"
     rows = top({"a": Decimal("1"), "b": Decimal("3"), "c": Decimal("2")}, 2)
     assert [name for name, _ in rows] == ["b", "c"]
     assert evaluate_decision(Decimal("20"), Decimal("20"), 0)["action"] == "stay"
-    assert evaluate_decision(Decimal("29"), Decimal("20"), 0)["action"] == "consider-upgrade"
-    assert evaluate_decision(Decimal("38"), Decimal("20"), 0)["action"] == "advise-upgrade"
+    assert evaluate_decision(Decimal("21"), Decimal("20"), 0)["action"] == "consider-upgrade"
+    assert evaluate_decision(Decimal("27"), Decimal("20"), 0)["action"] == "advise-upgrade"
     assert evaluate_decision(Decimal("20"), Decimal("20"), 4)["action"] == "consider-upgrade"
-    assert evaluate_decision(Decimal("29"), Decimal("20"), 4)["action"] == "advise-upgrade"
+    assert evaluate_decision(Decimal("21"), Decimal("20"), 4)["action"] == "advise-upgrade"
     assert classify_card("Withdrawal 11/13 Grok Xai Www.Grok.Com Xai", 800) == ("X / Grok plan", "plan")
     assert classify_card("GROK XAI 1450 PAGE MILL ROAD", 3000) == ("X / Grok plan", "plan")
     assert classify_card("Withdrawal 10/03 Grok Xai Www.Grok.Com Xai", 1000)[1] == "reload"
@@ -748,7 +749,7 @@ def main(argv: list[str]) -> int:
     force = "--force" in argv
     no_send = "--no-send" in argv
     if not force and not due(now.date()):
-        print(f"ai-spend-review: not a review Friday ({now.date().isoformat()})")
+        print(f"ai-spend-review: not a review day ({now.date().isoformat()})")
         return 0
     body, monthly_all, end_iso = build_report(now)
     if no_send:
