@@ -466,7 +466,8 @@ def format_source_lines(xai: dict, oru: dict, goog: dict) -> list[str]:
     other_byok = oru.get("other_byok", Decimal("0")) if oru.get("ok") else Decimal("0")
     if xai.get("ok"):
         xai_total = sum((xai.get("by_model") or {}).values(), Decimal("0"))
-        parts.append(f"xAI {money(xai_total)}")
+        if xai_total > 0:
+            parts.append(f"xAI {money(xai_total)}")
     else:
         parts.append(f"xAI n/a ({xai.get('error')})")
     if oru.get("ok"):
@@ -722,6 +723,12 @@ def self_test() -> int:
         "OpenRouter $18.07",
         "Google $0.00 (incl. $4.84 OR BYOK; $27.95 gross net of credits)",
     ], src_ok
+    src_xai_zero = format_source_lines(
+        {"ok": True, "by_model": {}},
+        {"ok": True, "credits": Decimal("3.93"), "byok": Decimal("0"), "google_byok": Decimal("0"), "other_byok": Decimal("0")},
+        {"ok": True, "by_model": {}, "gross": Decimal("0"), "credits": Decimal("0")},
+    )
+    assert src_xai_zero == ["OpenRouter $3.93", "Google $0.00"], src_xai_zero
     src_nobq = format_source_lines(
         {"ok": True, "by_model": {"grok-4.7": Decimal("0.70")}},
         {"ok": True, "credits": Decimal("18.07"), "byok": Decimal("5.84"), "google_byok": Decimal("4.84"), "other_byok": Decimal("1.00")},
