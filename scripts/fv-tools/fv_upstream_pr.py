@@ -698,19 +698,13 @@ git apply --whitespace=nowarn ~/fv-work/upstream-batch.diff
             for item in included:
                 hname = str(item["harness_name"])
                 rel_file = (item.get("files") or [""])[0]
-                fqn_cmd = (
-                    "python3 -c 'import sys; sys.path.insert(0, \"/home/zavdi/fv-work\"); "
-                    "import verify_gate; from pathlib import Path; "
-                    f"print(verify_gate._derive_kani_fqn({rel_file!r}, "
-                    f"(Path(\"/home/zavdi/verify-rust-std\")/{rel_file!r}).read_text(), {hname!r}))'"
-                )
-                fqn_proc = subprocess.run(
-                    ["ssh", *SSH_OPTS, VM_NAME, fqn_cmd],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                fqn = fqn_proc.stdout.strip() if fqn_proc.returncode == 0 and fqn_proc.stdout.strip() else hname
+                fqn = hname
+                if rel_file and (mirror_dir / rel_file).is_file():
+                    fqn = verify_gate._derive_kani_fqn(
+                        rel_file,
+                        (mirror_dir / rel_file).read_text(encoding="utf-8"),
+                        hname,
+                    )
                 run_cmd = (
                     f'export PATH="$HOME/.cargo/bin:$PATH" KANI_JOBS=1; '
                     f"cd ~/verify-rust-std && timeout {harness_timeout_sec} "

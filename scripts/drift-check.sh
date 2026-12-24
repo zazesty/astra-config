@@ -179,7 +179,11 @@ import re, sys
 from pathlib import Path
 
 repo = Path(sys.argv[1])
-op_text = (repo / "docs/OPERATOR.md").read_text(encoding="utf-8")
+op_path = repo / "docs/OPERATOR.md"
+op_bytes = op_path.stat().st_size
+if op_bytes > 16000:
+    print(f"operator-size: docs/OPERATOR.md is {op_bytes} bytes (max 16000; risk of CLI rule truncation)")
+op_text = op_path.read_text(encoding="utf-8")
 policy = {}
 for line in (repo / "systemd/timer-policy.conf").read_text(encoding="utf-8").splitlines():
     line = line.strip()
