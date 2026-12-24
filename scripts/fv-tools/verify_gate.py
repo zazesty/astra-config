@@ -228,7 +228,115 @@ def _parse_peak_rss_mb(output: str) -> float:
     return round(int(m.group(1)) / 1024.0, 1)
 
 
-def _run_kani_once(repo_dir: Path, harness_name: str, timeout_sec: int) -> dict[str, Any]:
+def _derive_kani_fqn(source_relpath: str, source_text: str, bare_name: str) -> str:
+    """Derive the Kani fully-qualified harness name from source path and nested mod blocks."""
+    rel = source_relpath.replace("\\", "/")
+    file_mods: list[str] = []
+    if "/src/" in rel:
+        after_src = rel.split("/src/", 1)[1]
+        if after_src.endswith("/mod.rs"):
+            after_src = after_src[: -len("/mod.rs")]
+        elif after_src.endswith("/lib.rs") or after_src == "lib.rs":
+            after_src = ""
+        elif after_src.endswith(".rs"):
+            after_src = after_src[:-3]
+        file_mods = [part for part in after_src.split("/") if part]
+
+    fn_pat = re.compile(
+        r"\b(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?fn\s+" + re.escape(bare_name) + r"\s*\("
+    )
+    lines = source_text.splitlines(keepends=True)
+    proof_seen_at: int | None = None
+    fn_line_idx: int | None = None
+    for idx, line in enumerate(lines):
+        if PROOF_ATTR_RE.search(line):
+            proof_seen_at = idx
+            continue
+        if proof_seen_at is not None and (idx - proof_seen_at) <= 6:
+            if fn_pat.search(line):
+                fn_line_idx = idx
+                break
+        elif proof_seen_at is not None and (idx - proof_seen_at) > 6:
+            proof_seen_at = None
+
+    if fn_line_idx is None:
+        return "::".join(file_mods + [bare_name])
+
+    target_pos = sum(len(l) for l in lines[:fn_line_idx])
+    mod_decl_re = re.compile(r"\bmod\s+([A-Za-z_][A-Za-z0-9_]*)\s*$")
+    mod_stack: list[tuple[int, str]] = []
+    brace_depth = 0
+    in_line_comment = False
+    in_block_comment = False
+    in_string = False
+    escape = False
+    i = 0
+    n = min(target_pos, len(source_text))
+    while i < n:
+        ch = source_text[i]
+        nxt = source_text[i + 1] if i + 1 < n else ""
+        if in_line_comment:
+            if ch == "\n":
+                in_line_comment = False
+            i += 1
+            continue
+        if in_block_comment:
+            if ch == "*" and nxt == "/":
+                in_block_comment = False
+                i += 2
+                continue
+            i += 1
+            continue
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            in_line_comment = True
+            i += 2
+            continue
+        if ch == "/" and nxt == "*":
+            in_block_comment = True
+            i += 2
+            continue
+        if ch == '"':
+            in_string = True
+            i += 1
+            continue
+        if ch == "{":
+            brace_depth += 1
+            lookback = source_text[max(0, i - 80) : i]
+            # Strip trailing line comments/whitespace in lookback safely
+            lookback = re.sub(r"//[^\n]*", "", lookback).rstrip()
+            m = mod_decl_re.search(lookback)
+            if m:
+                mod_stack.append((brace_depth, m.group(1)))
+        elif ch == "}":
+            while mod_stack and mod_stack[-1][0] >= brace_depth:
+                mod_stack.pop()
+            if brace_depth > 0:
+                brace_depth -= 1
+        i += 1
+
+    inner_mods = [name for _, name in mod_stack]
+    return "::".join(file_mods + inner_mods + [bare_name])
+
+
+def _run_kani_once(
+    repo_dir: Path,
+    harness_name: str,
+    timeout_sec: int,
+    exact: bool = True,
+) -> dict[str, Any]:
+    kani_args = ["--harness", harness_name]
+    if exact:
+        kani_args.append("--exact")
+    kani_args.extend(["--jobs=1", "--output-format=terse"])
     cmd = [
         "/usr/bin/time",
         "-v",
@@ -237,14 +345,14 @@ def _run_kani_once(repo_dir: Path, harness_name: str, timeout_sec: int) -> dict[
         "--path",
         str(repo_dir),
         "--kani-args",
-        "--harness",
-        harness_name,
-        "--exact",
-        "--jobs=1",
-        "--output-format=terse",
+        *kani_args,
     ]
     env = os.environ.copy()
     env["KANI_JOBS"] = "1"
+    cargo_bin = str(Path.home() / ".cargo" / "bin")
+    cur_path = env.get("PATH", "")
+    if cargo_bin not in cur_path.split(os.pathsep):
+        env["PATH"] = f"{cargo_bin}{os.pathsep}{cur_path}" if cur_path else cargo_bin
     t0 = time.monotonic()
     try:
         proc = subprocess.run(
@@ -281,8 +389,10 @@ def verify_harness_with_kani(
     source_relpath: str,
     harness_name: str,
     kani_timeout_sec: int = 900,
+    kani_harness: str = "",
 ) -> dict[str, Any]:
     """Run patch integrity check, real Kani verification, and negative control."""
+    bare_name = harness_name.split("::")[-1]
     diff_proc = subprocess.run(
         ["git", "-C", str(repo_dir), "diff", "--", "library/"],
         capture_output=True,
@@ -309,7 +419,8 @@ def verify_harness_with_kani(
     if not integrity["ok"]:
         return {
             "verified": False,
-            "harness_name": harness_name,
+            "harness_name": bare_name,
+            "kani_harness": kani_harness or harness_name,
             "source_relpath": source_relpath,
             "integrity": integrity,
             "kani_seconds": 0.0,
@@ -321,10 +432,11 @@ def verify_harness_with_kani(
             "error": "patch integrity failed: " + "; ".join(integrity["errors"]),
         }
 
-    if harness_name not in integrity["harnesses"]:
+    if bare_name not in integrity["harnesses"]:
         return {
             "verified": False,
-            "harness_name": harness_name,
+            "harness_name": bare_name,
+            "kani_harness": kani_harness or harness_name,
             "source_relpath": source_relpath,
             "integrity": integrity,
             "kani_seconds": 0.0,
@@ -333,15 +445,45 @@ def verify_harness_with_kani(
             "neg_control_seconds": 0.0,
             "upstream_commit": upstream_commit,
             "kani_commit": kani_commit,
-            "error": f"harness {harness_name} not found in added #[kani::proof] list",
+            "error": f"harness {bare_name} not found in added #[kani::proof] list",
         }
 
-    pos = _run_kani_once(repo_dir, harness_name, kani_timeout_sec)
+    src_path = repo_dir / source_relpath
+    original_text = src_path.read_text(encoding="utf-8")
+
+    if kani_harness:
+        resolved_kani_harness, use_exact = kani_harness, True
+    elif "::" in harness_name:
+        resolved_kani_harness, use_exact = harness_name, True
+    else:
+        resolved_kani_harness = _derive_kani_fqn(source_relpath, original_text, bare_name)
+        use_exact = True
+
+    pos = _run_kani_once(repo_dir, resolved_kani_harness, kani_timeout_sec, exact=use_exact)
+    if (
+        use_exact
+        and pos["rc"] != 0
+        and (
+            "Please specify the fully-qualified name of a harness" in pos["output"]
+            or "Failed to match the following harness(es)" in pos["output"]
+        )
+    ):
+        retry = _run_kani_once(repo_dir, bare_name, kani_timeout_sec, exact=False)
+        if retry["rc"] == 0 and "VERIFICATION:- SUCCESSFUL" in retry["output"]:
+            if (
+                "Complete - 1 successfully verified harnesses" in retry["output"]
+                or "Complete - " not in retry["output"]
+            ):
+                pos = retry
+                resolved_kani_harness = bare_name
+                use_exact = False
+
     pos_ok = (pos["rc"] == 0) and ("VERIFICATION:- SUCCESSFUL" in pos["output"])
     if not pos_ok:
         return {
             "verified": False,
-            "harness_name": harness_name,
+            "harness_name": bare_name,
+            "kani_harness": resolved_kani_harness,
             "source_relpath": source_relpath,
             "integrity": integrity,
             "kani_seconds": pos["seconds"],
@@ -354,12 +496,10 @@ def verify_harness_with_kani(
             "output_tail": pos["output"][-1500:],
         }
 
-    src_path = repo_dir / source_relpath
-    original_text = src_path.read_text(encoding="utf-8")
     try:
-        mutated = inject_negative_control(original_text, harness_name)
+        mutated = inject_negative_control(original_text, bare_name)
         src_path.write_text(mutated, encoding="utf-8")
-        neg = _run_kani_once(repo_dir, harness_name, kani_timeout_sec)
+        neg = _run_kani_once(repo_dir, resolved_kani_harness, kani_timeout_sec, exact=use_exact)
     finally:
         src_path.write_text(original_text, encoding="utf-8")
 
@@ -370,7 +510,8 @@ def verify_harness_with_kani(
 
     return {
         "verified": bool(pos_ok and neg_ok),
-        "harness_name": harness_name,
+        "harness_name": bare_name,
+        "kani_harness": resolved_kani_harness,
         "source_relpath": source_relpath,
         "integrity": integrity,
         "kani_seconds": pos["seconds"],
@@ -510,6 +651,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ver.add_argument("--repo", required=True)
     p_ver.add_argument("--file", required=True)
     p_ver.add_argument("--harness", required=True)
+    p_ver.add_argument("--kani-harness", default="")
     p_ver.add_argument("--challenge", required=True)
     p_ver.add_argument("--crate", required=True)
     p_ver.add_argument("--target-fn", required=True)
@@ -534,8 +676,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "verify-harness":
         repo_dir = Path(args.repo)
+        bare_name = args.harness.split("::")[-1]
         receipt = verify_harness_with_kani(
-            repo_dir, args.file, args.harness, kani_timeout_sec=args.timeout_sec
+            repo_dir,
+            args.file,
+            args.harness,
+            kani_timeout_sec=args.timeout_sec,
+            kani_harness=args.kani_harness,
         )
         print(json.dumps(receipt, indent=2))
         if receipt["verified"] and args.out_dir:
@@ -556,10 +703,10 @@ def main(argv: list[str] | None = None) -> int:
                     "crate": str(args.crate),
                     "target_fn": str(args.target_fn),
                     "is_unsafe": args.unsafe == "true",
-                    "harness_name": args.harness,
+                    "harness_name": bare_name,
                 },
             }
-            bundle_path = out_dir / f"{args.harness}.bundle.json"
+            bundle_path = out_dir / f"{bare_name}.bundle.json"
             bundle_path.write_text(json.dumps(bundle, indent=2) + "\n", encoding="utf-8")
         return 0 if receipt["verified"] else 1
 

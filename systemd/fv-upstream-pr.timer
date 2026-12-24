@@ -1,0 +1,10 @@
+[Unit]
+Description=Run fv-upstream-pr twice weekly (Wed & Sun 04:30 PT)
+
+[Timer]
+OnCalendar=Wed,Sun *-*-* 04:30:00 America/Los_Angeles
+AccuracySec=1min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

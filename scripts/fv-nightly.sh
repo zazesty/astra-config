@@ -12,10 +12,15 @@ export HOME="/root"
 
 MODE="nightly"
 RUNNER_ARG=""
+FAIL_ON_LOCK=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --pilot)
             MODE="pilot"
+            shift
+            ;;
+        --fail-on-lock)
+            FAIL_ON_LOCK=1
             shift
             ;;
         --runner)
@@ -52,6 +57,9 @@ exec >>"$LOG" 2>&1
 exec 9>"$LOCK_FILE"
 if ! flock -n 9; then
     echo "[$(date -Is)] Another fv-nightly run is already active; exiting."
+    if [[ "$FAIL_ON_LOCK" -eq 1 ]]; then
+        exit 75
+    fi
     exit 0
 fi
 
@@ -331,7 +339,7 @@ Rules:
    - Use real assertions over reachable documented inputs.
 3. Validate and bundle every candidate using:
    \`python3 ~/fv-work/verify_gate.py verify-harness --repo ~/verify-rust-std --file <library/...rs> --harness <name> --challenge <issue_num> --crate <core|alloc> --target-fn <fn_path> --unsafe <true|false> --timeout-sec ${HARNESS_TIMEOUT_SEC} --out-dir ~/fv-work/out\`
-   (This enforces patch integrity, runs real Kani with KANI_JOBS=1, and runs the negative-control check.)
+   (This enforces patch integrity, auto-resolves nested \`mod\` FQNs for Kani \`--exact\`, supports optional \`--kani-harness <fqn>\`, runs real Kani with KANI_JOBS=1, and runs the negative-control check.)
 4. Do NOT open any upstream PRs on model-checking/verify-rust-std. Do NOT modify systemd units or anything on zaz-astra. Do NOT run \`git clean -fdx\` on ~/verify-rust-std (it would wipe the Kani build cache).
 5. Before exiting, print this exact final summary line:
    \`FV_SUMMARY: proofs=<N> unsafe_fns=<M> peak_rss_mb=<R> note=<short summary>\`
@@ -367,7 +375,17 @@ if [[ "$RUNNER" == "codex" ]]; then
     AGENT_RC=$?
     set -e
 else
-    AGY_MODEL="${FV_AGY_MODEL:-gemini-4-neon-medium}"
+    CFG_AGY_MODEL=""
+    if [[ -f "$LOG_DIR/config.json" ]]; then
+        CFG_AGY_MODEL="$(/usr/bin/python3 -c '
+import json, sys
+try:
+    print(json.load(open(sys.argv[1])).get("agy_model", ""))
+except Exception:
+    pass
+' "$LOG_DIR/config.json")"
+    fi
+    AGY_MODEL="${FV_AGY_MODEL:-${CFG_AGY_MODEL:-gemini-4-neon-medium}}"
     echo "[$(date -Is)] Launching agy (${AGY_MODEL}, mode=$MODE, active=${ACTIVE_MINS}m, outer=$OUTER_TIMEOUT, print=$PRINT_TIMEOUT)..."
     set +e
     OUT="$(timeout "$OUTER_TIMEOUT" /root/astra-config/scripts/agy-wrapper.sh \

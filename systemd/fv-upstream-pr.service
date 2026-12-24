@@ -1,0 +1,11 @@
+[Unit]
+Description=Automated upstream verify-rust-std PR lifecycle (reconcile, verify on lean-dev, open clean PRs)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/root/astra-config/scripts/fv-upstream-pr.sh
+TimeoutStartSec=7200
+StandardOutput=journal
+StandardError=journal

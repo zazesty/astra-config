@@ -114,6 +114,12 @@ for u in \
   budget-bot-recovery.timer \
   codex-weekly-usage.service \
   codex-weekly-usage.timer \
+  fv-nightly.service \
+  fv-nightly.timer \
+  fv-upstream-pr.service \
+  fv-upstream-pr.timer \
+  fv-weekly-report.service \
+  fv-weekly-report.timer \
   health-bot.service \
   hermes-gateway.service \
   hermes-dashboard.service \

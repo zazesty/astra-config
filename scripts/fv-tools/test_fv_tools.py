@@ -112,6 +112,115 @@ class TestVerifyGate(unittest.TestCase):
             self.assertIn("**Unsafe functions covered:** 1", readme)
             self.assertIn("`check_demo`", readme)
 
+    def test_derive_kani_fqn_root_submodule_and_nested_mod(self):
+        src_root = "#[kani::proof]\nfn check_root() {}\n"
+        self.assertEqual(
+            verify_gate._derive_kani_fqn("library/core/src/lib.rs", src_root, "check_root"),
+            "check_root",
+        )
+        src_sub = "#[cfg(kani)]\nmod verify {\n    #[kani::proof]\n    fn check_atomic_bool_from_ptr() {}\n}\n"
+        self.assertEqual(
+            verify_gate._derive_kani_fqn(
+                "library/core/src/sync/atomic.rs", src_sub, "check_atomic_bool_from_ptr"
+            ),
+            "sync::atomic::verify::check_atomic_bool_from_ptr",
+        )
+        src_nested = (
+            "mod a {\n"
+            "    mod b {\n"
+            "        #[kani::proof]\n"
+            "        fn check_deep() {}\n"
+            "    }\n"
+            "}\n"
+        )
+        self.assertEqual(
+            verify_gate._derive_kani_fqn(
+                "library/alloc/src/collections/binary_heap/mod.rs", src_nested, "check_deep"
+            ),
+            "collections::binary_heap::a::b::check_deep",
+        )
+
+    def test_verify_harness_with_kani_passes_fqn_and_injects_bare_name(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            src = repo / "library/core/src/sync/atomic.rs"
+            src.parent.mkdir(parents=True, exist_ok=True)
+            src.write_text(
+                "#[cfg(kani)]\nmod verify {\n    #[kani::proof]\n    fn check_atomic_bool_from_ptr() {\n"
+                "        assert!(true);\n    }\n}\n",
+                encoding="utf-8",
+            )
+            fake_diff = (
+                "diff --git a/library/core/src/sync/atomic.rs b/library/core/src/sync/atomic.rs\n"
+                "--- a/library/core/src/sync/atomic.rs\n"
+                "+++ b/library/core/src/sync/atomic.rs\n"
+                "@@ -1,0 +1,4 @@\n"
+                "+#[cfg(kani)]\n"
+                "+mod verify {\n"
+                "+    #[kani::proof]\n"
+                "+    fn check_atomic_bool_from_ptr() { assert!(true); }\n"
+                "+}\n"
+            )
+            calls = []
+
+            def fake_run_kani(repo_dir, hname, timeout_sec, exact=True):
+                calls.append((hname, exact))
+                if len(calls) == 1:
+                    return {
+                        "rc": 0,
+                        "seconds": 1.2,
+                        "peak_rss_mb": 100.0,
+                        "output": "VERIFICATION:- SUCCESSFUL",
+                        "timed_out": False,
+                    }
+                return {
+                    "rc": 1,
+                    "seconds": 1.1,
+                    "peak_rss_mb": 101.0,
+                    "output": "VERIFICATION:- FAILED fv-negative-control",
+                    "timed_out": False,
+                }
+
+            def fake_subproc(cmd, **kwargs):
+                m = mock.MagicMock()
+                m.stdout = fake_diff if "diff" in cmd else "deadbeef"
+                return m
+
+            with mock.patch.object(verify_gate.subprocess, "run", side_effect=fake_subproc), mock.patch.object(
+                verify_gate, "_run_kani_once", side_effect=fake_run_kani
+            ):
+                receipt = verify_gate.verify_harness_with_kani(
+                    repo, "library/core/src/sync/atomic.rs", "check_atomic_bool_from_ptr"
+                )
+            self.assertTrue(receipt["verified"], receipt)
+            self.assertEqual(receipt["harness_name"], "check_atomic_bool_from_ptr")
+            self.assertEqual(receipt["kani_harness"], "sync::atomic::verify::check_atomic_bool_from_ptr")
+            self.assertEqual(
+                calls,
+                [
+                    ("sync::atomic::verify::check_atomic_bool_from_ptr", True),
+                    ("sync::atomic::verify::check_atomic_bool_from_ptr", True),
+                ],
+            )
+
+    def test_run_kani_once_prepends_cargo_bin_to_path(self):
+        captured_env = {}
+
+        def fake_subproc(cmd, cwd=None, env=None, capture_output=None, text=None, timeout=None):
+            captured_env["PATH"] = env["PATH"]
+            m = mock.MagicMock()
+            m.returncode = 0
+            m.stdout = "VERIFICATION:- SUCCESSFUL"
+            m.stderr = ""
+            return m
+
+        with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}, clear=True), mock.patch.object(
+            verify_gate.subprocess, "run", side_effect=fake_subproc
+        ):
+            verify_gate._run_kani_once(Path("/tmp"), "foo::bar", 10, exact=True)
+        expected_cargo_bin = str(Path.home() / ".cargo" / "bin")
+        self.assertEqual(captured_env["PATH"].split(os.pathsep)[0], expected_cargo_bin)
+
 
 class TestFvNotify(unittest.TestCase):
     def test_pilot_sends_photon(self):

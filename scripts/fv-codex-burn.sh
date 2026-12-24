@@ -97,6 +97,12 @@ while true; do
         continue
     fi
 
+    if ! flock -n /run/lock/fv-nightly.lock true 2>/dev/null; then
+        echo "[$(date -Is)] /run/lock/fv-nightly.lock is held; waiting 60s before retry..."
+        sleep 60
+        continue
+    fi
+
     TOTAL_RUNS=$((TOTAL_RUNS + 1))
     echo "[$(date -Is)] Starting fv-nightly run #${TOTAL_RUNS} (runner=codex)..."
     set +e
