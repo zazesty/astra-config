@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
-# SessionStart hook — surfaces the daily drift-check alert into the Claude Code
-# session. A SessionStart hook's stdout enters Claude's context (same path as
-# commit-if-changed), so the assistant sees unreproduced box
-# state and can offer to mirror it into astra-config. No-op (silent) when clean.
+# Legacy Claude Code SessionStart hook — superseded by agy-session-start.sh in
+# ~/.gemini/config/hooks.json so alerts follow the current primary agentic CLI (Antigravity).
 # Always exits 0 so it can never block session start.
 #
 # Deliberately Claude-facing — config completeness is the assistant's job. This

@@ -1,0 +1,11 @@
+{
+  "astra-session-radar": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "/root/astra-config/scripts/agy-session-start.sh",
+        "timeout": 10
+      }
+    ]
+  }
+}

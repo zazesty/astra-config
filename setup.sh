@@ -175,6 +175,8 @@ ln -sfnT "$REPO/home/.config/systemd/user/capacity-watch.service" /root/.config/
 ln -sfnT "$REPO/home/.config/systemd/user/capacity-watch.timer"   /root/.config/systemd/user/capacity-watch.timer
 ln -sfnT "$REPO/home/.config/systemd/user/drift-check.service" /root/.config/systemd/user/drift-check.service
 ln -sfnT "$REPO/home/.config/systemd/user/drift-check.timer"   /root/.config/systemd/user/drift-check.timer
+mkdir -p /root/.gemini/config
+ln -sfnT "$REPO/home/.gemini/config/hooks.json" /root/.gemini/config/hooks.json
 rm -f /root/.config/systemd/user/{memory-harvest,journal-oauth-watch,claude-journal-cleanup,grok-journal-pause-reminder,grok-journal-read-reminder}.{service,timer}
 ln -sfnT "$REPO/home/.config/systemd/user/grok-restart-reminder.service" /root/.config/systemd/user/grok-restart-reminder.service
 ln -sfnT "$REPO/home/.config/systemd/user/grok-restart-reminder.path"    /root/.config/systemd/user/grok-restart-reminder.path

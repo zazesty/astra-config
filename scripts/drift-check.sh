@@ -3,8 +3,9 @@
 # drift-check.sh — assert host zaz-astra is still reproducible from astra-config.
 #
 # Catches box state that a `setup.sh` rebuild would NOT reproduce, and drops a
-# sentinel that the SessionStart banner (drift-banner.sh) surfaces into the
-# Claude session — where config completeness is the assistant's job to fix.
+# sentinel that the active primary CLI's SessionStart hook surfaces (currently
+# Antigravity via agy-session-start.sh in ~/.gemini/config/hooks.json; previously
+# Claude Code via drift-banner.sh) — where config completeness is the assistant's job to fix.
 # (This is exactly the gap that left the journaling trigger un-backed-up until
 # it was wired in. Deliberately Claude-facing, UNLIKE warn-uncommitted.sh, which
 # owns grok-mcp backup hygiene and is kept operator-facing on purpose.)
@@ -111,6 +112,7 @@ do
   symlinks+=("/etc/systemd/system/$u|systemd/$u")
 done
 symlinks+=(
+  "/root/.gemini/config/hooks.json|home/.gemini/config/hooks.json"
   "/root/.hermes/skills/productivity/budget-bot|home/.hermes/skills/productivity/budget-bot"
   "/root/.hermes/skills/productivity/budget-bot-ops|home/.hermes/skills/productivity/budget-bot-ops"
   "/root/.hermes/plugins/photon-canned|scripts/photon-canned"
