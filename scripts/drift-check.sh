@@ -142,7 +142,7 @@ while read -r u; do
     findings+=("unit: enabled custom system unit '$u' has no tracked file in the repo")
   fi
 done < <(systemctl list-unit-files --state=enabled --no-legend 2>/dev/null \
-           | grep -oiE '(grok|astra|journal|budget-bot|hermes|ifx|health-bot|oma-|codex-|job-scout-)[A-Za-z0-9_.@-]*\.(service|timer)' | sort -u)
+           | grep -oiE '(grok|astra|journal|budget-bot|hermes|ifx|health-bot|oma-|codex-|job-scout-|fv-)[A-Za-z0-9_.@-]*\.(service|timer)' | sort -u)
 
 # --- check 3: live root crontab == tracked crontab.txt -----------------------
 if [ -f "$CRONTAB_TRACKED" ]; then
@@ -168,6 +168,49 @@ if timer_findings="$(bash "$REPO/scripts/system-timer-policy.sh" check "$REPO" 2
   fi
 else
   findings+=("timer policy: check failed: $timer_findings")
+fi
+
+# --- check 6: OPERATOR.md script & timer reference sanity -------------------
+if [[ -f "$REPO/docs/OPERATOR.md" && -f "$REPO/systemd/timer-policy.conf" ]]; then
+  while IFS= read -r ref_finding; do
+    [[ -n "$ref_finding" ]] && findings+=("$ref_finding")
+  done < <(/usr/bin/python3 - "$REPO" <<'PY'
+import re, sys
+from pathlib import Path
+
+repo = Path(sys.argv[1])
+op_text = (repo / "docs/OPERATOR.md").read_text(encoding="utf-8")
+policy = {}
+for line in (repo / "systemd/timer-policy.conf").read_text(encoding="utf-8").splitlines():
+    line = line.strip()
+    if not line or line.startswith("#"):
+        continue
+    parts = line.split()
+    if len(parts) >= 2:
+        policy[parts[0]] = parts[1]
+
+seen = set()
+for lineno, line in enumerate(op_text.splitlines(), start=1):
+    # 1) Backticked scripts/... paths must exist in repo (skip wildcards/placeholders)
+    for m in re.finditer(r"`(scripts/[A-Za-z0-9_./-]+)`", line):
+        rel = m.group(1)
+        if "*" in rel or "<" in rel or rel in seen:
+            continue
+        if not (repo / rel).exists() and not (Path("/root/grok-mcp") / rel).exists():
+            seen.add(rel)
+            print(f"operator-ref: docs/OPERATOR.md:{lineno} references missing {rel}")
+    # 2) Any disabled/retired timer mentioned without disabled/retired/off/legacy wording
+    low = line.lower()
+    for m in re.finditer(r"\b([a-z0-9][a-z0-9_.-]*\.timer)\b", line):
+        t = m.group(1)
+        st = policy.get(t)
+        if st in ("disabled", "retired") and not any(w in low for w in ("disabled", "retired", "off", "legacy")):
+            key = f"timer:{t}"
+            if key not in seen:
+                seen.add(key)
+                print(f"operator-ref: docs/OPERATOR.md:{lineno} mentions {st} timer {t} as active")
+PY
+  )
 fi
 
 # --- ack / alert bookkeeping -------------------------------------------------
