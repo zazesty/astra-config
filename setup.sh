@@ -115,11 +115,9 @@ for u in \
   codex-weekly-usage.service \
   codex-weekly-usage.timer \
   fv-nightly.service \
-  fv-nightly.timer \
   fv-upstream-pr.service \
   fv-upstream-pr.timer \
   fv-weekly-report.service \
-  fv-weekly-report.timer \
   health-bot.service \
   hermes-gateway.service \
   hermes-dashboard.service \
@@ -129,7 +127,6 @@ for u in \
   ifx-cycle-nudge.timer \
   ifx-form.service \
   job-scout-daily.service \
-  job-scout-daily.timer \
   job-scout-web.service \
   oma-claims.service \
   oma-claims.timer \
@@ -146,10 +143,6 @@ for u in \
   oma-proof-history.service \
   oma-weekly-report.service \
   oma-weekly-report.timer \
-  fv-nightly.service \
-  fv-nightly.timer \
-  fv-weekly-report.service \
-  fv-weekly-report.timer \
   grok-argon-proxy.service
 do
   ln -sfnT "$REPO/systemd/$u" "/etc/systemd/system/$u"
