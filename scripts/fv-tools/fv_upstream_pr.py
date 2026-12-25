@@ -748,7 +748,78 @@ git apply --whitespace=nowarn ~/fv-work/upstream-batch.diff
 
 def send_alert_email(subject: str, body: str) -> None:
     if NOTIFY_EMAIL_SH.exists() and os.access(NOTIFY_EMAIL_SH, os.X_OK):
-        subprocess.run([str(NOTIFY_EMAIL_SH), subject, body], check=False)
+        subprocess.run([str(NOTIFY_EMAIL_SH), subject], input=body, text=True, check=False)
+
+
+def compute_adaptive_limits(
+    companion_dir: Path,
+    base_max_open: int,
+    base_max_per_pr: int,
+) -> dict[str, int]:
+    """Little's Law adaptive WIP limits: cold-start at base until >=1 PR merges, then scale up."""
+    rows = load_ledger(companion_dir)
+    merged_prs = {
+        int(r["upstream_pr_number"])
+        for r in rows
+        if r.get("upstream_pr_status") == "merged" and r.get("upstream_pr_number")
+    }
+    if len(merged_prs) >= 1:
+        return {
+            "merged_pr_count": len(merged_prs),
+            "max_open_prs": max(base_max_open, 4),
+            "max_harnesses_per_pr": max(base_max_per_pr, 25),
+        }
+    return {
+        "merged_pr_count": 0,
+        "max_open_prs": base_max_open,
+        "max_harnesses_per_pr": base_max_per_pr,
+    }
+
+
+def harvest_style_feedback(
+    pr_num: int,
+    state: dict[str, Any],
+    state_dir: Path,
+    token: str,
+) -> int:
+    """Capture human maintainer review comments into upstream-style-notes.md for future prover runs."""
+    seen: list[str] = state.setdefault("seen_feedback_ids", [])
+    seen_set = set(seen)
+    new_lines: list[str] = []
+
+    endpoints = [
+        ("comment", f"/repos/{UPSTREAM_REPO}/issues/{pr_num}/comments"),
+        ("review_comment", f"/repos/{UPSTREAM_REPO}/pulls/{pr_num}/comments"),
+        ("review", f"/repos/{UPSTREAM_REPO}/pulls/{pr_num}/reviews"),
+    ]
+    for kind, ep in endpoints:
+        st, items = gh_request("GET", ep, token)
+        if st != 200 or not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            user = str((item.get("user") or {}).get("login") or "")
+            if not user or user.lower() == FORK_OWNER.lower() or user.endswith("[bot]"):
+                continue
+            body = " ".join(str(item.get("body") or "").split()).strip()
+            if not body:
+                continue
+            fid = f"{kind}:{item.get('id')}"
+            if fid in seen_set:
+                continue
+            seen_set.add(fid)
+            seen.append(fid)
+            snippet = body[:300] + ("..." if len(body) > 300 else "")
+            new_lines.append(f"- [PR #{pr_num} @{user}] {snippet}")
+
+    if new_lines:
+        state_dir.mkdir(parents=True, exist_ok=True)
+        notes_path = state_dir / "upstream-style-notes.md"
+        with notes_path.open("a", encoding="utf-8") as fh:
+            for ln in new_lines:
+                fh.write(ln + "\n")
+    return len(new_lines)
 
 
 def _load_state(state_dir: Path) -> dict[str, Any]:
@@ -812,6 +883,10 @@ def reconcile_open_prs(
                             check=False,
                         )
                         events.append(f"PR #{pr_num} rebased cleanly onto upstream/main")
+            # Harvest human maintainer style feedback into upstream-style-notes.md
+            added_fb = harvest_style_feedback(pr_num, state, state_dir, token)
+            if added_fb:
+                events.append(f"PR #{pr_num} captured {added_fb} style feedback note(s)")
             # Check comments once per count
             comments = pr.get("comments", 0) + pr.get("review_comments", 0)
             key = f"pr-{pr_num}-comments-{comments}"
@@ -938,12 +1013,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "run":
         sync = ensure_fork_and_sync(mirror_dir, token)
         rec = reconcile_open_prs(companion_dir, mirror_dir, state_dir, token)
-        audit = audit_ledger(companion_dir, mirror_dir, token, max_harnesses_per_pr=args.max_harnesses_per_pr)
+        limits = compute_adaptive_limits(companion_dir, args.max_open_prs, args.max_harnesses_per_pr)
+        eff_max_open = limits["max_open_prs"]
+        eff_max_per_pr = limits["max_harnesses_per_pr"]
+        audit = audit_ledger(companion_dir, mirror_dir, token, max_harnesses_per_pr=eff_max_per_pr)
         opened: list[dict[str, Any]] = []
         open_count = len(audit["my_open_prs"])
 
         for batch in audit["eligible_batches"]:
-            if open_count >= args.max_open_prs:
+            if open_count >= eff_max_open:
                 break
             comp = compose_batch(mirror_dir, companion_dir, batch)
             if not comp["ok"]:
@@ -971,7 +1049,18 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 break
 
-        print(json.dumps({"sync": sync, "reconcile": rec, "opened": opened, "open_count": open_count}, indent=2))
+        print(
+            json.dumps(
+                {
+                    "sync": sync,
+                    "reconcile": rec,
+                    "limits": limits,
+                    "opened": opened,
+                    "open_count": open_count,
+                },
+                indent=2,
+            )
+        )
         return 0
 
     return 2

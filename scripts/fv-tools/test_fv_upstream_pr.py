@@ -137,5 +137,47 @@ class TestFvUpstreamPr(unittest.TestCase):
             self.assertEqual(up.load_ledger(comp)[0]["upstream_pr_status"], "merged")
 
 
+    def test_adaptive_limits_and_style_feedback_harvest(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            comp = Path(td) / "comp"
+            state_dir = Path(td) / "state"
+            comp.mkdir()
+            (comp / "ledger.jsonl").write_text(
+                json.dumps({"harness_name": "h1", "upstream_pr_status": "open", "upstream_pr_number": 884}) + "\n",
+                encoding="utf-8",
+            )
+            cold = up.compute_adaptive_limits(comp, 2, 15)
+            self.assertEqual(cold["max_open_prs"], 2)
+            self.assertEqual(cold["max_harnesses_per_pr"], 15)
+
+            (comp / "ledger.jsonl").write_text(
+                json.dumps({"harness_name": "h1", "upstream_pr_status": "merged", "upstream_pr_number": 884}) + "\n",
+                encoding="utf-8",
+            )
+            warm = up.compute_adaptive_limits(comp, 2, 15)
+            self.assertEqual(warm["max_open_prs"], 4)
+            self.assertEqual(warm["max_harnesses_per_pr"], 25)
+
+            def fake_gh(method, ep, token):
+                if ep.endswith("/issues/884/comments"):
+                    return 200, [
+                        {"id": 1, "user": {"login": "zazesty"}, "body": "self comment"},
+                        {"id": 2, "user": {"login": "github-actions[bot]"}, "body": "bot"},
+                        {"id": 3, "user": {"login": "celinval"}, "body": "Please use pub mod verify."},
+                    ]
+                return 200, []
+
+            state = {}
+            with mock.patch.object(up, "gh_request", side_effect=fake_gh):
+                n1 = up.harvest_style_feedback(884, state, state_dir, "tok")
+                n2 = up.harvest_style_feedback(884, state, state_dir, "tok")
+            self.assertEqual(n1, 1)
+            self.assertEqual(n2, 0)
+            notes = (state_dir / "upstream-style-notes.md").read_text(encoding="utf-8")
+            self.assertIn("[PR #884 @celinval] Please use pub mod verify.", notes)
+
+
 if __name__ == "__main__":
     unittest.main()

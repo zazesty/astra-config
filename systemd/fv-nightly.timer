@@ -1,8 +1,8 @@
 [Unit]
-Description=Run fv-nightly daily at 00:30 PT (off-peak Azure northcentralus & GitHub)
+Description=Run fv-nightly daily at 00:00 PT (12:00-03:00 PT off-peak Azure northcentralus)
 
 [Timer]
-OnCalendar=*-*-* 00:30:00
+OnCalendar=*-*-* 00:00:00
 RandomizedDelaySec=120
 Persistent=false
 Unit=fv-nightly.service

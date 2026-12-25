@@ -73,6 +73,8 @@ if [[ -f "$OMA_LOCK_FILE" ]]; then
 fi
 
 START_EPOCH=$(date +%s)
+CYCLE_START=$START_EPOCH
+CYCLE_RECORDED=1
 VM_STARTED=0
 RUN_STATUS="failed"
 RUN_SUMMARY="aborted before completion"
@@ -83,6 +85,23 @@ COMMIT_URL=""
 
 echo "================================================================"
 echo "[$(date -Is)] Starting fv-${MODE} run (Rust std + Kani on $VM_NAME)"
+
+cfg_get() {
+    local key="$1"
+    local default_val="${2:-}"
+    if [[ -f "$LOG_DIR/config.json" ]]; then
+        /usr/bin/python3 -c '
+import json, sys
+try:
+    v = json.load(open(sys.argv[1])).get(sys.argv[2], None)
+    print(sys.argv[3] if v in (None, "") else v)
+except Exception:
+    print(sys.argv[3])
+' "$LOG_DIR/config.json" "$key" "$default_val"
+    else
+        echo "$default_val"
+    fi
+}
 
 push_companion() {
     if [[ ! -f "$GITHUB_ENV" ]]; then
@@ -157,33 +176,106 @@ print(1 if b.get("meta", {}).get("is_unsafe") else 0, b.get("receipt", {}).get("
     rm -rf "$staging"
 }
 
+pull_kaizen_requests() {
+    local tmp_req
+    tmp_req="$(mktemp)"
+    if scp -q "${SSH_OPTS[@]}" "$VM_NAME:~/fv-work/kaizen-requests.md" "$tmp_req" 2>/dev/null; then
+        if [[ -s "$tmp_req" ]]; then
+            {
+                echo "<!-- pulled $(date -Is) -->"
+                cat "$tmp_req"
+                echo ""
+            } >> "$LOG_DIR/kaizen-inbox.md"
+            ssh "${SSH_OPTS[@]}" "$VM_NAME" ': > ~/fv-work/kaizen-requests.md' 2>/dev/null || true
+        fi
+    fi
+    rm -f "$tmp_req"
+}
+
 cleanup() {
     local rc=$?
-    if [[ "$VM_STARTED" -eq 1 ]]; then
+    if [[ "$VM_STARTED" -eq 1 && "$CYCLE_RECORDED" -eq 0 ]]; then
         pull_and_record_bundles || true
     fi
-    echo "[$(date -Is)] Cleanup triggered (exit=$rc); deallocating $VM_NAME..."
-    if ! az vm deallocate --name "$VM_NAME" --resource-group "$VM_RG" >/dev/null 2>&1; then
-        az vm deallocate --name "$VM_NAME" --resource-group "$VM_RG" --no-wait >/dev/null 2>&1 || true
+    if [[ "$VM_STARTED" -eq 1 ]]; then
+        pull_kaizen_requests || true
+        echo "[$(date -Is)] Cleanup triggered (exit=$rc); deallocating $VM_NAME..."
+        if ! az vm deallocate --name "$VM_NAME" --resource-group "$VM_RG" >/dev/null 2>&1; then
+            az vm deallocate --name "$VM_NAME" --resource-group "$VM_RG" --no-wait >/dev/null 2>&1 || true
+        fi
     fi
-    local elapsed=$(( $(date +%s) - START_EPOCH ))
-    if [[ "$rc" -eq 0 && "$RUN_STATUS" != "ok" ]]; then
-        RUN_STATUS="ok"
+    if [[ "$CYCLE_RECORDED" -eq 0 ]]; then
+        local elapsed=$(( $(date +%s) - CYCLE_START ))
+        if [[ "$rc" -eq 0 && "$RUN_STATUS" != "ok" ]]; then
+            RUN_STATUS="ok"
+        fi
+        echo "[$(date -Is)] Recording run status=$RUN_STATUS proofs=$RUN_PROOFS elapsed=${elapsed}s"
+        /usr/bin/python3 "$FV_NOTIFY" record-run \
+            --status "$RUN_STATUS" \
+            --mode "$MODE" \
+            --proofs "$RUN_PROOFS" \
+            --unsafe-fns "$RUN_UNSAFE" \
+            --runtime-sec "$elapsed" \
+            --peak-rss-mb "$RUN_PEAK_RSS" \
+            --summary "$RUN_SUMMARY" \
+            --commit-url "$COMMIT_URL" || true
     fi
-    echo "[$(date -Is)] Recording run status=$RUN_STATUS proofs=$RUN_PROOFS elapsed=${elapsed}s"
-    /usr/bin/python3 "$FV_NOTIFY" record-run \
-        --status "$RUN_STATUS" \
-        --mode "$MODE" \
-        --proofs "$RUN_PROOFS" \
-        --unsafe-fns "$RUN_UNSAFE" \
-        --runtime-sec "$elapsed" \
-        --peak-rss-mb "$RUN_PEAK_RSS" \
-        --summary "$RUN_SUMMARY" \
-        --commit-url "$COMMIT_URL" || true
     echo "[$(date -Is)] fv-${MODE} finished."
 }
 trap cleanup EXIT
 
+RUNNER="${RUNNER_ARG:-${FV_RUNNER:-$(cfg_get runner agy)}}"
+if [[ "$RUNNER" != "codex" && "$RUNNER" != "agy" ]]; then
+    CYCLE_RECORDED=0
+    RUN_SUMMARY="invalid runner '$RUNNER' (expected codex or agy)"
+    echo "[$(date -Is)] ERROR: $RUN_SUMMARY"
+    exit 2
+fi
+
+MULTI_CYCLE=0
+if [[ "$MODE" == "nightly" && "$RUNNER" == "agy" && "${FV_SINGLE_CYCLE:-0}" != "1" ]]; then
+    MULTI_CYCLE=1
+fi
+
+START_WEEKLY=""
+BACKLOG_MAX_HOURS=""
+if [[ "$MULTI_CYCLE" -eq 1 ]]; then
+    B_JSON="$(/usr/bin/python3 "$FV_NOTIFY" check-backlog --companion "$COMPANION_DIR" 2>/dev/null || true)"
+    B_INFO="$(/usr/bin/python3 -c '
+import json, sys
+try:
+    d = json.loads(sys.argv[1])
+    print("1" if d.get("ok") else "0", d.get("effective_hours", ""), d.get("backlog", ""), d.get("reason", "unknown"))
+except Exception:
+    print("1", "", "", "backlog_json_error")
+' "$B_JSON")"
+    read -r B_OK B_HOURS B_COUNT B_REASON <<<"$B_INFO"
+    echo "[$(date -Is)] Pre-boot backlog check: ok=$B_OK backlog=$B_COUNT effective_hours=$B_HOURS reason=$B_REASON"
+    if [[ "$B_OK" != "1" ]]; then
+        echo "[$(date -Is)] Backlog gate paused before VM boot ($B_REASON); exiting cleanly."
+        exit 0
+    fi
+    BACKLOG_MAX_HOURS="$B_HOURS"
+
+    Q_JSON="$(/usr/bin/python3 "$FV_NOTIFY" check-quota 2>/dev/null || true)"
+    Q_INFO="$(/usr/bin/python3 -c '
+import json, sys
+try:
+    d = json.loads(sys.argv[1])
+    print("1" if d.get("ok") else "0", d.get("weekly_remaining", ""), d.get("five_hour_remaining", ""), d.get("reason", "unknown"))
+except Exception:
+    print("0", "", "", "usage_json_error")
+' "$Q_JSON")"
+    read -r Q_OK Q_WEEKLY Q_5H Q_REASON <<<"$Q_INFO"
+    echo "[$(date -Is)] Pre-boot quota check: ok=$Q_OK weekly=${Q_WEEKLY}% 5h=${Q_5H}% reason=$Q_REASON"
+    if [[ "$Q_OK" != "1" && "$Q_REASON" != usage_* ]]; then
+        echo "[$(date -Is)] Quota gate stopped before VM boot ($Q_REASON); exiting cleanly."
+        exit 0
+    fi
+    START_WEEKLY="$Q_WEEKLY"
+fi
+
+CYCLE_RECORDED=0
 # Read pinned commits from companion repo PIN.toml.
 VERIFY_COMMIT="$(sed -n 's/^verify_rust_std_commit *= *"\([^"]*\)".*/\1/p' "$COMPANION_DIR/PIN.toml" | head -n1)"
 RUST_TOOLCHAIN="$(sed -n 's/^rust_toolchain *= *"\([^"]*\)".*/\1/p' "$COMPANION_DIR/PIN.toml" | head -n1)"
@@ -289,7 +381,59 @@ then
     exit 1
 fi
 
-EXISTING_HARNESSES="$(/usr/bin/python3 -c '
+NIGHTLY_MAX_HOURS="${FV_NIGHTLY_MAX_HOURS:-${BACKLOG_MAX_HOURS:-$(cfg_get nightly_max_hours 3)}}"
+NIGHTLY_MAX_SECS="$(/usr/bin/python3 -c 'import sys; print(int(float(sys.argv[1]) * 3600))' "$NIGHTLY_MAX_HOURS")"
+HARNESS_TIMEOUT_SEC="${FV_HARNESS_TIMEOUT_SEC:-900}"
+
+CYCLE=0
+while true; do
+    CYCLE=$((CYCLE + 1))
+
+    if [[ "$MULTI_CYCLE" -eq 1 && "$CYCLE" -gt 1 ]]; then
+        ELAPSED_TOTAL=$(( $(date +%s) - START_EPOCH ))
+        if (( ELAPSED_TOTAL + 300 >= NIGHTLY_MAX_SECS )); then
+            echo "[$(date -Is)] Nightly wall-clock cap (${NIGHTLY_MAX_HOURS}h) reached after $((CYCLE - 1)) cycle(s); stopping."
+            break
+        fi
+        B_JSON="$(/usr/bin/python3 "$FV_NOTIFY" check-backlog --companion "$COMPANION_DIR" 2>/dev/null || true)"
+        if printf '%s' "$B_JSON" | grep -q '"ok": false'; then
+            echo "[$(date -Is)] Backlog pause watermark reached after $((CYCLE - 1)) cycle(s); stopping ($B_JSON)."
+            break
+        fi
+        Q_ARGS=()
+        [[ -n "$START_WEEKLY" ]] && Q_ARGS=(--start-weekly "$START_WEEKLY")
+        Q_JSON="$(/usr/bin/python3 "$FV_NOTIFY" check-quota "${Q_ARGS[@]}" 2>/dev/null || true)"
+        Q_INFO="$(/usr/bin/python3 -c '
+import json, sys
+try:
+    d = json.loads(sys.argv[1])
+    print("1" if d.get("ok") else "0", d.get("weekly_remaining", ""), d.get("five_hour_remaining", ""), d.get("reason", "unknown"))
+except Exception:
+    print("0", "", "", "usage_json_error")
+' "$Q_JSON")"
+        read -r Q_OK Q_WEEKLY Q_5H Q_REASON <<<"$Q_INFO"
+        echo "[$(date -Is)] Cycle $CYCLE quota check: ok=$Q_OK weekly=${Q_WEEKLY}% 5h=${Q_5H}% reason=$Q_REASON"
+        if [[ "$Q_OK" != "1" ]]; then
+            echo "[$(date -Is)] Stopping after $((CYCLE - 1)) cycle(s): $Q_REASON"
+            break
+        fi
+        if ! ssh -o ConnectTimeout=5 -o BatchMode=yes "$VM_NAME" 'true' 2>/dev/null; then
+            echo "[$(date -Is)] SSH to $VM_NAME lost (possible Spot eviction); stopping cleanly."
+            break
+        fi
+        ssh "${SSH_OPTS[@]}" "$VM_NAME" 'cd ~/verify-rust-std && git checkout -- . && git clean -fd library/' >/dev/null 2>&1 || true
+    fi
+
+    CYCLE_START=$(date +%s)
+    CYCLE_RECORDED=0
+    RUN_STATUS="failed"
+    RUN_SUMMARY="aborted before completion"
+    RUN_PROOFS=0
+    RUN_UNSAFE=0
+    RUN_PEAK_RSS=0
+    COMMIT_URL=""
+
+    EXISTING_HARNESSES="$(/usr/bin/python3 -c '
 import json
 from pathlib import Path
 p = Path("/root/rust-std-kani-proofs/ledger.jsonl")
@@ -301,35 +445,35 @@ if p.exists():
 print(", ".join(n for n in names if n) or "none")
 ')"
 
-if [[ "$MODE" == "pilot" ]]; then
-    ACTIVE_MINS="${FV_ACTIVE_MINS:-45}"
-    OUTER_TIMEOUT="${FV_OUTER_TIMEOUT:-90m}"
-    PRINT_TIMEOUT="${FV_PRINT_TIMEOUT:-1h10m}"
-    GOAL_LINE="This is a timed PILOT run: prove and verify exactly 1 clean unclaimed unsafe function harness, save the verified bundle, then stop cleanly."
-else
-    ACTIVE_MINS="${FV_ACTIVE_MINS:-60}"
-    if [[ -n "${FV_ACTIVE_MINS:-}" ]]; then
+    if [[ "$MODE" == "pilot" ]]; then
+        ACTIVE_MINS="${FV_ACTIVE_MINS:-45}"
+        OUTER_TIMEOUT="${FV_OUTER_TIMEOUT:-90m}"
+        PRINT_TIMEOUT="${FV_PRINT_TIMEOUT:-1h10m}"
+        GOAL_LINE="This is a timed PILOT run: prove and verify exactly 1 clean unclaimed unsafe function harness, save the verified bundle, then stop cleanly."
+    else
+        CFG_CYCLE_MINS="$(cfg_get cycle_mins 30)"
+        ACTIVE_MINS="${FV_ACTIVE_MINS:-$CFG_CYCLE_MINS}"
         OUTER_TIMEOUT="${FV_OUTER_TIMEOUT:-$(( ACTIVE_MINS + 15 ))m}"
         PRINT_TIMEOUT="${FV_PRINT_TIMEOUT:-$(( ACTIVE_MINS + 10 ))m}"
-    else
-        OUTER_TIMEOUT="${FV_OUTER_TIMEOUT:-100m}"
-        PRINT_TIMEOUT="${FV_PRINT_TIMEOUT:-1h25m}"
+        GOAL_LINE="Work breadth-first until wrap-up time, proving and verifying as many clean unclaimed unsafe function harnesses as fit cleanly."
     fi
-    GOAL_LINE="Work breadth-first until wrap-up time, proving and verifying as many clean unclaimed unsafe function harnesses as fit cleanly."
-fi
 
-WRAP_TIME="$(date -d "@$(( $(date +%s) + ACTIVE_MINS * 60 ))" "+%H:%M %Z")"
+    WRAP_TIME="$(date -d "@$(( $(date +%s) + ACTIVE_MINS * 60 ))" "+%H:%M %Z")"
 
-HARNESS_TIMEOUT_SEC="${FV_HARNESS_TIMEOUT_SEC:-900}"
+    STYLE_NOTES=""
+    if [[ -s "$LOG_DIR/upstream-style-notes.md" ]]; then
+        STYLE_NOTES=$'\nMaintainer style feedback from upstream PR reviews (follow strictly):\n'"$(tail -n 30 "$LOG_DIR/upstream-style-notes.md")"$'\n'
+    fi
 
-read -r -d '' PROMPT <<EOF || true
+    read -r -d '' PROMPT <<EOF || true
 Work on lean-dev (via ssh lean-dev) in ~/verify-rust-std (already pinned to verify-rust-std commit ${VERIFY_COMMIT}, Rust ${RUST_TOOLCHAIN}, with ~/fv-work/verify_gate.py uploaded).
-You are running an autonomous ${MODE} session for our unified Rust std + Kani formal verification companion repo (zazesty/rust-std-kani-proofs).
+You are running an autonomous ${MODE} session (cycle ${CYCLE}) for our unified Rust std + Kani formal verification companion repo (zazesty/rust-std-kani-proofs).
 
 ${GOAL_LINE}
 Active solving deadline: ${WRAP_TIME}.
 
 Already-proved harnesses (skip these): ${EXISTING_HARNESSES}
+${STYLE_NOTES}
 
 Rules:
 1. Pick a small, self-contained, unclaimed \`unsafe\` function in \`core\` or \`alloc\` from an open \`verify-rust-std\` Challenge issue (good first targets: #277 \`core::str::pattern\` char helpers, #61 \`alloc::string::String\`, #279 \`core::str\` iter, #281 \`core::slice\`).
@@ -341,81 +485,84 @@ Rules:
    \`python3 ~/fv-work/verify_gate.py verify-harness --repo ~/verify-rust-std --file <library/...rs> --harness <name> --challenge <issue_num> --crate <core|alloc> --target-fn <fn_path> --unsafe <true|false> --timeout-sec ${HARNESS_TIMEOUT_SEC} --out-dir ~/fv-work/out\`
    (This enforces patch integrity, auto-resolves nested \`mod\` FQNs for Kani \`--exact\`, supports optional \`--kani-harness <fqn>\`, runs real Kani with KANI_JOBS=1, and runs the negative-control check.)
 4. Do NOT open any upstream PRs on model-checking/verify-rust-std. Do NOT modify systemd units or anything on zaz-astra. Do NOT run \`git clean -fdx\` on ~/verify-rust-std (it would wipe the Kani build cache).
-5. Before exiting, print this exact final summary line:
+5. Optional kaizen (agent-to-agent only): if you hit genuine repeated tooling/workflow friction (slow queue discovery, boilerplate, missing helper — never weakening \`verify_gate.py\`), append a structured entry to \`~/fv-work/kaizen-requests.md\` with all 4 fields:
+   \`- Problem: <exact command/error/bottleneck> | Impact: <mins or proofs lost/cycle> | Spec: <concrete input -> output> | Verify: <unit test or command>\`
+6. Before exiting, print this exact final summary line:
    \`FV_SUMMARY: proofs=<N> unsafe_fns=<M> peak_rss_mb=<R> note=<short summary>\`
 EOF
 
-RUNNER="${RUNNER_ARG:-${FV_RUNNER:-}}"
-if [[ -z "$RUNNER" && -f "$LOG_DIR/config.json" ]]; then
-    RUNNER="$(/usr/bin/python3 -c '
-import json, sys
-try:
-    print(json.load(open(sys.argv[1])).get("runner", ""))
-except Exception:
-    pass
-' "$LOG_DIR/config.json")"
-fi
-RUNNER="${RUNNER:-agy}"
-
-if [[ "$RUNNER" != "codex" && "$RUNNER" != "agy" ]]; then
-    RUN_SUMMARY="invalid runner '$RUNNER' (expected codex or agy)"
-    echo "[$(date -Is)] ERROR: $RUN_SUMMARY"
-    exit 2
-fi
-
-if [[ "$RUNNER" == "codex" ]]; then
-    echo "[$(date -Is)] Launching codex (gpt-6.2-sol medium, mode=$MODE, outer=$OUTER_TIMEOUT)..."
-    set +e
-    OUT="$(timeout "$OUTER_TIMEOUT" /root/astra-config/scripts/codex-wrapper.sh exec \
-        --skip-git-repo-check \
-        --dangerously-bypass-approvals-and-sandbox \
-        -m gpt-6.2-sol \
-        -c 'model_reasoning_effort="medium"' \
-        "$PROMPT" 2>&1)"
-    AGENT_RC=$?
-    set -e
-else
-    CFG_AGY_MODEL=""
-    if [[ -f "$LOG_DIR/config.json" ]]; then
-        CFG_AGY_MODEL="$(/usr/bin/python3 -c '
-import json, sys
-try:
-    print(json.load(open(sys.argv[1])).get("agy_model", ""))
-except Exception:
-    pass
-' "$LOG_DIR/config.json")"
+    if [[ "$RUNNER" == "codex" ]]; then
+        echo "[$(date -Is)] [cycle $CYCLE] Launching codex (gpt-6.2-sol medium, mode=$MODE, outer=$OUTER_TIMEOUT)..."
+        set +e
+        OUT="$(timeout "$OUTER_TIMEOUT" /root/astra-config/scripts/codex-wrapper.sh exec \
+            --skip-git-repo-check \
+            --dangerously-bypass-approvals-and-sandbox \
+            -m gpt-6.2-sol \
+            -c 'model_reasoning_effort="medium"' \
+            "$PROMPT" 2>&1)"
+        AGENT_RC=$?
+        set -e
+    else
+        AGY_MODEL="${FV_AGY_MODEL:-$(cfg_get agy_model gemini-4-neon-medium)}"
+        echo "[$(date -Is)] [cycle $CYCLE] Launching agy (${AGY_MODEL}, mode=$MODE, active=${ACTIVE_MINS}m, outer=$OUTER_TIMEOUT, print=$PRINT_TIMEOUT)..."
+        set +e
+        OUT="$(timeout "$OUTER_TIMEOUT" /root/astra-config/scripts/agy-wrapper.sh \
+            -p "$PROMPT" \
+            --model "$AGY_MODEL" \
+            --print-timeout "$PRINT_TIMEOUT" \
+            --output-format text 2>&1)"
+        AGENT_RC=$?
+        set -e
     fi
-    AGY_MODEL="${FV_AGY_MODEL:-${CFG_AGY_MODEL:-gemini-4-neon-medium}}"
-    echo "[$(date -Is)] Launching agy (${AGY_MODEL}, mode=$MODE, active=${ACTIVE_MINS}m, outer=$OUTER_TIMEOUT, print=$PRINT_TIMEOUT)..."
-    set +e
-    OUT="$(timeout "$OUTER_TIMEOUT" /root/astra-config/scripts/agy-wrapper.sh \
-        -p "$PROMPT" \
-        --model "$AGY_MODEL" \
-        --print-timeout "$PRINT_TIMEOUT" \
-        --output-format text 2>&1)"
-    AGENT_RC=$?
-    set -e
-fi
 
-echo "$OUT"
-echo "[$(date -Is)] ${RUNNER} exited with code $AGENT_RC."
+    echo "$OUT"
+    echo "[$(date -Is)] [cycle $CYCLE] ${RUNNER} exited with code $AGENT_RC."
 
-SUM_LINE="$(printf '%s\n' "$OUT" | grep -E '^FV_SUMMARY:' | tail -n 1 || true)"
-if [[ -n "$SUM_LINE" ]]; then
-    NOTE="$(printf '%s' "$SUM_LINE" | sed -n 's/.*note=\(.*\)$/\1/p')"
-    [[ -n "$NOTE" ]] && RUN_SUMMARY="$NOTE"
-fi
+    SUM_LINE="$(printf '%s\n' "$OUT" | grep -E '^FV_SUMMARY:' | tail -n 1 || true)"
+    if [[ -n "$SUM_LINE" ]]; then
+        NOTE="$(printf '%s' "$SUM_LINE" | sed -n 's/.*note=\(.*\)$/\1/p')"
+        [[ -n "$NOTE" ]] && RUN_SUMMARY="$NOTE"
+    fi
 
-if [[ "$AGENT_RC" -eq 124 ]]; then
-    RUN_STATUS="timeout"
-    [[ "$RUN_SUMMARY" == "aborted before completion" ]] && RUN_SUMMARY="outer timeout ${OUTER_TIMEOUT} reached"
-    exit 124
-elif [[ "$AGENT_RC" -ne 0 ]]; then
-    RUN_STATUS="failed"
-    [[ "$RUN_SUMMARY" == "aborted before completion" ]] && RUN_SUMMARY="${RUNNER} exited ${AGENT_RC}"
-    exit "$AGENT_RC"
-else
-    RUN_STATUS="ok"
-    [[ "$RUN_SUMMARY" == "aborted before completion" ]] && RUN_SUMMARY="completed cleanly (${RUNNER})"
-fi
+    if [[ "$AGENT_RC" -eq 0 ]]; then
+        RUN_STATUS="ok"
+        [[ "$RUN_SUMMARY" == "aborted before completion" ]] && RUN_SUMMARY="completed cleanly (${RUNNER})"
+    elif [[ "$AGENT_RC" -eq 124 ]]; then
+        RUN_STATUS="timeout"
+        [[ "$RUN_SUMMARY" == "aborted before completion" ]] && RUN_SUMMARY="outer timeout ${OUTER_TIMEOUT} reached"
+    else
+        RUN_STATUS="failed"
+        [[ "$RUN_SUMMARY" == "aborted before completion" ]] && RUN_SUMMARY="${RUNNER} exited ${AGENT_RC}"
+    fi
+
+    pull_and_record_bundles || true
+    CYCLE_ELAPSED=$(( $(date +%s) - CYCLE_START ))
+    echo "[$(date -Is)] [cycle $CYCLE] Recording run status=$RUN_STATUS proofs=$RUN_PROOFS elapsed=${CYCLE_ELAPSED}s"
+    REC_JSON="$(/usr/bin/python3 "$FV_NOTIFY" record-run \
+        --status "$RUN_STATUS" \
+        --mode "$MODE" \
+        --proofs "$RUN_PROOFS" \
+        --unsafe-fns "$RUN_UNSAFE" \
+        --runtime-sec "$CYCLE_ELAPSED" \
+        --peak-rss-mb "$RUN_PEAK_RSS" \
+        --summary "$RUN_SUMMARY" \
+        --commit-url "$COMMIT_URL" || true)"
+    echo "$REC_JSON"
+    CYCLE_RECORDED=1
+
+    if [[ "$MULTI_CYCLE" -ne 1 ]]; then
+        [[ "$AGENT_RC" -ne 0 ]] && exit "$AGENT_RC"
+        break
+    fi
+
+    if printf '%s' "$REC_JSON" | grep -q '"auto_paused'; then
+        echo "[$(date -Is)] Auto-pause triggered; ending multi-cycle loop."
+        break
+    fi
+
+    if [[ "$AGENT_RC" -ne 0 && "$AGENT_RC" -ne 124 ]]; then
+        echo "[$(date -Is)] Agent exited with error ($AGENT_RC); ending multi-cycle loop."
+        break
+    fi
+done
 exit 0

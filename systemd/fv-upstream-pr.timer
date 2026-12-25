@@ -1,8 +1,8 @@
 [Unit]
-Description=Run fv-upstream-pr twice weekly (Wed & Sun 04:30 PT)
+Description=Run fv-upstream-pr daily at 04:30 PT (adaptive Little's Law drainer)
 
 [Timer]
-OnCalendar=Wed,Sun *-*-* 04:30:00 America/Los_Angeles
+OnCalendar=*-*-* 04:30:00 America/Los_Angeles
 AccuracySec=1min
 Persistent=true
 

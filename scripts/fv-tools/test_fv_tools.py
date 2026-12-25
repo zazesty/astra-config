@@ -308,6 +308,204 @@ class TestFvNotify(unittest.TestCase):
             self.assertIn("auto_paused", res5["actions"])
             se.assert_called_once()
 
+    def test_auto_escalate_switches_model_silently_without_email(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(
+            os.environ, {"FV_STATE_DIR": td}
+        ), mock.patch.object(fv_notify, "send_email", return_value=0) as se:
+            cfg_path = Path(td) / "config.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "notify_mode": "weekly_email",
+                        "auto_pause_zero_streak": 5,
+                        "agy_model": "gemini-helium-high",
+                        "auto_escalate_from": "gemini-helium-high",
+                        "auto_escalate_to": "gemini-4-neon-medium",
+                        "auto_escalate_min_proofs": 5,
+                        "auto_escalate_streak": 2,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            # 1 low ok run -> no escalation yet
+            r1 = fv_notify.record_run(
+                status="ok",
+                mode="nightly",
+                proofs=3,
+                unsafe_fns=3,
+                runtime_sec=5400,
+                peak_rss_mb=1500,
+                summary="low yield 1",
+            )
+            self.assertNotIn("auto_escalated:gemini-helium-high->gemini-4-neon-medium", r1["actions"])
+
+            # Failed run with 0 proofs -> ignored for escalation
+            r_fail = fv_notify.record_run(
+                status="failed",
+                mode="nightly",
+                proofs=0,
+                unsafe_fns=0,
+                runtime_sec=600,
+                peak_rss_mb=0,
+                summary="bootstrap failed",
+            )
+            self.assertNotIn("auto_escalated:gemini-helium-high->gemini-4-neon-medium", r_fail["actions"])
+
+            # 2nd low ok run -> escalates silently, updates config.json, no email
+            r2 = fv_notify.record_run(
+                status="ok",
+                mode="nightly",
+                proofs=4,
+                unsafe_fns=4,
+                runtime_sec=5400,
+                peak_rss_mb=1500,
+                summary="low yield 2",
+            )
+            self.assertIn("auto_escalated:gemini-helium-high->gemini-4-neon-medium", r2["actions"])
+            updated = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertEqual(updated["agy_model"], "gemini-4-neon-medium")
+            se.assert_not_called()
+
+    def test_auto_pause_low_yield_on_neon_medium_disables_timer_and_emails(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(
+            os.environ, {"FV_STATE_DIR": td}
+        ), mock.patch.object(fv_notify, "send_email", return_value=0) as se:
+            cfg_path = Path(td) / "config.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "notify_mode": "weekly_email",
+                        "auto_pause_zero_streak": 5,
+                        "agy_model": "gemini-4-neon-medium",
+                        "auto_pause_low_model": "gemini-4-neon-medium",
+                        "auto_pause_low_min_proofs": 5,
+                        "auto_pause_low_streak": 2,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            r1 = fv_notify.record_run(
+                status="ok",
+                mode="nightly",
+                proofs=2,
+                unsafe_fns=2,
+                runtime_sec=5400,
+                peak_rss_mb=1500,
+                summary="hard targets 1",
+                dry_run=True,
+            )
+            self.assertNotIn("auto_paused_low_yield", r1["actions"])
+            se.assert_not_called()
+
+            r2 = fv_notify.record_run(
+                status="ok",
+                mode="nightly",
+                proofs=4,
+                unsafe_fns=4,
+                runtime_sec=5400,
+                peak_rss_mb=1500,
+                summary="hard targets 2",
+                dry_run=True,
+            )
+            self.assertIn("auto_paused_low_yield", r2["actions"])
+            se.assert_called_once()
+
+    def test_check_quota_enforces_weekly_five_hour_and_nightly_burn_caps(self):
+        sample = (
+            "Gemini Models\tWeekly Limit Remaining\t97%\t2026-12-27T06:28:38Z\n"
+            "Gemini Models\tFive Hour Limit Remaining\t92%\t2026-12-25T07:38:29Z\n"
+            "Claude and GPT models\tWeekly Limit Remaining\t100%\n"
+        )
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(
+            os.environ, {"FV_STATE_DIR": td}
+        ):
+            (Path(td) / "config.json").write_text(
+                json.dumps(
+                    {
+                        "weekly_min_remaining_pct": 72,
+                        "five_hour_min_remaining_pct": 20,
+                        "nightly_max_burn_pct": 4,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ok = fv_notify.check_quota(start_weekly=97, usage_text=sample)
+            self.assertTrue(ok["ok"], ok)
+            self.assertEqual(ok["weekly_remaining"], 97)
+            self.assertEqual(ok["five_hour_remaining"], 92)
+
+            burn_hit = fv_notify.check_quota(
+                start_weekly=97,
+                usage_text=sample.replace("97%", "93%"),
+            )
+            self.assertFalse(burn_hit["ok"])
+            self.assertIn("nightly_burn_cap_reached", burn_hit["reason"])
+
+            weekly_hit = fv_notify.check_quota(
+                start_weekly=74,
+                usage_text=sample.replace("97%", "72%"),
+            )
+            self.assertFalse(weekly_hit["ok"])
+            self.assertIn("weekly_floor_reached", weekly_hit["reason"])
+
+            five_h_hit = fv_notify.check_quota(
+                start_weekly=97,
+                usage_text=sample.replace("92%", "20%"),
+            )
+            self.assertFalse(five_h_hit["ok"])
+            self.assertIn("five_hour_floor_reached", five_h_hit["reason"])
+
+    def test_check_backlog_watermarks_and_hysteresis(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(
+            os.environ, {"FV_STATE_DIR": td}
+        ):
+            comp = Path(td) / "comp"
+            comp.mkdir()
+            (Path(td) / "config.json").write_text(
+                json.dumps(
+                    {
+                        "nightly_max_hours": 3,
+                        "backlog_cruise_at": 2,
+                        "backlog_drip_at": 4,
+                        "backlog_pause_at": 6,
+                        "backlog_resume_below": 4,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            def write_n(n: int):
+                lines = [
+                    json.dumps({"harness_name": f"h{i}", "upstream_pr_status": "companion_only"})
+                    for i in range(n)
+                ]
+                (comp / "ledger.jsonl").write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+
+            write_n(1)
+            r = fv_notify.check_backlog(companion_dir=comp)
+            self.assertEqual((r["ok"], r["tier"], r["effective_hours"]), (True, "full", 3.0))
+
+            write_n(3)
+            r = fv_notify.check_backlog(companion_dir=comp)
+            self.assertEqual((r["ok"], r["tier"], r["effective_hours"]), (True, "cruise", 1.5))
+
+            write_n(5)
+            r = fv_notify.check_backlog(companion_dir=comp)
+            self.assertEqual((r["ok"], r["tier"], r["effective_hours"]), (True, "drip", 0.5))
+
+            write_n(6)
+            r = fv_notify.check_backlog(companion_dir=comp)
+            self.assertEqual((r["ok"], r["tier"], r["effective_hours"]), (False, "paused", 0.0))
+
+            # Hysteresis: dropping to 5 stays paused until < 4
+            write_n(5)
+            r = fv_notify.check_backlog(companion_dir=comp)
+            self.assertEqual((r["ok"], r["tier"]), (False, "paused"))
+
+            write_n(3)
+            r = fv_notify.check_backlog(companion_dir=comp)
+            self.assertEqual((r["ok"], r["tier"], r["effective_hours"]), (True, "cruise", 1.5))
+
 
 if __name__ == "__main__":
     unittest.main()
