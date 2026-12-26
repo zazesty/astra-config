@@ -2,8 +2,9 @@
 # rust-miri-autofill.sh — Nightly Rust Safe-API Miri UB Scanner on lean-dev.
 # Normal night: max 2x30m cycles (60m hard cap, <=4% nightly burn, >=72% weekly, >=20% 5h).
 # Overtime (<24h before weekly reset & weekly_remaining > 30%): drains down to 30% remaining (5h >= 20%).
-# Slow >5m cargo miri sweeps (run_scan.py) run OUTSIDE LLM turns to preserve the ~5-6m KV cache TTL,
-# and audit turns reuse one warm agy --conversation <id> with a static leading prefix.
+# Slow >5m cargo miri sweeps (run_scan.py) run OUTSIDE LLM turns to preserve the ~5-6m KV cache TTL;
+# each audit turn starts fresh (--fresh) because the 4-10m scan gap expires the KV cache anyway
+# (reusing --conversation after expiry re-bills the prior cycle's full history uncached).
 set -euo pipefail
 
 export PATH="/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -13,7 +14,6 @@ FV_NOTIFY="/root/astra-config/scripts/fv-tools/fv_notify.py"
 AGY_WARM="/root/astra-config/scripts/agy-warm-turn.py"
 STATE_DIR="/root/.local/state/rust-miri-scanner"
 LOG="${STATE_DIR}/autofill.log"
-CONV_STATE="${STATE_DIR}/conv-nightly.json"
 AGY_MODEL="${MIRI_AGY_MODEL:-gemini-4-neon-medium}"
 CRATES_PER_CYCLE="${MIRI_CRATES_PER_CYCLE:-15}"
 SCAN_TIMEOUT_S="${MIRI_SCAN_TIMEOUT_S:-1200}"
@@ -62,10 +62,8 @@ trap cleanup EXIT
 
 /root/astra-config/scripts/lean-vm.sh start --ttl "$VM_TTL"
 
-# Start each night with a clean conversation state so context does not bloat across nights;
-# within a night, cycles reuse one --conversation <id> with this static leading prefix.
-rm -f "$CONV_STATE"
-
+# Each cycle starts fresh (--fresh) so we pay ~13k cold start instead of re-billing
+# a 50k+ prior-cycle history uncached after the 4-10m run_scan.py gap.
 STATIC_PREFIX="You are auditing Rust Safe-API Miri UB scan batches on lean-dev (SSH: ssh lean-dev, dir: /home/zavdi/rust-miri-scanner).
 Invariant rules for every batch in this session:
 1. Stages 1-4 (run_scan.py) have ALREADY been executed outside this LLM turn to keep your session warm within the prompt cache TTL. Do NOT re-run run_scan.py.
@@ -111,14 +109,12 @@ ${SCAN_TAIL}
 
 Audit the top 2 highest-unsafe-count crates from this batch now and end with MIRI_SUMMARY: scanned=X candidates=Y filed=Z"
 
-    echo "[$(date -Is)] --- Cycle ${CYCLE}/${MAX_CYCLES}: warm LLM audit turn (model=${AGY_MODEL}, 20m cap) ---"
+    echo "[$(date -Is)] --- Cycle ${CYCLE}/${MAX_CYCLES}: fresh LLM audit turn (model=${AGY_MODEL}, 20m cap) ---"
     /usr/bin/python3 "$AGY_WARM" \
         --model "$AGY_MODEL" \
         --static-prefix "$STATIC_PREFIX" \
         --prompt "$PROMPT" \
-        --state-file "$CONV_STATE" \
-        --max-age-s 14400 \
-        --max-uses "$MAX_CYCLES" \
+        --fresh \
         --print-timeout 18m \
         --wall-timeout 1200 || true
 done
