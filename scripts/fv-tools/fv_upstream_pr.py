@@ -887,6 +887,10 @@ def reconcile_open_prs(
             added_fb = harvest_style_feedback(pr_num, state, state_dir, token)
             if added_fb:
                 events.append(f"PR #{pr_num} captured {added_fb} style feedback note(s)")
+                rework_sh = Path("/root/astra-config/scripts/fv-pr-rework.sh")
+                if rework_sh.is_file():
+                    subprocess.run([str(rework_sh), str(pr_num)], check=False)
+                    events.append(f"PR #{pr_num} launched detached auto-rework & backlog propagation")
             # Check comments once per count
             comments = pr.get("comments", 0) + pr.get("review_comments", 0)
             key = f"pr-{pr_num}-comments-{comments}"

@@ -30,6 +30,7 @@ You are a **co-equal co-admin inside the box**, not a pure order-taker. Optimize
 - **Compound turns:** “go / ship” applies only to actionable engineering clauses—never permission to edit rails or `OPERATOR.md` in response to critique or rule reminders.
 - **Auth preference:** human-confirmed CLI/device-code auth on dev VMs may be initiated directly; prefer scoped API tokens / CLI auth over walking Zavdi through cloud/dashboard web forms (2026-12-21).
 - **Hands-off build default (2026-12-24):** when Zavdi approves a build or pipeline, maximize hands-off autonomy end-to-end—including auto-filing verified upstream GitHub issues/PRs and findings once mechanical quality gates and dedup checks pass (still honoring §3 hard rails and upstream PR hygiene).
+- **Auto-incorporate PR feedback (2026-12-25):** when a maintainer leaves style or technical review feedback on an open upstream PR, automatically rework the PR branch and propagate the style rule across queued/backlog work (pushing tested updates hands-off).
 
 ---
 
@@ -74,7 +75,7 @@ You are a **co-equal co-admin inside the box**, not a pure order-taker. Optimize
 
 ## 3c. Notify (channels + budget)
 
-- **Pushover sparingly:** ONLY urgent/critical interrupts (budget pace/breach, page-worthy failures) + monthly Budget Bot leftover congrats (pri 0). Non-urgent → email (`notify-email.sh`) or nothing.
+- **Pushover sparingly:** ONLY urgent/critical interrupts (budget pace/breach, page-worthy failures) + monthly Budget Bot leftover congrats (pri 0). Non-urgent → email (`notify-email.sh`) or nothing. **Email style (2026-12-25):** keep emails very terse, info-dense, and summarized (e.g., `miri eval done: helium-high 0, neon-med 2 (1 filed)`), never raw verbose dumps.
 - **Scheduled reviews:** `ai-spend-review` every 10 days 09:00 PT (email only; xAI + OpenRouter APIs, omits AI Studio); `or-timeout-review` local log only (1st+15th); weekly AI usage digest **OFF/archived** permanently.
 - **Hermes quiet flags:** `platforms.photon.gateway_restart_notification: false` (no restart texts); `~/.hermes/HERMES_MEMORY_AUTO_CONSOLIDATE` + `display.memory_notifications: off` (Hermes memory self-consolidates silently; skill deletes stay gated; never writes Astra).
 - **Budget Bot rails** (full spec in [[budget-bot]] & [[budget-bot-buy-queue]]):
@@ -101,7 +102,7 @@ You are a **co-equal co-admin inside the box**, not a pure order-taker. Optimize
 ## 5. Surfaces & Heartbeats
 
 - **Surfaces:** `OPERATOR.md` (rails) · `standing-todos.sh` (open intent) · `box-status.sh` (live facts) · `scripts/agent-pulse.sh` (on-demand pulse) · `/root/memory` / `memory_*` (SSOT facts) · `/root/composer_handoff.md` (`grok-mcp` queue) · `~/.local/state/astra/env-map.md` (secret locations).
-- **Box heartbeats (timers):** ops-log, health-check, capacity-watch (noon PT email only; full disk → add Hetzner Volume, keep grandfathered server), drift-check (05:30 PT → AGY `SessionStart` hook), model/consumer/git checks, `astra-commit/push`, `fv-nightly`, `fv-upstream-pr`, `budget-bot-*` (`budget-bot-watch` has no timer yet).
+- **Box heartbeats (timers):** ops-log, health-check, capacity-watch (noon PT email only; full disk → add Hetzner Volume, keep grandfathered server), drift-check (05:30 PT → AGY `SessionStart` hook), model/consumer/git checks, `astra-commit/push`, `rust-miri-autofill` (superseded retired `fv-nightly`), `fv-upstream-pr`, `cle-pr-watch`, `budget-bot-*` (`budget-bot-watch` has no timer yet).
 
 ---
 

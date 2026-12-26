@@ -261,10 +261,13 @@ def build_weekly_report(companion_dir: Path, days: int = 7) -> tuple[str, str]:
     return subject, "\n".join(lines) + "\n"
 
 
-def parse_agy_usage(text: str) -> dict[str, int | None]:
-    """Parse `agy usage` table for Gemini Models weekly & 5-hour remaining percentages."""
+def parse_agy_usage(text: str) -> dict[str, Any]:
+    """Parse `agy usage` table for Gemini Models weekly & 5-hour remaining percentages + reset time."""
+    from zoneinfo import ZoneInfo
+
     weekly: int | None = None
     five_hour: int | None = None
+    hours_to_reset: float | None = None
     for raw in text.splitlines():
         line = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", raw)
         if "Gemini Models" not in line:
@@ -275,9 +278,27 @@ def parse_agy_usage(text: str) -> dict[str, int | None]:
         pct = int(m_pct.group(1))
         if "Weekly Limit Remaining" in line:
             weekly = pct
+            m_iso = re.search(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)", line)
+            m_ts = re.search(r"(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})\s+(?:PST|PDT)", line)
+            try:
+                if m_iso:
+                    reset_dt = dt.datetime.strptime(m_iso.group(1), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+                    now_dt = dt.datetime.now(dt.timezone.utc)
+                    hours_to_reset = round((reset_dt - now_dt).total_seconds() / 3600.0, 2)
+                elif m_ts:
+                    tz = ZoneInfo("America/Los_Angeles")
+                    reset_dt = dt.datetime.strptime(m_ts.group(1), "%Y-%m-%d %H:%M").replace(tzinfo=tz)
+                    now_dt = dt.datetime.now(tz)
+                    hours_to_reset = round((reset_dt - now_dt).total_seconds() / 3600.0, 2)
+            except Exception:
+                pass
         elif "Five Hour Limit Remaining" in line:
             five_hour = pct
-    return {"weekly_remaining": weekly, "five_hour_remaining": five_hour}
+    return {
+        "weekly_remaining": weekly,
+        "five_hour_remaining": five_hour,
+        "hours_to_weekly_reset": hours_to_reset,
+    }
 
 
 def check_quota(
@@ -285,11 +306,16 @@ def check_quota(
     start_weekly: int | None = None,
     usage_text: str | None = None,
 ) -> dict[str, Any]:
-    """Check whether Gemini quota permits another FV cycle under config.json caps."""
+    """Check whether Gemini quota permits another cycle under config.json caps.
+
+    Overtime rule: when <24h remain before weekly reset and weekly_remaining > 30%,
+    relax weekly_floor to 30% and lift nightly_max_burn (while keeping five_hour_floor).
+    """
     cfg = load_config()
     weekly_floor = int(cfg.get("weekly_min_remaining_pct", 72))
     five_hour_floor = int(cfg.get("five_hour_min_remaining_pct", 20))
     nightly_max_burn = int(cfg.get("nightly_max_burn_pct", 4))
+    overtime_floor = int(cfg.get("overtime_weekly_min_remaining_pct", 30))
 
     if usage_text is None:
         try:
@@ -307,6 +333,7 @@ def check_quota(
     parsed = parse_agy_usage(usage_text)
     weekly = parsed["weekly_remaining"]
     five_hour = parsed["five_hour_remaining"]
+    hours_to_reset = parsed.get("hours_to_weekly_reset")
     if weekly is None or five_hour is None:
         return {
             "ok": False,
@@ -315,24 +342,28 @@ def check_quota(
             "five_hour_remaining": five_hour,
         }
 
+    overtime = bool(hours_to_reset is not None and 0 < hours_to_reset <= 24.0 and weekly > overtime_floor)
+    eff_weekly_floor = overtime_floor if overtime else weekly_floor
     burned_tonight = (start_weekly - weekly) if start_weekly is not None else 0
     out: dict[str, Any] = {
         "ok": True,
-        "reason": "ok",
+        "reason": "ok_overtime" if overtime else "ok",
+        "overtime": overtime,
+        "hours_to_weekly_reset": hours_to_reset,
         "weekly_remaining": weekly,
         "five_hour_remaining": five_hour,
         "burned_tonight": burned_tonight,
-        "weekly_floor": weekly_floor,
+        "weekly_floor": eff_weekly_floor,
         "five_hour_floor": five_hour_floor,
-        "nightly_max_burn": nightly_max_burn,
+        "nightly_max_burn": 0 if overtime else nightly_max_burn,
     }
-    if weekly <= weekly_floor:
+    if weekly <= eff_weekly_floor:
         out["ok"] = False
-        out["reason"] = f"weekly_floor_reached({weekly}%<={weekly_floor}%)"
+        out["reason"] = f"weekly_floor_reached({weekly}%<={eff_weekly_floor}%)"
     elif five_hour <= five_hour_floor:
         out["ok"] = False
         out["reason"] = f"five_hour_floor_reached({five_hour}%<={five_hour_floor}%)"
-    elif start_weekly is not None and nightly_max_burn > 0 and burned_tonight >= nightly_max_burn:
+    elif not overtime and start_weekly is not None and nightly_max_burn > 0 and burned_tonight >= nightly_max_burn:
         out["ok"] = False
         out["reason"] = f"nightly_burn_cap_reached({burned_tonight}%>={nightly_max_burn}%)"
     return out
