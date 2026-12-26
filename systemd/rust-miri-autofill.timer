@@ -1,0 +1,10 @@
+[Unit]
+Description=Trigger Rust Miri scanner every 2h (normal days: 3x30m/4% cap; last 24h overtime: wave-drain to 30% weekly)
+
+[Timer]
+OnCalendar=*-*-* 00/2:15:00 America/Los_Angeles
+Persistent=false
+AccuracySec=2min
+
+[Install]
+WantedBy=timers.target
