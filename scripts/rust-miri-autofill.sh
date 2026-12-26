@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # rust-miri-autofill.sh — Nightly Rust Safe-API Miri UB Scanner on lean-dev.
-# Normal night: max 2x30m cycles (60m hard cap, <=4% nightly burn, >=72% weekly, >=20% 5h).
+# Normal night: max 3x30m cycles (90m hard cap, <=4% nightly burn, >=72% weekly, >=20% 5h).
 # Overtime (<24h before weekly reset & weekly_remaining > 30%): drains down to 30% remaining (5h >= 20%).
 # Slow >5m cargo miri sweeps (run_scan.py) run OUTSIDE LLM turns to preserve the ~5-6m KV cache TTL;
 # each audit turn starts fresh (--fresh) because the 4-10m scan gap expires the KV cache anyway
@@ -43,8 +43,8 @@ if [[ "$Q0_OK" != "1" ]]; then
     exit 0
 fi
 
-MAX_CYCLES=2
-VM_TTL="90m"
+MAX_CYCLES=3
+VM_TTL="120m"
 if [[ "$OVERTIME" == "1" ]]; then
     MAX_CYCLES=8
     VM_TTL="4h"
