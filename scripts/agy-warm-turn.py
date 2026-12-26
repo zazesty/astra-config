@@ -19,28 +19,37 @@ from pathlib import Path
 AGY_WRAPPER = "/root/astra-config/scripts/agy-wrapper.sh"
 
 
-def load_state(path: Path | None, model: str, max_age_s: int, max_uses: int) -> tuple[str | None, int]:
+def load_state(path: Path | None, model: str, max_age_s: int, max_uses: int) -> tuple[str | None, int, int, int]:
     if path is None or not path.is_file():
-        return None, 0
+        return None, 0, 0, 0
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except Exception:
-        return None, 0
+        return None, 0, 0, 0
     if data.get("model") != model:
-        return None, 0
+        return None, 0, 0, 0
     conv_id = data.get("conversation_id")
     updated = float(data.get("updated_epoch", 0))
     uses = int(data.get("uses", 0))
+    prev_in = int(data.get("cum_input_tokens", 0))
+    prev_cache = int(data.get("cum_cache_read_tokens", 0))
     if not conv_id:
-        return None, 0
+        return None, 0, 0, 0
     if max_age_s > 0 and (time.time() - updated) > max_age_s:
-        return None, 0
+        return None, 0, 0, 0
     if max_uses > 0 and uses >= max_uses:
-        return None, 0
-    return str(conv_id), uses
+        return None, 0, 0, 0
+    return str(conv_id), uses, prev_in, prev_cache
 
 
-def save_state(path: Path | None, model: str, conv_id: str, uses: int) -> None:
+def save_state(
+    path: Path | None,
+    model: str,
+    conv_id: str,
+    uses: int,
+    cum_in: int = 0,
+    cum_cache: int = 0,
+) -> None:
     if path is None or not conv_id:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -50,6 +59,8 @@ def save_state(path: Path | None, model: str, conv_id: str, uses: int) -> None:
         "model": model,
         "updated_epoch": int(time.time()),
         "uses": uses,
+        "cum_input_tokens": cum_in,
+        "cum_cache_read_tokens": cum_cache,
     }
     tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, path)
@@ -121,7 +132,12 @@ def main() -> int:
     ap.add_argument("--prompt", default="", help="Dynamic task prompt for this turn")
     ap.add_argument("--prompt-file", default="", help="File containing dynamic task prompt")
     ap.add_argument("--state-file", default="", help="Path to JSON state file for conversation_id reuse")
-    ap.add_argument("--max-age-s", type=int, default=3600, help="Max age in seconds to reuse conversation_id")
+    ap.add_argument(
+        "--max-age-s",
+        type=int,
+        default=240,
+        help="Max age in seconds to reuse conversation_id (default 240s, strictly inside ~4-5m KV cache TTL)",
+    )
     ap.add_argument("--max-uses", type=int, default=6, help="Max turns per conversation before rotating")
     ap.add_argument("--print-timeout", default="23m")
     ap.add_argument("--wall-timeout", type=int, default=1500)
@@ -139,9 +155,9 @@ def main() -> int:
         dynamic_prompt = sys.stdin.read()
 
     state_path = Path(args.state_file) if args.state_file else None
-    conv_id, prev_uses = (None, 0)
+    conv_id, prev_uses, prev_in, prev_cache = (None, 0, 0, 0)
     if not args.fresh:
-        conv_id, prev_uses = load_state(state_path, args.model, args.max_age_s, args.max_uses)
+        conv_id, prev_uses, prev_in, prev_cache = load_state(state_path, args.model, args.max_age_s, args.max_uses)
 
     reused = bool(conv_id)
     if reused:
@@ -149,6 +165,7 @@ def main() -> int:
     else:
         full_prompt = f"{static_prefix.rstrip()}\n\n{dynamic_prompt.lstrip()}" if static_prefix else dynamic_prompt
 
+    t0 = time.monotonic()
     rc, parsed, raw_out, raw_err = invoke_agy(
         prompt=full_prompt,
         model=args.model,
@@ -165,6 +182,9 @@ def main() -> int:
         )
         reused = False
         prev_uses = 0
+        prev_in = 0
+        prev_cache = 0
+        t0 = time.monotonic()
         cold_prompt = f"{static_prefix.rstrip()}\n\n{dynamic_prompt.lstrip()}" if static_prefix else dynamic_prompt
         rc, parsed, raw_out, raw_err = invoke_agy(
             prompt=cold_prompt,
@@ -174,20 +194,23 @@ def main() -> int:
             conv_id=None,
         )
 
+    wall_s = time.monotonic() - t0
     if parsed:
         new_conv = str(parsed.get("conversation_id") or conv_id or "")
         status = str(parsed.get("status") or "UNKNOWN")
-        dur = parsed.get("duration_seconds", 0)
         usage = parsed.get("usage") or {}
-        in_tok = usage.get("input_tokens", 0)
-        cache_tok = usage.get("cache_read_tokens", 0)
+        cum_in = int(usage.get("input_tokens", 0) or 0)
+        cum_cache = int(usage.get("cache_read_tokens", 0) or 0)
+        turn_in = max(0, cum_in - prev_in) if reused else cum_in
+        turn_cache = max(0, cum_cache - prev_cache) if reused else cum_cache
         print(
             f"[agy-warm] model={args.model} conv={new_conv} reused={'yes' if reused else 'no'} "
-            f"uses={prev_uses + 1} dur={dur:.1f}s in={in_tok} cache_read={cache_tok} status={status}",
+            f"uses={prev_uses + 1} wall={wall_s:.1f}s turn_in={turn_in} turn_cache={turn_cache} "
+            f"cum_in={cum_in} cum_cache={cum_cache} status={status}",
             file=sys.stderr,
         )
         if rc == 0 and status == "SUCCESS" and new_conv:
-            save_state(state_path, args.model, new_conv, prev_uses + 1)
+            save_state(state_path, args.model, new_conv, prev_uses + 1, cum_in, cum_cache)
         response = parsed.get("response", "")
         if response:
             sys.stdout.write(response)

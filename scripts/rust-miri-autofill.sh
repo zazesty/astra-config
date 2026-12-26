@@ -67,11 +67,12 @@ trap cleanup EXIT
 STATIC_PREFIX="You are auditing Rust Safe-API Miri UB scan batches on lean-dev (SSH: ssh lean-dev, dir: /home/zavdi/rust-miri-scanner).
 Invariant rules for every batch in this session:
 1. Stages 1-4 (run_scan.py) have ALREADY been executed outside this LLM turn to keep your session warm within the prompt cache TTL. Do NOT re-run run_scan.py.
-2. Inspect the top 2 highest-unsafe-count crates from the batch summary (and lean-dev:~/rust-miri-scanner/state/last_run.json) and test if a <30-line #![forbid(unsafe_code)] safe-API driver triggers UB under cargo +nightly miri run. Keep individual miri checks short (<90s).
-3. If verified 2/2 on fresh upstream HEAD and deduped, auto-file via dedup_and_file.py (OMA_GITHUB_TOKEN from /root/.local/state/oma-nightly/github.env on zaz-astra, max 2/run, never write token to disk on lean-dev).
-4. Update/copy lean-dev:~/rust-miri-scanner/state/last_run.json to /root/.local/state/rust-miri-scanner/last_run.json if you recorded new findings.
-5. Do NOT deallocate lean-dev.
-6. End every turn with one terse line: MIRI_SUMMARY: scanned=X candidates=Y filed=Z"
+2. The top 2 highest-unsafe-count crates from this batch (with repo URLs and scan statuses) are already provided in the prompt—start auditing them directly without extra lookup SSH calls. Test whether a <30-line #![forbid(unsafe_code)] safe-API driver triggers UB under cargo +nightly miri run.
+3. Cache hygiene: wrap every single cargo/miri/git command in timeout 90 (keep every shell call <90-120s) so the ~4-5m KV cache never expires mid-turn.
+4. If verified 2/2 on fresh upstream HEAD and deduped, auto-file via dedup_and_file.py (OMA_GITHUB_TOKEN from /root/.local/state/oma-nightly/github.env on zaz-astra, max 2/run, never write token to disk on lean-dev).
+5. Update/copy lean-dev:~/rust-miri-scanner/state/last_run.json to /root/.local/state/rust-miri-scanner/last_run.json if you recorded new findings.
+6. Do NOT deallocate lean-dev.
+7. End every turn with one terse line: MIRI_SUMMARY: scanned=X candidates=Y filed=Z"
 
 PAGE_FILE="${STATE_DIR}/next_page.txt"
 for CYCLE in $(seq 1 "$MAX_CYCLES"); do
@@ -102,12 +103,31 @@ for CYCLE in $(seq 1 "$MAX_CYCLES"); do
         lean-dev:/home/zavdi/rust-miri-scanner/state/last_run.json \
         "${STATE_DIR}/last_run.json" 2>/dev/null || true
 
-    SCAN_TAIL="$(tail -n 25 "$SCAN_LOG" 2>/dev/null || true)"
+    BATCH_BRIEF="$(/usr/bin/python3 - "${STATE_DIR}/last_run.json" <<'PY' 2>/dev/null || true
+import json, sys
+from pathlib import Path
+
+p = Path(sys.argv[1])
+if not p.is_file():
+    sys.exit(0)
+d = json.loads(p.read_text(encoding="utf-8"))
+results = d.get("results") or []
+top = sorted(results, key=lambda r: int(r.get("unsafe_count") or 0), reverse=True)[:2]
+print(f"Batch summary: scanned={d.get('scanned', len(results))} counts={d.get('counts', {})} candidates={len(d.get('candidates') or [])} filed={d.get('filed_count', 0)}")
+if top:
+    print("Top 2 highest-unsafe-count crates:")
+    for i, r in enumerate(top, 1):
+        print(f"  {i}. {r.get('name')} | unsafe_count={r.get('unsafe_count', '?')} | status={r.get('status')} | repo={r.get('repository', 'unknown')}")
+PY
+)"
+    SCAN_TAIL="$(tail -n 20 "$SCAN_LOG" 2>/dev/null || true)"
     PROMPT="Batch ${CYCLE}/${MAX_CYCLES} (page=${PAGE}, crates=${CRATES_PER_CYCLE}, run_scan_rc=${SCAN_RC}).
+${BATCH_BRIEF}
+
 run_scan.py tail:
 ${SCAN_TAIL}
 
-Audit the top 2 highest-unsafe-count crates from this batch now and end with MIRI_SUMMARY: scanned=X candidates=Y filed=Z"
+Audit the top 2 highest-unsafe-count crates listed above now (wrap each cargo/miri command in timeout 90) and end with MIRI_SUMMARY: scanned=X candidates=Y filed=Z"
 
     echo "[$(date -Is)] --- Cycle ${CYCLE}/${MAX_CYCLES}: fresh LLM audit turn (model=${AGY_MODEL}, 20m cap) ---"
     /usr/bin/python3 "$AGY_WARM" \

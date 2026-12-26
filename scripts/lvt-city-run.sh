@@ -77,12 +77,14 @@ Invariant workflow for every city in this session:
 2. Ingest real parcel + tax roll + official certified municipal levy.
 3. Run lvt/verify_lvt_gate.py — ALL hard gates must pass: triad>=98%, value conservation<=0.01%, value-weighted match>=98%, certified levy<=1.0%, revenue neutrality<=0.1%.
 4. Execute cities/<city>/model.ipynb, delete raw downloads, run pytest tests/ -v (100% pass), commit clean files.
-5. Do NOT deallocate lean-dev.
-6. End every turn with one line: LVT_GATE_STATUS: city=<city> gates_pass=yes/no levy_err=X% neutrality_err=Y%'
+5. Cache hygiene: keep every individual shell command <120s (use timeout 120 on slow downloads/nbconvert or chunk large fetches) so the ~4-5m KV cache never expires mid-turn.
+6. Do NOT deallocate lean-dev.
+7. End every turn with one line: LVT_GATE_STATUS: city=<city> gates_pass=yes/no levy_err=X% neutrality_err=Y%'
 
     CONV_HELIUM='${OUT_DIR}/conv-gemini-helium-high.json'
     CONV_NEON='${OUT_DIR}/conv-gemini-4-neon-medium.json'
-    CONV_TTL=\"\${LVT_CONV_TTL_S:-3600}\"
+    # Keep <=240s (4m) strictly inside the ~4-5m KV cache TTL; reusing after expiry re-bills the prior city uncached.
+    CONV_TTL=\"\${LVT_CONV_TTL_S:-240}\"
     CONV_MAX=\"\${LVT_CONV_MAX_USES:-4}\"
 
     OVERALL_RC=0
