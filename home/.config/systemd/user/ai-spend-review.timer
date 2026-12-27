@@ -3,8 +3,7 @@ Description=AI spend review, every 10 days 09:00 PT (anchor 2026-12-22)
 
 [Timer]
 # Fires daily at 09:00 PT. The script sends only on the 10-day cadence.
-OnCalendar=*-*-* 09:00:00
-Timezone=America/Los_Angeles
+OnCalendar=*-*-* 09:00:00 America/Los_Angeles
 Persistent=true
 AccuracySec=1min
 

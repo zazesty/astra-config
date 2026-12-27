@@ -14,6 +14,7 @@ export HOME="/root"
 
 FV_NOTIFY="/root/astra-config/scripts/fv-tools/fv_notify.py"
 AGY_WARM="/root/astra-config/scripts/agy-warm-turn.py"
+DRIP_QUEUE="/root/astra-config/scripts/miri-drip-queue.py"
 STATE_DIR="/root/.local/state/rust-miri-scanner"
 LOG="${STATE_DIR}/autofill.log"
 DAILY_STATE="${STATE_DIR}/daily-state.json"
@@ -65,7 +66,38 @@ try:
 except Exception:
     print("0", "", "0")
 ' "$Q0_JSON")"
+save_daily_state() {
+    /usr/bin/python3 - "$DAILY_STATE" "$TODAY_PT" "$NORMAL_DONE" "${NORMAL_START_WEEKLY:-$START_WEEKLY}" "$FILED_TODAY" <<'PY'
+import json, os, sys
+from pathlib import Path
+p, today, ndone, sw, filed = Path(sys.argv[1]), sys.argv[2], int(sys.argv[3]), sys.argv[4], int(sys.argv[5])
+payload = {
+    "date": today,
+    "normal_cycles_done": ndone,
+    "normal_start_weekly": int(sw) if sw.isdigit() else None,
+    "filed_today": filed,
+}
+tmp = p.with_suffix(".tmp")
+tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+os.replace(tmp, p)
+PY
+}
+
 echo "[$(date -Is)] Initial quota (today=${TODAY_PT} normal_done=${NORMAL_DONE}/${NORMAL_MAX_CYCLES} filed_today=${FILED_TODAY}/${MAX_FILED_PER_DAY}): $Q0_JSON"
+
+# Drain persistent overflow queue at most 1 per 2h tick (still <= MAX_FILED_PER_DAY; no VM boot required).
+if [[ -x "$DRIP_QUEUE" || -f "$DRIP_QUEUE" ]] && [[ "$FILED_TODAY" -lt "$MAX_FILED_PER_DAY" ]]; then
+    DRAIN_OUT="$(/usr/bin/python3 "$DRIP_QUEUE" drain --max 1 2>&1 || true)"
+    DRAIN_FILED="$(printf '%s\n' "$DRAIN_OUT" | sed -n 's/^FILED_COUNT=\([0-9][0-9]*\)$/\1/p' | tail -n1)"
+    DRAIN_FILED="${DRAIN_FILED:-0}"
+    if [[ "$DRAIN_FILED" -gt 0 ]]; then
+        echo "[$(date -Is)] Drained ${DRAIN_FILED} queued overflow finding(s):"
+        printf '%s\n' "$DRAIN_OUT"
+        FILED_TODAY=$(( FILED_TODAY + DRAIN_FILED ))
+        save_daily_state
+    fi
+fi
+
 if [[ "$Q0_OK" != "1" ]]; then
     echo "[$(date -Is)] Quota guard blocked start; exiting (no VM boot)."
     exit 0
@@ -86,23 +118,6 @@ else
     VM_TTL="120m"
 fi
 
-save_daily_state() {
-    /usr/bin/python3 - "$DAILY_STATE" "$TODAY_PT" "$NORMAL_DONE" "${NORMAL_START_WEEKLY:-$START_WEEKLY}" "$FILED_TODAY" <<'PY'
-import json, os, sys
-from pathlib import Path
-p, today, ndone, sw, filed = Path(sys.argv[1]), sys.argv[2], int(sys.argv[3]), sys.argv[4], int(sys.argv[5])
-payload = {
-    "date": today,
-    "normal_cycles_done": ndone,
-    "normal_start_weekly": int(sw) if sw.isdigit() else None,
-    "filed_today": filed,
-}
-tmp = p.with_suffix(".tmp")
-tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-os.replace(tmp, p)
-PY
-}
-
 cleanup() {
     local rc=$?
     echo "[$(date -Is)] Cleanup (rc=$rc); deallocating lean-dev..."
@@ -121,7 +136,7 @@ Invariant rules for every batch in this session:
 1. Stages 1-4 (run_scan.py) have ALREADY been executed outside this LLM turn to keep your session warm within the prompt cache TTL. Do NOT re-run run_scan.py.
 2. The top 2 highest-unsafe-count crates from this batch (with repo URLs and scan statuses) are already provided in the prompt—start auditing them directly without extra lookup SSH calls. Test whether a <30-line #![forbid(unsafe_code)] safe-API driver triggers UB under cargo +nightly miri run.
 3. Cache hygiene: wrap every single cargo/miri/git command in timeout 90 (keep every shell call <90-120s) so the ~4-5m KV cache never expires mid-turn.
-4. If verified 2/2 on fresh upstream HEAD and deduped, auto-file via dedup_and_file.py (OMA_GITHUB_TOKEN from /root/.local/state/oma-nightly/github.env on zaz-astra, max 2/run, never write token to disk on lean-dev).
+4. If verified 2/2 on fresh upstream HEAD and deduped, auto-file via dedup_and_file.py (OMA_GITHUB_TOKEN from /root/.local/state/oma-nightly/github.env on zaz-astra, max 2/run, never write token to disk on lean-dev). Prefer fixing/reporting the upstream root cause (e.g., codegen like gtk-rs/gir) over filing multiple downstream generated `-sys` crates.
 5. Update/copy lean-dev:~/rust-miri-scanner/state/last_run.json to /root/.local/state/rust-miri-scanner/last_run.json if you recorded new findings.
 6. Do NOT deallocate lean-dev.
 7. End every turn with one terse line: MIRI_SUMMARY: scanned=X candidates=Y filed=Z"
@@ -215,6 +230,10 @@ print(max(f_scan, f_llm))
 PY
 )"
     FILED_TODAY=$(( FILED_TODAY + CYCLE_FILED ))
+    if [[ -f "$DRIP_QUEUE" ]]; then
+        HARV_OUT="$(/usr/bin/python3 "$DRIP_QUEUE" harvest "${STATE_DIR}/last_run.json" 2>&1 || true)"
+        echo "[$(date -Is)] Drip queue harvest: ${HARV_OUT}"
+    fi
     if [[ "$OVERTIME" != "1" ]]; then
         NORMAL_DONE=$(( NORMAL_DONE + 1 ))
     fi
