@@ -58,7 +58,7 @@ CASES = [
             #![forbid(unsafe_code)]
             fn main() {
                 let src = [0i16; 32];
-                let _ = safe_arch::load_masked_i16_m512i(0, safe_arch::m512i::default(), &src);
+                let _ = safe_arch::load_masked_i16_m512i(safe_arch::m512i::default(), 0, &src);
             }
         """),
         "rustflags": "-C target-feature=+avx512f",
@@ -114,10 +114,16 @@ CASES = [
             use vmm_sys_util::fam::{FamStruct, FamStructWrapper};
             use vmm_sys_util::generate_fam_struct_impl;
             #[derive(Default)]
-            struct NotPod { _r: Box<u8>, len: usize, entries: [u8; 0] }
+            struct DummyEntries;
+            impl DummyEntries {
+                fn as_slice(&self, _: usize) -> &[u8] { &[] }
+                fn as_mut_slice(&mut self, _: usize) -> &mut [u8] { &mut [] }
+            }
+            #[derive(Default)]
+            struct NotPod { _r: Box<u8>, len: usize, entries: DummyEntries }
             generate_fam_struct_impl!(NotPod, u8, entries, usize, len, 10);
             fn main() {
-                let _ = FamStructWrapper::<NotPod>::new(0);
+                let _ = FamStructWrapper::<NotPod>::new(1);
             }
         """),
         "rustflags": "",
@@ -131,7 +137,7 @@ CASES = [
             version = "0.1.0"
             edition = "2021"
             [dependencies]
-            swc_ecma_ast = "23"
+            swc_ecma_ast = "31.0.1"
             swc_ecma_utils = "37.1.2"
         """),
         "main_rs": textwrap.dedent("""\
@@ -223,7 +229,6 @@ def main() -> int:
     ok_n = sum(1 for _, ok, _ in results if ok)
     summary = f"miri backfill done: {ok_n}/5 verified (" + ", ".join(f"{n}:{'ok' if o else 'fail'}" for n, o, _ in results) + ")"
     print(summary)
-    subprocess.run(["/root/astra-config/scripts/notify-email.sh", "Miri backfill", summary], check=False)
     return 0
 
 

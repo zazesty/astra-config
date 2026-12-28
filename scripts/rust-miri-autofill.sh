@@ -30,7 +30,7 @@ exec >> "$LOG" 2>&1
 echo "================================================================"
 echo "[$(date -Is)] rust-miri-autofill starting (model=${AGY_MODEL}, crates/cycle=${CRATES_PER_CYCLE})"
 
-if systemctl is-active --quiet fv-nightly.service || systemctl list-units --type=service --state=running 'lvt-city-*' --no-legend | grep -q .; then
+if systemctl is-active --quiet fv-nightly.service || systemctl is-active --quiet miri-backfill-5.service || systemctl list-units --type=service --state=running 'lvt-city-*' --no-legend | grep -q .; then
     echo "[$(date -Is)] Another lean-dev job is active; skipping Miri run."
     exit 0
 fi
@@ -131,7 +131,8 @@ trap cleanup EXIT
 
 # Each cycle starts fresh (--fresh) so we pay ~13k cold start instead of re-billing
 # a 50k+ prior-cycle history uncached after the 4-10m run_scan.py gap.
-STATIC_PREFIX="You are auditing Rust Safe-API Miri UB scan batches on lean-dev (SSH: ssh lean-dev, dir: /home/zavdi/rust-miri-scanner).
+read -r -d '' STATIC_PREFIX <<'EOF' || true
+You are auditing Rust Safe-API Miri UB scan batches on lean-dev (SSH: ssh lean-dev, dir: /home/zavdi/rust-miri-scanner).
 Invariant rules for every batch in this session:
 1. Stages 1-4 (run_scan.py) have ALREADY been executed outside this LLM turn to keep your session warm within the prompt cache TTL. Do NOT re-run run_scan.py.
 2. The top 2 highest-unsafe-count crates from this batch (with repo URLs and scan statuses) are already provided in the prompt—start auditing them directly without extra lookup SSH calls. Test whether a <30-line #![forbid(unsafe_code)] safe-API driver triggers UB under cargo +nightly miri run.
@@ -139,7 +140,8 @@ Invariant rules for every batch in this session:
 4. If verified 2/2 on fresh upstream HEAD and deduped, auto-file via dedup_and_file.py (OMA_GITHUB_TOKEN from /root/.local/state/oma-nightly/github.env on zaz-astra, max 2/run, never write token to disk on lean-dev). Prefer fixing/reporting the upstream root cause (e.g., codegen like gtk-rs/gir) over filing multiple downstream generated `-sys` crates.
 5. Update/copy lean-dev:~/rust-miri-scanner/state/last_run.json to /root/.local/state/rust-miri-scanner/last_run.json if you recorded new findings.
 6. Do NOT deallocate lean-dev.
-7. End every turn with one terse line: MIRI_SUMMARY: scanned=X candidates=Y filed=Z"
+7. End every turn with one terse line: MIRI_SUMMARY: scanned=X candidates=Y filed=Z
+EOF
 
 PAGE_FILE="${STATE_DIR}/next_page.txt"
 for CYCLE in $(seq 1 "$MAX_CYCLES"); do

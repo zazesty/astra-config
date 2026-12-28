@@ -185,10 +185,6 @@ ln -sfnT "$REPO/home/.config/systemd/user/ai-spend-review.timer"   /root/.config
 ln -sfnT "$REPO/home/.config/systemd/user/vps-telemetry.service" /root/.config/systemd/user/vps-telemetry.service
 ln -sfnT "$REPO/home/.config/systemd/user/vps-telemetry.timer"   /root/.config/systemd/user/vps-telemetry.timer
 
-# Claude Code settings (permissions + SessionStart auto-commit hook)
-mkdir -p /root/.claude
-ln -sfnT "$REPO/home/.claude/settings.json" /root/.claude/settings.json
-
 # Design specs → /root (agents + humans). Canonical in docs/specs/; A+C also in grok-mcp/docs.
 say "specs  Install design docs into /root"
 mkdir -p /root
@@ -360,7 +356,7 @@ fi
 if id dev >/dev/null 2>&1; then
   chown root:dev /root 2>/dev/null || true
   chmod 750 /root 2>/dev/null || true
-  chown -R dev:dev /root/grok-mcp /root/astra-config /root/memory /root/health-bot /root/Grok-Journal /root/Grok_Journal /root/.claude /home/dev/.claude 2>/dev/null || true
+  chown -R dev:dev /root/grok-mcp /root/astra-config /root/memory /root/health-bot /root/Grok-Journal /root/Grok_Journal 2>/dev/null || true
   ln -sfn "$REPO/CLAUDE.md" /root/CLAUDE.md
   ln -sfn "$REPO/CLAUDE.md" /home/dev/CLAUDE.md
   ln -sfn /root/OPERATOR.md /home/dev/GEMINI.md
@@ -370,7 +366,7 @@ if id dev >/dev/null 2>&1; then
   ln -sfnT "$REPO/home/.codex/rules/default.rules" /home/dev/.codex/rules/default.rules
   chown -R dev:dev /home/dev/.codex 2>/dev/null || true
   mkdir -p /home/dev/.local/bin
-  ln -sfn "$GUARD" /home/dev/.local/bin/claude
+  [ -e /root/.local/share/claude/versions ] || [ -e /home/dev/.local/share/claude/versions ] && ln -sfn "$GUARD" /home/dev/.local/bin/claude
   ln -sfn "$GUARD" /home/dev/.local/bin/grok
   ln -sfn "$GUARD" /home/dev/.local/bin/codex
   chown -h dev:dev /home/dev/.local/bin/claude /home/dev/.local/bin/grok /home/dev/.local/bin/codex 2>/dev/null || true
