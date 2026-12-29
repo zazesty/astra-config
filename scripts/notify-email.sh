@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # =============================================================================
 # notify-email.sh — send one alert email via the Resend API.
-#   notify-email.sh "Subject line" [body-file]      # body from file, or...
+#   notify-email.sh "Subject line" [body-file-or-text] # body from file/text, or...
 #   echo "body" | notify-email.sh "Subject line"    # body from stdin
 #
 # Config (all from /etc/grok-mcp.env, chmod 600, NEVER in the repo):
@@ -29,13 +29,18 @@ FROM="${NOTIFY_EMAIL_FROM:-onboarding@resend.dev}"
 stamp() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 log()   { printf '%s %s\n' "$(stamp)" "$*" >> "$LOG"; }
 
-# Body: from file arg, else stdin (non-tty), else empty.
+# Body: from file arg, else literal $2 string, else stdin (non-tty), else subject fallback.
 if [ -n "$BODY_FILE" ] && [ -f "$BODY_FILE" ]; then
   BODY="$(cat "$BODY_FILE")"
+elif [ -n "$BODY_FILE" ]; then
+  BODY="$BODY_FILE"
 elif [ ! -t 0 ]; then
   BODY="$(cat)"
 else
   BODY=""
+fi
+if [ -z "${BODY//[[:space:]]/}" ]; then
+  BODY="$SUBJECT"
 fi
 
 if [ -z "${RESEND_API_KEY:-}" ]; then

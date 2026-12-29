@@ -43,5 +43,5 @@ SUMMARY="$(printf '%s\n' "$OUT" | grep -E '^GIR_SUMMARY:' | tail -n1 || true)"
 if [[ -z "$SUMMARY" ]]; then
     SUMMARY="GIR_SUMMARY: finished (check /root/.local/state/rust-miri-scanner/gir-rootcause.log)"
 fi
-"$NOTIFY" "Miri gir root-cause" "$SUMMARY" || true
+printf '%s\n' "$SUMMARY" | "$NOTIFY" "Miri gir root-cause" || true
 echo "[$(date -Is)] miri-gir-rootcause finished: $SUMMARY"

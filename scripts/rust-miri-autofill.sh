@@ -95,6 +95,9 @@ if [[ -x "$DRIP_QUEUE" || -f "$DRIP_QUEUE" ]] && [[ "$FILED_TODAY" -lt "$MAX_FIL
         printf '%s\n' "$DRAIN_OUT"
         FILED_TODAY=$(( FILED_TODAY + DRAIN_FILED ))
         save_daily_state
+    elif printf '%s\n' "$DRAIN_OUT" | grep -qE 'WARN:|SKIP '; then
+        echo "[$(date -Is)] Drip queue note:"
+        printf '%s\n' "$DRAIN_OUT"
     fi
 fi
 
@@ -156,7 +159,7 @@ for CYCLE in $(seq 1 "$MAX_CYCLES"); do
     fi
 
     PAGE="$(cat "$PAGE_FILE" 2>/dev/null || echo 3)"
-    NEXT_PAGE=$(( (PAGE % 25) + 2 ))
+    NEXT_PAGE=$(( PAGE + 2 ))
     echo "$NEXT_PAGE" > "$PAGE_FILE"
 
     echo "[$(date -Is)] --- Cycle ${CYCLE}/${MAX_CYCLES}: running run_scan.py OUTSIDE LLM turn (page=${PAGE}, crates=${CRATES_PER_CYCLE}, filed_today=${FILED_TODAY}/${MAX_FILED_PER_DAY}) ---"
@@ -175,6 +178,32 @@ for CYCLE in $(seq 1 "$MAX_CYCLES"); do
     scp -q -o BatchMode=yes -o ConnectTimeout=20 \
         lean-dev:/home/zavdi/rust-miri-scanner/state/last_run.json \
         "${STATE_DIR}/last_run.json" 2>/dev/null || true
+
+    if [[ "$SCAN_RC" -eq 0 ]]; then
+        EMPTY_SCAN="$(/usr/bin/python3 - "${STATE_DIR}/last_run.json" <<'PY' 2>/dev/null || echo 0
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+if not p.is_file():
+    print(0)
+    raise SystemExit(0)
+d = json.loads(p.read_text(encoding="utf-8"))
+ts = int(d.get("targets_selected") or 0)
+sc = int(d.get("scanned") or 0)
+res = len(d.get("results") or [])
+print(1 if (ts == 0 and sc == 0 and res == 0) else 0)
+PY
+)"
+        if [[ "$EMPTY_SCAN" == "1" ]]; then
+            echo "[$(date -Is)] --- Cycle ${CYCLE}/${MAX_CYCLES}: 0 targets selected on page=${PAGE}; skipping LLM audit turn ---"
+            echo "MIRI_SUMMARY: scanned=0 candidates=0 filed=0"
+            if [[ "$OVERTIME" != "1" ]]; then
+                NORMAL_DONE=$(( NORMAL_DONE + 1 ))
+            fi
+            save_daily_state
+            continue
+        fi
+    fi
 
     BATCH_BRIEF="$(/usr/bin/python3 - "${STATE_DIR}/last_run.json" <<'PY' 2>/dev/null || true
 import json, sys

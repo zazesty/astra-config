@@ -89,6 +89,9 @@ AlertKind = Literal[
     "xai_month",
     "tax_review",
     "cull_review",
+    "reserve_match_ask",
+    "tax_year_ask",
+    "reserve_adjust",
 ]
 
 

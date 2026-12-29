@@ -1974,6 +1974,20 @@ def reserve_matches_txn(reserve: dict[str, Any], tx: Transaction) -> bool:
         amount_cents=tx.amount_cents,
     ):
         return False
+    confirmed = reserve.get("confirmed_txn_ids") or []
+    if confirmed:
+        confirmed_set = {str(x) for x in confirmed}
+        if str(tx.id) in confirmed_set or (
+            tx.pending_transaction_id and str(tx.pending_transaction_id) in confirmed_set
+        ):
+            return True
+    raw_nb = reserve.get("not_before")
+    if raw_nb:
+        try:
+            if parse_ymd(tx.date) < parse_ymd(str(raw_nb)):
+                return False
+        except ValueError:
+            pass
     pat = str(reserve.get("match") or "").strip()
     cat_pat = str(reserve.get("category_match") or "").strip()
     if not pat and not cat_pat:
@@ -1992,6 +2006,38 @@ def reserve_matches_txn(reserve: dict[str, Any], tx: Transaction) -> bool:
         except re.error:
             pass
     return False
+
+
+def reserve_soft_matches_txn(reserve: dict[str, Any], tx: Transaction) -> bool:
+    """True when spend matches a reserve's soft_match regex (for Photon y/n confirmation)."""
+    if tx.transfer or looks_like_transfer(
+        name=tx.name,
+        merchant_name=tx.merchant_name,
+        category=tx.category,
+        institution=tx.institution,
+        amount_cents=tx.amount_cents,
+    ):
+        return False
+    if int(tx.amount_cents) <= 0:
+        return False
+    raw_nb = reserve.get("not_before")
+    if raw_nb:
+        try:
+            if parse_ymd(tx.date) < parse_ymd(str(raw_nb)):
+                return False
+        except ValueError:
+            pass
+    min_cents = int(reserve.get("soft_match_min_cents") or 0)
+    if min_cents > 0 and int(tx.amount_cents) < min_cents:
+        return False
+    pat = str(reserve.get("soft_match") or "").strip()
+    if not pat:
+        return False
+    blob = f"{tx.merchant_name or ''} {tx.name or ''}"
+    try:
+        return bool(re.search(pat, blob, re.I))
+    except re.error:
+        return False
 
 
 def reserve_carryover(reserve: dict[str, Any]) -> bool:

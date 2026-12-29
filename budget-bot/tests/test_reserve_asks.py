@@ -319,6 +319,94 @@ class ReserveAsksTest(unittest.TestCase):
             [],
         )
 
+    def test_soft_match_photon_yes_and_no_with_preseed_and_not_before(self):
+        from budget_bot.reserve_asks import detect_reserve_match_asks
+        from budget_bot.rules import evaluate_budget, reserve_matches_txn
+
+        gear = {
+            "id": "gear",
+            "name": "Gear",
+            "monthly_cents": 7500,
+            "initial_cents": 30000,
+            "start_month": "2026-12",
+            "not_before": "2026-12-29",
+            "carryover": True,
+            "auto_ask": "off",
+            "match": r"(?i)gaucho[\s\-]*ninja|lenovo|thinkpad|swappa",
+            "soft_match": r"(?i)\bebay\b",
+            "soft_match_min_cents": 10000,
+            "confirmed_txn_ids": [],
+        }
+        cfg = {"bills": [], "goals": [], "hardcap_cents": 125000, "reserves": [gear]}
+        self._write_cfg(cfg)
+
+        old_ebay = Transaction(id="eb-old", date="2026-12-11", amount_cents=25126, name="eBay", merchant_name="eBay")
+        small_ebay = Transaction(id="eb-sm", date="2026-12-30", amount_cents=2000, name="eBay", merchant_name="eBay")
+        laptop_ebay = Transaction(id="eb-lap", date="2026-12-30", amount_cents=70000, name="eBay", merchant_name="eBay")
+        boots_hard = Transaction(id="gn-1", date="2026-12-30", amount_cents=24600, name="Gaucho Ninja", merchant_name="Gaucho Ninja")
+
+        # Hard match works without Photon ask; old/small eBay ignored; large eBay triggers 1 ask
+        self.assertTrue(reserve_matches_txn(gear, boots_hard))
+        self.assertFalse(reserve_matches_txn(gear, old_ebay))
+        self.assertFalse(reserve_matches_txn(gear, small_ebay))
+        self.assertFalse(reserve_matches_txn(gear, laptop_ebay))
+
+        asks = detect_reserve_match_asks(cfg, [old_ebay, small_ebay, laptop_ebay, boots_hard], as_of=date(2026, 12, 30))
+        self.assertEqual(len(asks), 1)
+        self.assertEqual(asks[0]["txn_id"], "eb-lap")
+        # auto_ask: "off" skips adjustment asks
+        self.assertEqual(detect_reserve_adjust_asks(cfg, [laptop_ebay], as_of=date(2026, 12, 30)), [])
+
+        # Before confirmation: $700 laptop hits full $700 spend (no gear offset)
+        snap_before = evaluate_budget([laptop_ebay], cfg, as_of=date(2026, 12, 30), period_kind="calendar")
+        self.assertEqual(snap_before.reserves_offset_cents, 0)
+        self.assertEqual(snap_before.spend_to_date, 70000)
+
+        # Photon y confirms laptop -> offsets $300 in Dec ($700 -> $400)
+        now = datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc)
+        entry = enqueue_photon_ask(
+            kind="reserve_match_ask",
+            key=asks[0]["key"],
+            item_id="gear",
+            name="Gear",
+            summary="eBay $700.00 — count toward Gear?",
+            meta=asks[0],
+            now=now,
+        )
+        res = resolve_photon_ask("y", code=entry["code"], now=now)
+        self.assertTrue(res["ok"])
+        updated_cfg = json.loads((self.state / "config.json").read_text(encoding="utf-8"))
+        self.assertIn("eb-lap", updated_cfg["reserves"][0]["confirmed_txn_ids"])
+        self.assertEqual(detect_reserve_match_asks(updated_cfg, [laptop_ebay], as_of=date(2026, 12, 30)), [])
+
+        snap_after = evaluate_budget([laptop_ebay], updated_cfg, as_of=date(2026, 12, 30), period_kind="calendar")
+        self.assertEqual(snap_after.reserves_offset_cents, 30000)
+        self.assertEqual(snap_after.spend_to_date, 40000)
+
+        # If bought in Jan 2027 instead, offset is $375 ($300 initial + $75 Dec)
+        laptop_jan = Transaction(id="eb-jan", date="2027-01-02", amount_cents=70000, name="eBay", merchant_name="eBay")
+        updated_cfg["reserves"][0]["confirmed_txn_ids"] = ["eb-jan"]
+        snap_jan = evaluate_budget([laptop_jan], updated_cfg, as_of=date(2027, 1, 2), period_kind="calendar")
+        self.assertEqual(snap_jan.reserves_offset_cents, 37500)
+        self.assertEqual(snap_jan.spend_to_date, 32500)
+
+        # Photon n rejects a different large eBay order -> does not draw reserve, no re-ask
+        other_ebay = Transaction(id="eb-no", date="2026-12-30", amount_cents=15000, name="eBay", merchant_name="eBay")
+        asks2 = detect_reserve_match_asks(updated_cfg, [other_ebay], as_of=date(2026, 12, 30))
+        self.assertEqual(len(asks2), 1)
+        entry2 = enqueue_photon_ask(
+            kind="reserve_match_ask",
+            key=asks2[0]["key"],
+            item_id="gear",
+            name="Gear",
+            summary="eBay $150.00 — count toward Gear?",
+            meta=asks2[0],
+            now=now,
+        )
+        res2 = resolve_photon_ask("n", code=entry2["code"], now=now)
+        self.assertTrue(res2["ok"])
+        self.assertEqual(detect_reserve_match_asks(updated_cfg, [other_ebay], as_of=date(2026, 12, 30)), [])
+
 
 if __name__ == "__main__":
     unittest.main()

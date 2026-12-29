@@ -29,6 +29,7 @@ from .rules import (
     parse_ym,
     parse_ymd,
     reserve_matches_txn,
+    reserve_soft_matches_txn,
 )
 
 SNOOZE_DAYS = 90
@@ -68,15 +69,19 @@ def _parse_iso(raw: Any) -> datetime | None:
 def _load_state() -> dict[str, Any]:
     path = reserve_asks_path()
     if not path.is_file():
-        return {"snoozed": {}}
+        return {"snoozed": {}, "rejected_matches": {}}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        return {"snoozed": {}}
+        return {"snoozed": {}, "rejected_matches": {}}
     if not isinstance(data, dict):
-        return {"snoozed": {}}
+        return {"snoozed": {}, "rejected_matches": {}}
     snoozed = data.get("snoozed")
-    return {"snoozed": dict(snoozed) if isinstance(snoozed, dict) else {}}
+    rejected = data.get("rejected_matches")
+    return {
+        "snoozed": dict(snoozed) if isinstance(snoozed, dict) else {},
+        "rejected_matches": dict(rejected) if isinstance(rejected, dict) else {},
+    }
 
 
 def _save_state(doc: dict[str, Any]) -> None:
@@ -129,6 +134,98 @@ def apply_reserve_adjust(reserve_id: str, new_monthly_cents: int) -> dict[str, A
                 "new_cents": new_val,
             }
     return {"ok": False, "error": "reserve_not_found"}
+
+
+def apply_reserve_match_answer(
+    reserve_id: str,
+    txn_id: str,
+    *,
+    accepted: bool,
+) -> dict[str, Any]:
+    """Persist a Photon y/n ruling for a soft-matched reserve charge."""
+    rid = str(reserve_id)
+    tid = str(txn_id)
+    if accepted:
+        cfg = load_config()
+        for r in cfg.get("reserves") or []:
+            if str(r.get("id") or "") == rid:
+                confirmed = [str(x) for x in (r.get("confirmed_txn_ids") or [])]
+                if tid not in confirmed:
+                    confirmed.append(tid)
+                r["confirmed_txn_ids"] = confirmed
+                save_config(cfg)
+                return {
+                    "ok": True,
+                    "reserve_id": rid,
+                    "name": str(r.get("name") or rid),
+                    "txn_id": tid,
+                    "accepted": True,
+                }
+        return {"ok": False, "error": "reserve_not_found"}
+
+    doc = _load_state()
+    rejected_map = doc.setdefault("rejected_matches", {})
+    lst = [str(x) for x in (rejected_map.get(rid) or [])]
+    if tid not in lst:
+        lst.append(tid)
+    rejected_map[rid] = lst
+    _save_state(doc)
+    return {"ok": True, "reserve_id": rid, "txn_id": tid, "accepted": False}
+
+
+def detect_reserve_match_asks(
+    cfg: dict[str, Any],
+    txns: list[Transaction] | None,
+    *,
+    as_of: date,
+) -> list[dict[str, Any]]:
+    """Find soft-matched reserve charges awaiting Photon y/n confirmation."""
+    rejected_map = _load_state().get("rejected_matches") or {}
+    exclude_pending = bool(cfg.get("exclude_pending", True))
+    asks: list[dict[str, Any]] = []
+    for r in cfg.get("reserves") or []:
+        if not str(r.get("soft_match") or "").strip():
+            continue
+        rid = str(r.get("id") or "").strip()
+        if not rid:
+            continue
+        ym = parse_ym(r.get("start_month"))
+        start_d = date(ym[0], ym[1], 1) if ym else date(as_of.year, as_of.month, 1)
+        raw_nb = r.get("not_before")
+        if raw_nb:
+            try:
+                nb_d = parse_ymd(str(raw_nb))
+                if nb_d > start_d:
+                    start_d = nb_d
+            except ValueError:
+                pass
+        rejected = {str(x) for x in (rejected_map.get(rid) or [])}
+        rname = str(r.get("name") or rid)
+        for t in txns or []:
+            if not counts_as_spend(t, exclude_pending=exclude_pending):
+                continue
+            if int(t.amount_cents) <= 0:
+                continue
+            d = parse_ymd(t.date)
+            if not (start_d <= d <= as_of):
+                continue
+            if reserve_matches_txn(r, t) or str(t.id) in rejected:
+                continue
+            if not reserve_soft_matches_txn(r, t):
+                continue
+            merchant = str(getattr(t, "merchant_name", None) or t.name or "Unknown")
+            asks.append(
+                {
+                    "key": f"reserve_match_ask|{rid}|{t.id}",
+                    "reserve_id": rid,
+                    "reserve_name": rname,
+                    "txn_id": str(t.id),
+                    "date": d.isoformat(),
+                    "amount_cents": int(t.amount_cents),
+                    "merchant": merchant,
+                }
+            )
+    return asks
 
 
 def apply_tax_year_answer(
@@ -477,6 +574,47 @@ def notify_reserve_asks(
         )
         status = send_alert(ev, dry_run=dry_run, channel="photon")
         return [{"kind": "tax_year_ask", "key": key, "status": status, "subject": ev.subject}]
+
+    match_asks = [
+        a for a in detect_reserve_match_asks(cfg, txns, as_of=as_of)
+        if not already_notified(a["key"])
+    ]
+    if match_asks:
+        ask = match_asks[0]
+        key = ask["key"]
+        summary = (
+            f"{ask['merchant']} ${ask['amount_cents'] / 100:.2f} on {ask['date']} "
+            f"— count toward {ask['reserve_name']} reserve? (y/n)"
+        )
+        if not dry_run:
+            enqueue_photon_ask(
+                kind="reserve_match_ask",
+                key=key,
+                item_id=ask["reserve_id"],
+                name=ask["reserve_name"],
+                summary=summary,
+                meta={
+                    "reserve_id": ask["reserve_id"],
+                    "txn_id": ask["txn_id"],
+                    "date": ask["date"],
+                    "amount_cents": ask["amount_cents"],
+                    "merchant": ask["merchant"],
+                },
+            )
+        body = (
+            f"Reserve match: {ask['merchant']} ${ask['amount_cents'] / 100:.2f} "
+            f"on {ask['date']} — count toward {ask['reserve_name']} reserve? "
+            f"Reply y or n.\n"
+        )
+        ev = AlertEvent(
+            kind="reserve_match_ask",
+            subject=f"Budget Bot: reserve match — {ask['merchant']}",
+            body=body,
+            key=key,
+            payload={"reserve_id": ask["reserve_id"], "txn_id": ask["txn_id"]},
+        )
+        status = send_alert(ev, dry_run=dry_run, channel="photon")
+        return [{"kind": "reserve_match_ask", "key": key, "status": status, "subject": ev.subject}]
 
     adj_asks = [
         a for a in split["asks"]

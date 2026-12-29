@@ -92,6 +92,19 @@ def gh_request(method: str, url: str, token: str, payload: dict | None = None) -
         return json.loads(resp.read().decode("utf-8"))
 
 
+def check_repo_writable(repo: str, token: str) -> tuple[bool, str]:
+    url = f"https://api.github.com/repos/{repo}"
+    try:
+        data = gh_request("GET", url, token)
+        if data.get("archived"):
+            return (False, "repo_archived")
+        if data.get("has_issues") is False:
+            return (False, "issues_disabled")
+    except Exception:
+        return (True, "")
+    return (True, "")
+
+
 def check_duplicate(repo: str, crate_name: str, token: str) -> str | None:
     q = f"repo:{repo} miri {crate_name}"
     url = f"https://api.github.com/search/issues?q={urllib.parse.quote(q)}&per_page=5"
@@ -195,6 +208,13 @@ def cmd_drain(max_file: int, dry_run: bool) -> int:
             item["skip_reason"] = "missing_repro" if not main_rs else "gate_failed"
             changed = True
             continue
+        writable, reason = check_repo_writable(repo, token)
+        if not writable:
+            item["status"] = "skipped"
+            item["skip_reason"] = reason
+            changed = True
+            print(f"SKIP {item.get('name')} ({repo}): {reason}", file=sys.stderr)
+            continue
         dup = check_duplicate(repo, item.get("name", ""), token)
         if dup:
             item["status"] = "skipped"
@@ -234,7 +254,22 @@ def cmd_drain(max_file: int, dry_run: bool) -> int:
             print(f"FILED {item.get('name')} -> {item['issue_url']}", file=sys.stderr)
         except urllib.error.HTTPError as exc:
             print(f"WARN: HTTP {exc.code} filing {repo}", file=sys.stderr)
-            if exc.code in (403, 429):
+            if exc.code == 410:
+                item["status"] = "skipped"
+                item["skip_reason"] = "issues_disabled"
+                changed = True
+                print(f"SKIP {item.get('name')} ({repo}): issues_disabled", file=sys.stderr)
+                continue
+            if exc.code == 403:
+                writable, reason = check_repo_writable(repo, token)
+                if not writable:
+                    item["status"] = "skipped"
+                    item["skip_reason"] = reason
+                    changed = True
+                    print(f"SKIP {item.get('name')} ({repo}): {reason}", file=sys.stderr)
+                    continue
+                break
+            if exc.code == 429:
                 break
         except Exception as exc:
             print(f"WARN: error filing {repo}: {exc}", file=sys.stderr)

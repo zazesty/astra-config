@@ -436,6 +436,24 @@ def resolve_photon_ask(
         else:
             snooze_reserve_adjust(item_id, now=cur)
             msg = f"Kept {name} reserve as-is (snoozed 90d)."
+    elif kind == "reserve_match_ask":
+        from .reserve_asks import apply_reserve_match_answer
+
+        txn_id = str(meta.get("txn_id") or "")
+        merchant = str(meta.get("merchant") or "charge")
+        amt = int(meta.get("amount_cents") or 0)
+        res = apply_reserve_match_answer(item_id, txn_id, accepted=(norm_ans == "yes"))
+        if not res.get("ok"):
+            err = str(res.get("error") or "save failed")
+            return {
+                "ok": False,
+                "error": "reserve_match_failed",
+                "message": f"Could not record {name} reserve match: {err}",
+            }
+        if norm_ans == "yes":
+            msg = f"Counted {merchant} (${amt / 100:.2f}) toward {name} reserve."
+        else:
+            msg = f"Left {merchant} (${amt / 100:.2f}) as regular spend (not {name} reserve)."
     else:
         return {"ok": False, "error": "unknown_kind", "message": f"Unknown ask kind: {kind}"}
 
