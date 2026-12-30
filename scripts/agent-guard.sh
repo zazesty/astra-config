@@ -46,21 +46,6 @@ case "$CMD_NAME" in
             fi
         fi
         ;;
-    codex)
-        if [ -x "${HOME:-}/.local/bin/codex" ] && [ "$(readlink -f "${HOME:-}/.local/bin/codex")" != "$(readlink -f "$0")" ]; then
-            REAL_BIN="${HOME:-}/.local/bin/codex"
-        elif [ -x /root/astra-config/scripts/codex-wrapper.sh ] && [ "$(readlink -f /root/astra-config/scripts/codex-wrapper.sh)" != "$(readlink -f "$0")" ]; then
-            REAL_BIN="/root/astra-config/scripts/codex-wrapper.sh"
-        elif command -v node >/dev/null 2>&1; then
-            NODE_DIR="$(dirname "$(readlink -f "$(command -v node)")")"
-            if [ -x "$NODE_DIR/codex" ] && [ "$(readlink -f "$NODE_DIR/codex")" != "$(readlink -f "$0")" ]; then
-                REAL_BIN="$NODE_DIR/codex"
-            fi
-        fi
-        if [ -z "$REAL_BIN" ] && [ -x /root/.nvm/versions/node/v22.22.3/bin/codex ]; then
-            REAL_BIN="/root/.nvm/versions/node/v22.22.3/bin/codex"
-        fi
-        ;;
     agy|antigravity)
         if [ -x /root/.local/bin/agy ] && [ "$(readlink -f /root/.local/bin/agy)" != "$(readlink -f "$0")" ]; then
             REAL_BIN="/root/.local/bin/agy"

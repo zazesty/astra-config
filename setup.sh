@@ -112,8 +112,6 @@ for u in \
   budget-bot-cull-review.timer \
   budget-bot-recovery.service \
   budget-bot-recovery.timer \
-  codex-weekly-usage.service \
-  codex-weekly-usage.timer \
   fv-nightly.service \
   fv-upstream-pr.service \
   fv-upstream-pr.timer \

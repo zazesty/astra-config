@@ -40,7 +40,14 @@ if [ -z "${GEMINI_API_KEY:-}" ] && [ -r /etc/grok-mcp.env ]; then
   export GEMINI_API_KEY
 fi
 
-[ -f ~/.codex/env ] && . ~/.codex/env
+if [ -z "${OPENROUTER_API_KEY:-}" ] && [ -r /etc/grok-mcp.env ]; then
+  OPENROUTER_API_KEY=$(awk -F= '/^OPENROUTER_API_KEY=/{print substr($0, index($0,"=")+1); exit}' /etc/grok-mcp.env)
+  OPENROUTER_API_KEY=${OPENROUTER_API_KEY#\"}
+  OPENROUTER_API_KEY=${OPENROUTER_API_KEY%\"}
+  OPENROUTER_API_KEY=${OPENROUTER_API_KEY#\'}
+  OPENROUTER_API_KEY=${OPENROUTER_API_KEY%\'}
+  export OPENROUTER_API_KEY
+fi
 
 
 # Route Antigravity CLI (agy) Gemini API calls through the local proxy so
@@ -65,7 +72,6 @@ export PATH="$HOME/.grok/bin:$PATH"
 case $- in
   *i*)
     grok() { /usr/local/bin/grok "$@"; }
-    codex() { /usr/local/bin/codex "$@"; }
     claude() { /usr/local/bin/claude "$@"; }
     agy() { /usr/local/bin/agy "$@"; }
     agy-gcp() { /usr/local/bin/agy-gcp "$@"; }
