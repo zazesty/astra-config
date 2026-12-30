@@ -10,7 +10,8 @@
 #   standing-todos.sh priority <id> <1-5>
 #   standing-todos.sh update <id> [--open-only] [--note "text"] [--next "text"] [--priority 1-5] [--blocked-on "text"] [--plain "text"]
 set -euo pipefail
-export TODOS_PATH="${TODOS_PATH:-$HOME/.local/state/astra/standing-todos.json}"
+HOME_DIR="${HOME:-$(getent passwd "$(id -u)" | cut -d: -f6)}"
+export TODOS_PATH="${TODOS_PATH:-${HOME_DIR:-/root}/.local/state/astra/standing-todos.json}"
 exec python3 - "$TODOS_PATH" "$@" <<'PY'
 import fcntl, json, os, sys, re, uuid
 from contextlib import contextmanager

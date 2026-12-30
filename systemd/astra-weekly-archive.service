@@ -1,0 +1,13 @@
+[Unit]
+Description=Weekly agent-log consolidation and AI sovereignty model scout
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root
+Environment=HOME=/root
+ExecStart=/usr/bin/python3 /root/astra-config/scripts/archive-agent-logs.py
+ExecStart=/usr/bin/python3 /root/astra-config/scripts/sovereignty-verifiers.py --git-sync scout --auto-add --max-auto-add 3
+TimeoutStartSec=300
+UMask=0077

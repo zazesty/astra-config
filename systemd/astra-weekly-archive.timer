@@ -1,0 +1,10 @@
+[Unit]
+Description=Weekly Tuesday agent-log archive and AI model verifier scout
+
+[Timer]
+OnCalendar=Tue *-*-* 04:15:00 America/Los_Angeles
+RandomizedDelaySec=5m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
