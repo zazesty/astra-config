@@ -71,8 +71,6 @@ export PATH="$HOME/.grok/bin:$PATH"
 # Route interactive agent launches through their global entry points.
 case $- in
   *i*)
-    grok() { /usr/local/bin/grok "$@"; }
-    claude() { /usr/local/bin/claude "$@"; }
     agy() { /usr/local/bin/agy "$@"; }
     agy-gcp() { /usr/local/bin/agy-gcp "$@"; }
     antigravity() { /usr/local/bin/antigravity "$@"; }

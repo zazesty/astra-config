@@ -44,15 +44,12 @@ NODE_BIN="$NVM_DIR/versions/node/v${NODE_VERSION}/bin"
 ln -sfn "$NODE_BIN/node" /usr/local/bin/node
 ln -sfn "$NODE_BIN/npm"  /usr/local/bin/npm
 ln -sfn "$NODE_BIN/npx"  /usr/local/bin/npx
-# Global agent CLI entry points and interactive guards
-GUARD="$REPO/scripts/agent-guard.sh"
-[ -e "$NODE_BIN/codex" ] && ln -sfn "$GUARD" /usr/local/bin/codex
-[ -e /root/.local/share/claude/versions ] || [ -e /home/dev/.local/share/claude/versions ] && ln -sfn "$GUARD" /usr/local/bin/claude
+# Global agent CLI entry points
 AGY_WRAP="$REPO/scripts/agy-wrapper.sh"
 [ -e /root/.local/bin/agy ] && ln -sfn "$AGY_WRAP" /usr/local/bin/agy
 [ -e /root/.local/bin/agy ] && ln -sfn "$AGY_WRAP" /usr/local/bin/agy-gcp
 [ -e /root/.local/bin/agy ] && ln -sfn "$AGY_WRAP" /usr/local/bin/antigravity
-[ -e /root/.grok/bin/grok ] && ln -sfn "$GUARD" /usr/local/bin/grok
+[ -e /root/.grok/bin/grok ] && ln -sfn /root/.grok/bin/grok /usr/local/bin/grok
 
 # -----------------------------------------------------------------------------
 say "3/10  Clone + build the MCP app (ad-astra -> $APP)"
