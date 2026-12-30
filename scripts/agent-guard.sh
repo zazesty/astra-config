@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # agent-guard.sh — startup friction & manual confirmation for coding agents.
-# Intercepts interactive launches of grok, claude, codex, agy.
+# Intercepts interactive launches of grok, claude, agy.
 #
 # Bypass options:
 #   CLI flag:       --yes or -y (stripped before calling underlying binary)
@@ -15,7 +15,7 @@ if [ "$CMD_NAME" = "agent-guard.sh" ] || [ "$CMD_NAME" = "agent-guard" ]; then
         CMD_NAME="$1"
         shift
     else
-        echo "Usage: agent-guard <grok|claude|codex|agy> [args...]" >&2
+        echo "Usage: agent-guard <grok|claude|agy> [args...]" >&2
         exit 2
     fi
 fi
@@ -97,11 +97,7 @@ for arg in "$@"; do
 done
 
 if [ "$BYPASS" -eq 0 ]; then
-    if [ "$CMD_NAME" = "codex" ]; then
-        echo 'Antigravity works better than Codex. Are you absolutely sure you want to proceed?'
-    else
-        echo 'Please use Antigravity'
-    fi
+    echo 'Please use Antigravity'
     read -r -p "start $CMD_NAME session? [y/N] (use --yes to bypass): " CONFIRM || true
     case "$CONFIRM" in
         y|Y|yes|YES)
